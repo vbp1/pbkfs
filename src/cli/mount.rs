@@ -929,8 +929,12 @@ fn hold_mount(
 
     // At this point, the mount is ready and the worker can accept signals.
     if let Some(hs) = handshake {
-        hs.mount_ok()
-            .map_err(|e| Error::Cli(format!("failed to write handshake: {e}")))?;
+        if let Err(err) = hs.mount_ok() {
+            if err.kind() != std::io::ErrorKind::BrokenPipe {
+                return Err(Error::Cli(format!("failed to write handshake: {err}")).into());
+            }
+            debug!("launcher closed handshake before mount completion status");
+        }
     }
 
     loop {

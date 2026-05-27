@@ -390,6 +390,71 @@ fn delta_truncate_to_zero_clears_patch_and_full() {
 }
 
 #[test]
+fn datafile_partial_write_preserves_unwritten_bytes() -> pbkfs::Result<()> {
+    let base = tempdir()?;
+    let diff = tempdir()?;
+    let rel = Path::new("base/1/16402");
+
+    let base_path = base.path().join(rel);
+    fs::create_dir_all(base_path.parent().unwrap())?;
+    fs::write(&base_path, vec![1u8; BLCKSZ])?;
+
+    let overlay = Overlay::new(base.path(), diff.path())?;
+    overlay.write_at(rel, 3, b"abc")?;
+
+    let page = overlay.read_range(rel, 0, BLCKSZ)?.expect("page");
+    assert_eq!(&page[..3], &[1, 1, 1]);
+    assert_eq!(&page[3..6], b"abc");
+    assert!(page[6..].iter().all(|b| *b == 1));
+    Ok(())
+}
+
+#[test]
+fn datafile_partial_write_after_truncate_zero_extends_from_zeroes() -> pbkfs::Result<()> {
+    let base = tempdir()?;
+    let diff = tempdir()?;
+    let rel = Path::new("base/1/16403");
+
+    let base_path = base.path().join(rel);
+    fs::create_dir_all(base_path.parent().unwrap())?;
+    fs::write(&base_path, vec![1u8; BLCKSZ])?;
+
+    let overlay = Overlay::new(base.path(), diff.path())?;
+    overlay.truncate_pg_datafile(rel, 0)?;
+    overlay.write_at(rel, 5, b"xy")?;
+
+    let data = overlay.read_range(rel, 0, 16)?.expect("page");
+    assert_eq!(data, vec![0, 0, 0, 0, 0, b'x', b'y']);
+    assert_eq!(overlay.logical_len_for(rel)?, Some(7));
+    Ok(())
+}
+
+#[test]
+fn datafile_sparse_write_after_truncate_zero_keeps_unwritten_blocks_zero() -> pbkfs::Result<()> {
+    let base = tempdir()?;
+    let diff = tempdir()?;
+    let rel = Path::new("base/1/16404");
+
+    let base_path = base.path().join(rel);
+    fs::create_dir_all(base_path.parent().unwrap())?;
+    fs::write(&base_path, vec![1u8; BLCKSZ * 2])?;
+
+    let overlay = Overlay::new(base.path(), diff.path())?;
+    overlay.truncate_pg_datafile(rel, 0)?;
+    overlay.write_at(rel, BLCKSZ as u64 + 5, b"xy")?;
+
+    let first = overlay.read_range(rel, 0, 16)?.expect("first block");
+    assert_eq!(first, vec![0; 16]);
+
+    let second = overlay
+        .read_range(rel, BLCKSZ as u64, 8)?
+        .expect("second block");
+    assert_eq!(second, vec![0, 0, 0, 0, 0, b'x', b'y']);
+    assert_eq!(overlay.logical_len_for(rel)?, Some(BLCKSZ as u64 + 7));
+    Ok(())
+}
+
+#[test]
 fn delta_extend_without_write_returns_zeroes() {
     let base = tempdir().unwrap();
     let diff = tempdir().unwrap();
@@ -413,6 +478,41 @@ fn delta_extend_without_write_returns_zeroes() {
     let (patch_path, full_path) = overlay.delta_paths(rel);
     assert!(!patch_path.exists());
     assert!(!full_path.exists());
+}
+
+#[test]
+fn metadata_lookup_honors_database_prefixed_datafile_entries() -> pbkfs::Result<()> {
+    let base = tempdir()?;
+    let diff = tempdir()?;
+    let root = base.path().join("FULL/database");
+    fs::create_dir_all(root.join("base/1"))?;
+    fs::write(root.join("base/1/2662"), vec![0u8; BLCKSZ])?;
+    fs::write(root.join("base/1/2662_fsm"), vec![0u8; BLCKSZ])?;
+    fs::write(
+        base.path().join("FULL/backup_content.control"),
+        concat!(
+            r#"{"path":"database/base/1/2662","is_datafile":"1","compress_alg":"none","external_dir_num":"0","n_blocks":"1"}"#,
+            "\n",
+            r#"{"path":"database/base/1/2662_fsm","is_datafile":"0","compress_alg":"none","external_dir_num":"0","n_blocks":"1"}"#,
+            "\n"
+        ),
+    )?;
+
+    let overlay = Overlay::new_with_layers(
+        root.clone(),
+        diff.path(),
+        vec![Layer {
+            root,
+            compression: None,
+            incremental: false,
+            backup_mode: BackupMode::Full,
+        }],
+    )?;
+
+    assert!(overlay.top_layer_has_datafile(Path::new("base/1/2662")));
+    assert!(overlay.is_pg_datafile(Path::new("base/1/2662")));
+    assert!(!overlay.is_pg_datafile(Path::new("base/1/2662_fsm")));
+    Ok(())
 }
 
 #[test]
@@ -1819,6 +1919,35 @@ fn full_without_patch_is_error() {
         pbkfs::Error::InvalidPatchFile { .. } => {}
         other => panic!("unexpected error: {:?}", other),
     }
+}
+
+#[test]
+fn datafile_rename_does_not_remove_destination_directory() -> pbkfs::Result<()> {
+    let base = tempdir()?;
+    let diff = tempdir()?;
+    let src = Path::new("base/16384/16405");
+    let dst = Path::new("base/16384/existing_dir");
+
+    let src_path = base.path().join(src);
+    fs::create_dir_all(src_path.parent().unwrap())?;
+    fs::write(&src_path, vec![1u8; BLCKSZ])?;
+
+    let overlay = Overlay::new(base.path(), diff.path())?;
+    overlay.write_at(src, 0, &[2u8; BLCKSZ])?;
+
+    let dst_dir = diff.path().join("data").join(dst);
+    fs::create_dir_all(&dst_dir)?;
+    fs::write(dst_dir.join("keep"), b"keep")?;
+
+    let err = overlay
+        .rename_pg_datafile(src, dst)
+        .expect_err("rename over directory must fail");
+    let io = err
+        .downcast_ref::<std::io::Error>()
+        .expect("rename should surface io error");
+    assert_eq!(io.raw_os_error(), Some(libc::EISDIR));
+    assert!(dst_dir.join("keep").exists());
+    Ok(())
 }
 
 #[test]

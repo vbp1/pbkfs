@@ -55,7 +55,7 @@ pub fn execute(args: StatArgs) -> Result<()> {
         }
     };
 
-    if !crate::cli::pid::pid_alive(record.pid) {
+    if !crate::cli::pid::pid_matches_record(&record) {
         return Err(Error::Cli("mount process not running (stale PID file)".into()).into());
     }
 

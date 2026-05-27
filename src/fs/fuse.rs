@@ -1160,10 +1160,10 @@ impl Filesystem for OverlayFs {
         };
     }
 
-    fn forget(&mut self, _req: &Request<'_>, ino: u64, _nlookup: u64) {
-        // Clean up per-inode state when kernel forgets about this inode.
-        // This prevents memory accumulation during long mount sessions.
-        self.pending_ops.remove(ino);
+    fn forget(&mut self, _req: &Request<'_>, _ino: u64, _nlookup: u64) {
+        // `FORGET` releases lookup references, not necessarily active file
+        // handles or worker-pool operations. Keep PendingOps state so queued
+        // writes/fsyncs can still notify waiters for this inode.
     }
 
     fn getattr(&mut self, _req: &Request<'_>, ino: u64, _fh: Option<u64>, reply: ReplyAttr) {
@@ -1949,27 +1949,6 @@ impl Filesystem for OverlayFs {
 
         let src_path = self.overlay.diff_root().join(&src_rel);
         let dst_path = self.overlay.diff_root().join(&dst_rel);
-
-        if dst_path.exists() {
-            match fs::symlink_metadata(&dst_path) {
-                Ok(meta) if meta.is_dir() => {
-                    if let Err(err) = fs::remove_dir_all(&dst_path) {
-                        reply.error(Self::err_code(err));
-                        return;
-                    }
-                }
-                Ok(_) => {
-                    if let Err(err) = fs::remove_file(&dst_path) {
-                        reply.error(Self::err_code(err));
-                        return;
-                    }
-                }
-                Err(err) => {
-                    reply.error(Self::err_code(err));
-                    return;
-                }
-            }
-        }
 
         if let Some(parent) = dst_path.parent() {
             if let Err(err) = fs::create_dir_all(parent) {
