@@ -479,6 +479,8 @@ impl Overlay {
         // (brand-new file), serve directly without block materialization to
         // avoid copy-up on creation.
         let layers = self.matching_layers(rel);
+        let is_datafile = self.is_pg_datafile(rel);
+        let has_truncate_marker = is_datafile && self.truncate_marker_len(rel).is_some();
         if layers.is_empty() && diff_path.exists() {
             let meta_len = fs::metadata(&diff_path)?.len();
             if offset >= meta_len {
@@ -501,11 +503,9 @@ impl Overlay {
         }
 
         // Quick existence check to short-circuit missing files.
-        if layers.is_empty() {
+        if layers.is_empty() && !has_truncate_marker {
             return Ok(None);
         }
-
-        let is_datafile = self.is_pg_datafile(rel);
 
         // Respect logical length for all files (including PostgreSQL datafiles).
         // For heap/index files stored in pg_probackup's per-page format, this
@@ -696,6 +696,10 @@ impl Overlay {
         // length from the highest page number we can observe and cache the
         // result per relation, invalidating it on writes/truncates.
         if self.is_pg_datafile(rel) {
+            if let Some(len) = self.truncate_marker_len(rel) {
+                return Ok(Some(len));
+            }
+
             // If the top (target) backup does not list this relation as a
             // datafile in backup_content.control, treat it as absent (e.g.,
             // dropped relation) even if older backups still have the file.
@@ -1067,6 +1071,9 @@ impl Overlay {
             if let Some(delta) = self.read_datafile_delta(rel, block_idx)? {
                 return Ok(delta);
             }
+            if self.truncate_marker_path(rel).exists() {
+                return Ok(vec![0u8; self.inner.block_size.get()]);
+            }
         }
 
         // Prefer diff if already materialized.
@@ -1074,13 +1081,6 @@ impl Overlay {
         if diff_path.exists() {
             if self.is_pg_datafile(rel) {
                 if let Ok(meta) = fs::metadata(&diff_path) {
-                    let block_sz = self.inner.block_size.get() as u64;
-                    // Shadowed zero-length relation created via truncate_pg_datafile(size == 0):
-                    // diff file exists with a single zero block and no delta artifacts.
-                    let (patch_path, full_path) = self.delta_paths(rel);
-                    if meta.len() == block_sz && !patch_path.exists() && !full_path.exists() {
-                        return Ok(vec![0u8; self.inner.block_size.get()]);
-                    }
                     if meta.len() == 0 {
                         return Ok(vec![0u8; self.inner.block_size.get()]);
                     }
@@ -1661,12 +1661,11 @@ impl Overlay {
     /// `offset` without truncating the file.
     pub fn write_at(&self, relative: impl AsRef<Path>, offset: u64, data: &[u8]) -> Result<()> {
         let rel = relative.as_ref();
-        let block_size = self.inner.block_size.get() as u64;
+        if data.is_empty() {
+            return Ok(());
+        }
 
-        if self.is_pg_datafile(rel)
-            && offset % block_size == 0
-            && (data.len() as u64) % block_size == 0
-        {
+        if self.is_pg_datafile(rel) {
             return self.write_datafile_delta(rel, offset, data);
         }
 
@@ -1708,18 +1707,51 @@ impl Overlay {
         let full_file = open_full(&full_path)?;
         let bitmap = self.inner.delta_index.get_or_create_empty(&patch_path);
 
-        for (i, chunk) in data.chunks(self.inner.block_size.get()).enumerate() {
-            let block_no = offset / block_size + i as u64;
+        let truncate_marker = self.truncate_marker_path(rel);
+        let truncated_to_zero = truncate_marker.exists();
+        let mut written = 0usize;
+        while written < data.len() {
+            let absolute = offset + written as u64;
+            let block_no = absolute / block_size;
+            let within = (absolute % block_size) as usize;
+            let chunk_len = (self.inner.block_size.get() - within).min(data.len() - written);
+            let chunk = &data[written..written + chunk_len];
             let block_lock = self.block_lock(rel, block_no);
             {
                 let _guard = block_lock.write();
 
-                let base = self.read_base_block(rel, block_no)?;
-                let mut new_page = base;
-                new_page[..chunk.len()].copy_from_slice(chunk);
+                let base = if truncated_to_zero {
+                    [0u8; PAGE_SIZE]
+                } else {
+                    self.read_base_block(rel, block_no)?
+                };
+                let old_kind = bitmap.get(block_no);
+                let mut new_page = match old_kind {
+                    0b00 => base,
+                    0b01 => read_full_page(&full_file, block_no)?,
+                    0b10 => {
+                        let (kind, _flags, payload) = read_patch_slot(&patch_file, block_no)?;
+                        match kind {
+                            SlotKind::Patch => apply_patch_v2(&base, &payload)?,
+                            SlotKind::Empty => base,
+                            SlotKind::FullRef => {
+                                return Err(Error::InvalidPatchFile {
+                                    reason: "bitmap/slot kind mismatch (expected PATCH)".into(),
+                                }
+                                .into())
+                            }
+                        }
+                    }
+                    _ => {
+                        return Err(Error::InvalidPatchFile {
+                            reason: "reserved bitmap bits 11 encountered".into(),
+                        }
+                        .into())
+                    }
+                };
+                new_page[within..within + chunk_len].copy_from_slice(chunk);
 
                 let delta = compute_delta(&base, &new_page);
-                let old_kind = bitmap.get(block_no);
                 match delta {
                     DeltaDiff::Empty => {
                         if old_kind != 0 {
@@ -1813,7 +1845,16 @@ impl Overlay {
             self.cleanup_block_lock(rel, block_no, &block_lock);
 
             // Avoid treating datafile blocks as fully materialized diff entries.
-            self.record_write(rel, block_no * block_size, self.inner.block_size.get());
+            self.record_write(rel, absolute, chunk_len);
+            written += chunk_len;
+        }
+
+        if truncated_to_zero {
+            let next_len = self
+                .truncate_marker_len(rel)
+                .unwrap_or(0)
+                .max(offset.saturating_add(data.len() as u64));
+            self.write_truncate_marker_len(rel, next_len)?;
         }
 
         self.cleanup_file_lock(rel, &file_lock);
@@ -2038,6 +2079,7 @@ impl Overlay {
         let block_size = self.inner.block_size.get() as u64;
         let (patch_path, full_path) = self.delta_paths(rel);
         let diff_path = self.inner.diff.join(rel);
+        let truncate_marker = self.truncate_marker_path(rel);
 
         let file_lock = self.file_lock(rel);
         let _file_guard = file_lock.write();
@@ -2046,29 +2088,9 @@ impl Overlay {
         if let Some(parent) = diff_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let diff_file = fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .read(true)
-            .write(true)
-            .open(&diff_path)?;
-        diff_file.set_len(size)?;
-
         if size == 0 {
-            // Shadow base relation with an empty diff file so subsequent reads
-            // see a zero-length relation instead of the base backup contents.
-            if !diff_path.exists() {
-                let _ = fs::OpenOptions::new()
-                    .create(true)
-                    .truncate(true)
-                    .write(true)
-                    .open(&diff_path);
-            }
-            let _ = fs::OpenOptions::new()
-                .write(true)
-                .truncate(true)
-                .open(&diff_path);
-            let _ = diff_file.set_len(block_size); // keep first block addressable as zeros
+            self.write_truncate_marker_len(rel, 0)?;
+            let _ = fs::remove_file(&diff_path);
             let _ = fs::remove_file(&patch_path);
             let _ = fs::remove_file(&full_path);
             self.inner.delta_index.invalidate(&patch_path);
@@ -2077,6 +2099,18 @@ impl Overlay {
             self.cleanup_file_lock(rel, &file_lock);
             return Ok(());
         }
+
+        if truncate_marker.exists() {
+            self.write_truncate_marker_len(rel, size)?;
+        }
+
+        let diff_file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&diff_path)?;
+        diff_file.set_len(size)?;
 
         let new_blocks = (size + block_size - 1) / block_size;
         const FULL_HDR: u64 = 4096;
@@ -2142,6 +2176,8 @@ impl Overlay {
 
         let (src_patch, src_full) = self.delta_paths(src);
         let (dst_patch, dst_full) = self.delta_paths(dst);
+        let src_truncate_marker = self.truncate_marker_path(src);
+        let dst_truncate_marker = self.truncate_marker_path(dst);
         let src_diff = self.inner.diff.join(src);
         let dst_diff = self.inner.diff.join(dst);
 
@@ -2152,13 +2188,14 @@ impl Overlay {
             fs::create_dir_all(parent)?;
         }
 
-        // Remove existing destination artifacts to allow rename overwrite.
+        // Remove existing destination artifacts to allow regular-file overwrite.
         let _ = fs::remove_file(&dst_patch);
         let _ = fs::remove_file(&dst_full);
+        let _ = fs::remove_file(&dst_truncate_marker);
         if dst_diff.exists() {
             let meta = fs::symlink_metadata(&dst_diff)?;
             if meta.is_dir() {
-                fs::remove_dir_all(&dst_diff)?;
+                return Err(io::Error::from_raw_os_error(libc::EISDIR).into());
             } else {
                 fs::remove_file(&dst_diff)?;
             }
@@ -2172,6 +2209,9 @@ impl Overlay {
         }
         if src_full.exists() {
             fs::rename(&src_full, &dst_full)?;
+        }
+        if src_truncate_marker.exists() {
+            fs::rename(&src_truncate_marker, &dst_truncate_marker)?;
         }
 
         self.inner.delta_index.invalidate(&src_patch);
@@ -2189,6 +2229,7 @@ impl Overlay {
     /// Remove PostgreSQL datafile and associated delta artifacts.
     pub fn unlink_pg_datafile(&self, rel: &Path) -> Result<()> {
         let (patch_path, full_path) = self.delta_paths(rel);
+        let truncate_marker = self.truncate_marker_path(rel);
         let diff_path = self.inner.diff.join(rel);
 
         let file_lock = self.file_lock(rel);
@@ -2202,6 +2243,9 @@ impl Overlay {
         }
         if full_path.exists() {
             fs::remove_file(&full_path)?;
+        }
+        if truncate_marker.exists() {
+            fs::remove_file(&truncate_marker)?;
         }
 
         self.inner.delta_index.invalidate(&patch_path);
@@ -2295,6 +2339,10 @@ impl Overlay {
     /// materialization. Used by delta writes to compute deltas relative to the
     /// original backup contents.
     fn read_base_block(&self, rel: &Path, block_idx: u64) -> Result<[u8; PAGE_SIZE]> {
+        if self.is_pg_datafile(rel) && self.truncate_marker_path(rel).exists() {
+            return Ok([0u8; PAGE_SIZE]);
+        }
+
         for (idx, layer) in self.inner.layers.iter().enumerate() {
             let path = layer.root.join(rel);
             if !path.exists() {
@@ -2370,6 +2418,35 @@ impl Overlay {
         (patch, full)
     }
 
+    fn truncate_marker_path(&self, rel: &Path) -> PathBuf {
+        let mut path = self.inner.diff.join(rel);
+        let mut name = path.file_name().unwrap_or_default().to_os_string();
+        name.push(".pbkfs-truncate0");
+        path.set_file_name(name);
+        path
+    }
+
+    fn truncate_marker_len(&self, rel: &Path) -> Option<u64> {
+        let path = self.truncate_marker_path(rel);
+        if !path.exists() {
+            return None;
+        }
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .or(Some(0))
+    }
+
+    fn write_truncate_marker_len(&self, rel: &Path, len: u64) -> Result<()> {
+        let path = self.truncate_marker_path(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&path, len.to_string())?;
+        self.mark_dirty_path(path);
+        Ok(())
+    }
+
     pub fn layer_roots(&self) -> Vec<(PathBuf, Option<CompressionAlgorithm>)> {
         self.inner
             .layers
@@ -2417,8 +2494,7 @@ impl Overlay {
             cache.get(&top_root).unwrap()
         };
 
-        let key = rel.to_string_lossy();
-        if let Some(meta) = layer_map.get(key.as_ref()) {
+        if let Some(meta) = Self::lookup_file_meta(layer_map, rel) {
             meta.is_datafile && meta.external_dir_num == 0
         } else {
             false
@@ -2505,10 +2581,8 @@ impl Overlay {
             None => return layer_comp,
         };
 
-        let rel_key = rel.to_string_lossy().to_string();
-
         // Fast path: try to read from cache, populating per-layer metadata map
-        // on first access. If there is no entry for `rel_key` in
+        // on first access. If there is no matching entry in
         // backup_content.control (or the file is not listed there at all),
         // fall back to the backup-level compression algorithm.
         if let Ok(mut cache) = self.inner.file_meta.lock() {
@@ -2520,7 +2594,7 @@ impl Overlay {
                 cache.get(&root).unwrap()
             };
 
-            if let Some(meta) = layer_map.get(&rel_key) {
+            if let Some(meta) = Self::lookup_file_meta(layer_map, rel) {
                 // Honour explicit per-file compression ("zlib", "lz4",
                 // "zstd" or "none") without falling back to the backup-level
                 // algorithm. When compress_alg = "none" in
@@ -2543,7 +2617,6 @@ impl Overlay {
         }
 
         let root = layer.root.clone();
-        let rel_key = rel.to_string_lossy().to_string();
 
         let mut cache = self.inner.file_meta.lock().ok()?;
         let layer_map = if let Some(m) = cache.get(&root) {
@@ -2560,18 +2633,7 @@ impl Overlay {
         // the canonical database prefix first and then fall back to any entry
         // whose suffix matches and is marked as a datafile. This covers
         // external tablespaces without hardcoding N.
-        let meta = layer_map
-            .get(&format!("database/{}", rel_key))
-            .copied()
-            .or_else(|| {
-                layer_map.iter().find_map(|(k, v)| {
-                    if v.is_datafile && k.ends_with(&rel_key) {
-                        Some(*v)
-                    } else {
-                        None
-                    }
-                })
-            })?;
+        let meta = Self::lookup_file_meta(layer_map, rel)?;
         if let Some(n) = meta.n_blocks {
             return Some(n);
         }
@@ -2647,6 +2709,23 @@ impl Overlay {
         }
 
         result
+    }
+
+    fn lookup_file_meta(layer_map: &HashMap<String, FileMeta>, rel: &Path) -> Option<FileMeta> {
+        let rel_key = rel.to_string_lossy();
+        layer_map
+            .get(rel_key.as_ref())
+            .copied()
+            .or_else(|| layer_map.get(&format!("database/{rel_key}")).copied())
+            .or_else(|| {
+                layer_map.iter().find_map(|(path, meta)| {
+                    if path.ends_with(rel_key.as_ref()) {
+                        Some(*meta)
+                    } else {
+                        None
+                    }
+                })
+            })
     }
 
     pub fn invalidate_cache(&self, rel: &Path) {
@@ -3313,8 +3392,7 @@ impl Overlay {
                 let layer_map = cache
                     .entry(top_layer.root.clone())
                     .or_insert_with(|| Self::load_backup_content_for_root(&top_layer.root));
-                let key = rel.to_string_lossy().to_string();
-                if let Some(meta) = layer_map.get(&key) {
+                if let Some(meta) = Self::lookup_file_meta(layer_map, rel) {
                     return meta.is_datafile && meta.external_dir_num == 0;
                 }
             }

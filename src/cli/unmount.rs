@@ -180,7 +180,7 @@ fn perform_unmount_impl(mnt_path: &Path, diff_dir_hint: Option<&Path>, force: bo
         .unwrap_or_else(|| record.diff_dir.clone());
 
     let pid = record.pid;
-    if crate::cli::pid::pid_alive(pid) {
+    if crate::cli::pid::pid_matches_record(&record) {
         // Best-effort safety: ensure binding owner matches PID before signalling.
         if let Ok(diff_dir_obj) = crate::binding::DiffDir::new(&diff_dir) {
             if let Ok(Some(binding)) = diff_dir_obj.load_binding() {
@@ -207,11 +207,13 @@ fn perform_unmount_impl(mnt_path: &Path, diff_dir_hint: Option<&Path>, force: bo
         } else {
             // Wait for process exit.
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-            while crate::cli::pid::pid_alive(pid) && std::time::Instant::now() < deadline {
+            while crate::cli::pid::pid_matches_record(&record)
+                && std::time::Instant::now() < deadline
+            {
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
 
-            if crate::cli::pid::pid_alive(pid) {
+            if crate::cli::pid::pid_matches_record(&record) {
                 if !force {
                     return Err(Error::Cli(format!(
                         "target is busy: {} (worker did not exit after SIGTERM; retry with --force)",
