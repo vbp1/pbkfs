@@ -97,3 +97,28 @@ and performance regressions.
     - `PBK_STORE_REL`, `PBK_TARGET_REL`, `PBK_DIFF_REL` (defaults: `postgres/pbk_store`, `postgres/pbk_target`, `postgres/pbk_diff`)
     - `PBKFS_LOG` (default: `/tmp/pbkfs_debug.log`)
     - `PBK_MOUNT_TIMEOUT_SECS` (default: `30`)
+
+## Real PostgreSQL e2e Cargo test
+
+`integration_real_postgres_e2e_tests` is a gated Cargo test that uses a
+real `pg_probackup` catalog and real PostgreSQL binaries. It is disabled
+by default so regular `cargo test` does not depend on host-local backup
+data, FUSE, or PostgreSQL tooling. With the local `postgres/pbk_store`
+fixtures it runs both `main/T68JRR` and `main-checksums/T6ZTYL`; set
+`PBKFS_E2E_INSTANCE` and `PBKFS_E2E_BACKUP_ID` together to run only one
+scenario.
+
+Example:
+
+```bash
+PBKFS_E2E_REAL_PG=1 \
+POSTGRES_BIN_DIR="$HOME/postgres_bin/bin" \
+PG_PROBACKUP_BIN="$HOME/pg_probackup/bin/pg_probackup" \
+PBKFS_E2E_STORE=postgres/pbk_store \
+cargo test --test integration_real_postgres_e2e_tests -- --nocapture
+```
+
+The test mounts the chosen backup with `pbkfs`, starts PostgreSQL on the
+mountpoint, restores the same backup with `pg_probackup restore`, starts
+PostgreSQL on the restored data directory, and compares deterministic
+`SELECT` results from both instances.
