@@ -74,3 +74,7 @@ path = "tests/integration/mount_perf_tests.rs"
 [[test]]
 name = "integration_delta_recovery_tests"
 path = "tests/integration/delta_recovery_tests.rs"
+
+[[test]]
+name = "integration_real_postgres_e2e_tests"
+path = "tests/integration/real_postgres_e2e_tests.rs"
