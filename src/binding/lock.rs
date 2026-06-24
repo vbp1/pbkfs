@@ -280,20 +280,6 @@ impl BindingRecord {
     }
 }
 
-impl LockMarker {
-    pub fn read(path: &Path) -> Result<Self> {
-        let data = std::fs::read(path)?;
-        let marker: LockMarker = serde_json::from_slice(&data)?;
-        Ok(marker)
-    }
-
-    pub fn from_diff_dir(path: &Path) -> Result<Self> {
-        let data = std::fs::read(path.join(LOCK_FILE))?;
-        let marker: LockMarker = serde_json::from_slice(&data)?;
-        Ok(marker)
-    }
-}
-
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -322,6 +308,8 @@ fn canonicalize_or(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn paths_match(a: &Path, b: &Path) -> bool {
+/// Compare two paths for equality after canonicalization, falling back to the
+/// original path when canonicalization fails (e.g. the path does not exist).
+pub fn paths_match(a: &Path, b: &Path) -> bool {
     canonicalize_or(a) == canonicalize_or(b)
 }

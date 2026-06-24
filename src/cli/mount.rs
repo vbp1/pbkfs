@@ -21,12 +21,12 @@ use crate::{
         metadata::BackupStore,
         BackupType,
     },
-    binding::{BindingRecord, DiffDir, LockMarker, LOCK_FILE},
+    binding::{paths_match, BindingRecord, DiffDir, LockMarker, LOCK_FILE},
     env_lock,
     fs::{
         fuse,
         overlay::{Layer as OverlayLayer, Overlay},
-        MountSession, MountSessionState, MountTarget,
+        validate_empty, MountSession,
     },
     Error, Result,
 };
@@ -306,8 +306,7 @@ pub fn mount(args: MountArgs) -> Result<MountContext> {
         let _ = fs::remove_file(&dirty_marker);
     }
 
-    let target = MountTarget::new(&mnt_path);
-    target.validate_empty()?;
+    validate_empty(&mnt_path)?;
     info!("validated target directory");
 
     fs::create_dir_all(&diff_dir_path)?;
@@ -457,7 +456,7 @@ pub fn mount(args: MountArgs) -> Result<MountContext> {
     debug!(?layer_roots, "overlay_layers_order");
 
     // Persist lock markers before mounting so writes hit the real FS, not the FUSE layer.
-    let mut session = MountSession::new(binding.binding_id, &mnt_path);
+    let session = MountSession::new(&mnt_path);
     if overlay.perf_unsafe() {
         fs::write(
             &dirty_marker,
@@ -480,7 +479,6 @@ pub fn mount(args: MountArgs) -> Result<MountContext> {
     // Start FUSE session; surface errors to caller so tests reveal mount issues.
     let fuse_handle = Some(fuse::spawn_overlay(overlay.clone(), &mnt_path)?);
 
-    session.state = MountSessionState::Ready;
     info!(mount_id=%session.mount_id, "mount ready");
 
     Ok(MountContext {
@@ -496,10 +494,6 @@ pub fn mount(args: MountArgs) -> Result<MountContext> {
 
 fn canonicalize_path(path: PathBuf) -> PathBuf {
     path.canonicalize().unwrap_or(path)
-}
-
-fn paths_match(a: &Path, b: &Path) -> bool {
-    canonicalize_path(a.to_path_buf()) == canonicalize_path(b.to_path_buf())
 }
 
 fn run_launcher(args: MountArgs) -> Result<()> {
@@ -656,7 +650,7 @@ fn validate_launcher(args: &MountArgs) -> Result<()> {
         .ok_or_else(|| Error::Cli("diff_dir is required".into()))?;
 
     // Validate target early to avoid daemonizing only to fail immediately.
-    MountTarget::new(mnt_path).validate_empty()?;
+    validate_empty(mnt_path)?;
 
     fs::create_dir_all(diff_dir_path)?;
     let diff_dir = DiffDir::new(diff_dir_path)?;

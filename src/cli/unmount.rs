@@ -4,6 +4,7 @@ use std::{fs, path::PathBuf};
 
 use clap::Args;
 
+use crate::binding::paths_match;
 use crate::{Error, Result};
 use std::path::Path;
 use std::process::Command;
@@ -117,10 +118,6 @@ pub fn system_unmount(mnt_path: &Path) -> Result<()> {
 
 /// Shared unmount flow used by CLI and in-process signal handler.
 pub fn perform_unmount(mnt_path: &Path, diff_dir_hint: Option<&Path>, force: bool) -> Result<()> {
-    perform_unmount_impl(mnt_path, diff_dir_hint, force)
-}
-
-fn perform_unmount_impl(mnt_path: &Path, diff_dir_hint: Option<&Path>, force: bool) -> Result<()> {
     // Avoid pre-validating via `Path::exists/is_dir` because broken FUSE mountpoints may return
     // ENOTCONN ("Transport endpoint is not connected") on `stat(2)`. In that case, proceed to
     // best-effort unmount instead of failing fast.
@@ -239,11 +236,6 @@ fn perform_unmount_impl(mnt_path: &Path, diff_dir_hint: Option<&Path>, force: bo
     let _ = fs::remove_file(stat_path);
 
     Ok(())
-}
-
-fn paths_match(a: &Path, b: &Path) -> bool {
-    a.canonicalize().unwrap_or_else(|_| a.to_path_buf())
-        == b.canonicalize().unwrap_or_else(|_| b.to_path_buf())
 }
 
 fn is_transport_endpoint_error(err: &anyhow::Error) -> bool {

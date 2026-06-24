@@ -199,43 +199,12 @@ pub fn apply_patch_v2(base: &[u8; PAGE_SIZE], patch_bytes: &[u8]) -> Result<[u8;
     Ok(out)
 }
 
-/// Compatibility wrapper for older call sites.
-pub fn apply_patch(base: &[u8; PAGE_SIZE], patch_bytes: &[u8]) -> Result<[u8; PAGE_SIZE]> {
-    apply_patch_v2(base, patch_bytes)
-}
-
-// Layout of the on-disk .patch header. Kept as a spec/for future mmap reads;
-// today we parse/write fields manually to stay safe on endianness/alignment
-// and avoid unsafe transmute.
-#[allow(dead_code)]
-#[repr(C)]
-struct PatchFileHeader {
-    magic: [u8; 8],
-    version: u16,
-    flags: u16,
-    page_size: u32,
-    slot_size: u32,
-    _reserved: [u8; 492],
-}
-
 #[repr(C)]
 struct SlotHeader {
     kind: u8,
     flags: u8,
     payload_len: u16,
     _reserved: [u8; 4],
-}
-
-// Same idea for the .full header: documents the format and can be used later
-// with a zerocopy/Pod approach if we decide to mmap instead of manual parsing.
-#[allow(dead_code)]
-#[repr(C)]
-struct FullFileHeader {
-    magic: [u8; 8],
-    version: u16,
-    flags: u16,
-    page_size: u32,
-    _reserved: [u8; 4080],
 }
 
 fn patch_offset(block_no: u64) -> u64 {

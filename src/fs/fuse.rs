@@ -484,7 +484,7 @@ struct FsWorkerPool {
 }
 
 impl FsWorkerPool {
-    fn new(overlay: &Overlay, pending_ops: Arc<PendingOps>) -> Self {
+    fn new(pending_ops: Arc<PendingOps>) -> Self {
         let workers = std::env::var("PBKFS_FS_WORKERS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
@@ -508,12 +508,10 @@ impl FsWorkerPool {
             let worker_rx = shared_rx.clone();
             let metrics = metrics.clone();
             let pending_ops = pending_ops.clone();
-            let overlay_clone = overlay.clone();
             std::thread::Builder::new()
                 .name(format!("pbkfs-fs-worker-{idx}"))
                 .spawn(move || {
                     for task in worker_rx {
-                        let _ = &overlay_clone;
                         let result = panic::catch_unwind(AssertUnwindSafe(|| {
                             FsTask::run(task, &metrics, &pending_ops);
                         }));
@@ -577,7 +575,7 @@ impl OverlayFs {
         paths.insert(1, PathBuf::from(""));
         inodes.insert(PathBuf::from(""), 1);
         let pending_ops = Arc::new(PendingOps::new());
-        let worker_pool = FsWorkerPool::new(&overlay, pending_ops.clone());
+        let worker_pool = FsWorkerPool::new(pending_ops.clone());
         let stats = MountStats::new(worker_pool.metrics.clone());
         let no_wal = overlay.no_wal();
         let fs = Self {

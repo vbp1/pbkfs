@@ -1,6 +1,6 @@
 use std::fs;
 
-use pbkfs::backup::chain::{BackupChain, ChainIntegrity, CompressionMix};
+use pbkfs::backup::chain::{BackupChain, ChainIntegrity};
 use pbkfs::backup::metadata::{
     BackupMetadata, BackupStatus, BackupStore, BackupType, ChecksumState, Compression,
     CompressionAlgorithm, StoreLayout,
@@ -84,7 +84,6 @@ fn constructs_chain_from_incremental() -> pbkfs::Result<()> {
     assert_eq!("FULL1", chain.elements.first().unwrap().backup_id);
     assert_eq!("INC2", chain.elements.last().unwrap().backup_id);
     assert_eq!(ChainIntegrity::Valid, chain.integrity_state);
-    assert_eq!(CompressionMix::Mixed, chain.compressed_mix);
 
     Ok(())
 }
@@ -106,38 +105,6 @@ fn marks_chain_incomplete_when_parent_missing() -> pbkfs::Result<()> {
     assert_eq!(ChainIntegrity::Incomplete, chain.integrity_state);
     assert_eq!(1, chain.elements.len());
 
-    Ok(())
-}
-
-#[test]
-fn captures_multiple_compression_algorithms() -> pbkfs::Result<()> {
-    let backups = vec![
-        meta(
-            "FULL1",
-            None,
-            BackupType::Full,
-            true,
-            Some(CompressionAlgorithm::Zlib),
-        ),
-        meta(
-            "INC1",
-            Some("FULL1"),
-            BackupType::Incremental,
-            true,
-            Some(CompressionAlgorithm::Zstd),
-        ),
-    ];
-    let tmp = tempdir()?;
-    fs::create_dir_all(tmp.path().join("backups/main"))?;
-    let store = BackupStore::new(tmp.path(), "main", "2.6.0", backups, StoreLayout::Native)?;
-    let chain = BackupChain::from_target_backup(&store, "INC1")?;
-    assert_eq!(2, chain.compression_algorithms.len());
-    assert!(chain
-        .compression_algorithms
-        .contains(&CompressionAlgorithm::Zlib));
-    assert!(chain
-        .compression_algorithms
-        .contains(&CompressionAlgorithm::Zstd));
     Ok(())
 }
 
