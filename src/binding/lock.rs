@@ -308,6 +308,8 @@ fn canonicalize_or(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn paths_match(a: &Path, b: &Path) -> bool {
+/// Compare two paths for equality after canonicalization, falling back to the
+/// original path when canonicalization fails (e.g. the path does not exist).
+pub fn paths_match(a: &Path, b: &Path) -> bool {
     canonicalize_or(a) == canonicalize_or(b)
 }

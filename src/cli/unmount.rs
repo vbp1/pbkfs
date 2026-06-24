@@ -4,6 +4,7 @@ use std::{fs, path::PathBuf};
 
 use clap::Args;
 
+use crate::binding::paths_match;
 use crate::{Error, Result};
 use std::path::Path;
 use std::process::Command;
@@ -239,11 +240,6 @@ fn perform_unmount_impl(mnt_path: &Path, diff_dir_hint: Option<&Path>, force: bo
     let _ = fs::remove_file(stat_path);
 
     Ok(())
-}
-
-fn paths_match(a: &Path, b: &Path) -> bool {
-    a.canonicalize().unwrap_or_else(|_| a.to_path_buf())
-        == b.canonicalize().unwrap_or_else(|_| b.to_path_buf())
 }
 
 fn is_transport_endpoint_error(err: &anyhow::Error) -> bool {

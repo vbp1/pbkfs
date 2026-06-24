@@ -5,4 +5,6 @@
 
 pub mod lock;
 
-pub use lock::{BindingRecord, BindingState, DiffDir, LockMarker, BINDING_FILE, LOCK_FILE};
+pub use lock::{
+    paths_match, BindingRecord, BindingState, DiffDir, LockMarker, BINDING_FILE, LOCK_FILE,
+};

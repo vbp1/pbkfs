@@ -21,7 +21,7 @@ use crate::{
         metadata::BackupStore,
         BackupType,
     },
-    binding::{BindingRecord, DiffDir, LockMarker, LOCK_FILE},
+    binding::{paths_match, BindingRecord, DiffDir, LockMarker, LOCK_FILE},
     env_lock,
     fs::{
         fuse,
@@ -496,10 +496,6 @@ pub fn mount(args: MountArgs) -> Result<MountContext> {
 
 fn canonicalize_path(path: PathBuf) -> PathBuf {
     path.canonicalize().unwrap_or(path)
-}
-
-fn paths_match(a: &Path, b: &Path) -> bool {
-    canonicalize_path(a.to_path_buf()) == canonicalize_path(b.to_path_buf())
 }
 
 fn run_launcher(args: MountArgs) -> Result<()> {
