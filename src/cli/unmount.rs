@@ -118,10 +118,6 @@ pub fn system_unmount(mnt_path: &Path) -> Result<()> {
 
 /// Shared unmount flow used by CLI and in-process signal handler.
 pub fn perform_unmount(mnt_path: &Path, diff_dir_hint: Option<&Path>, force: bool) -> Result<()> {
-    perform_unmount_impl(mnt_path, diff_dir_hint, force)
-}
-
-fn perform_unmount_impl(mnt_path: &Path, diff_dir_hint: Option<&Path>, force: bool) -> Result<()> {
     // Avoid pre-validating via `Path::exists/is_dir` because broken FUSE mountpoints may return
     // ENOTCONN ("Transport endpoint is not connected") on `stat(2)`. In that case, proceed to
     // best-effort unmount instead of failing fast.

@@ -1098,11 +1098,7 @@ impl Overlay {
                 if read == 0 {
                     return Ok(vec![0u8; self.inner.block_size.get()]);
                 }
-                if read < buf.len() {
-                    for b in buf.iter_mut().skip(read) {
-                        *b = 0;
-                    }
-                }
+                buf[read..].fill(0);
                 return Ok(buf);
             }
         }
@@ -1199,11 +1195,7 @@ impl Overlay {
                 let diff_path = self.inner.diff.join(rel);
                 let read =
                     fs::File::open(&diff_path)?.read_at(&mut buf, self.block_offset(block_idx))?;
-                if read < buf.len() {
-                    for b in buf.iter_mut().skip(read) {
-                        *b = 0;
-                    }
-                }
+                buf[read..].fill(0);
                 Ok(buf)
             }
             BlockSource::Zero => Ok(vec![0u8; block_size]),
@@ -1216,10 +1208,10 @@ impl Overlay {
                     if has_pagemap || self.is_pg_datafile(rel) {
                         self.read_pg_data_block(rel, &path, file_algo, block_idx)?
                     } else {
-                        self.read_full_block(rel, &path, layer, file_algo, block_idx)?
+                        self.read_full_block(rel, &path, file_algo, block_idx)?
                     }
                 } else {
-                    self.read_full_block(rel, &path, layer, file_algo, block_idx)?
+                    self.read_full_block(rel, &path, file_algo, block_idx)?
                 };
 
                 if let Some(d) = data {
@@ -1345,10 +1337,10 @@ impl Overlay {
                         self.read_pg_data_block(rel, &path, file_algo, block_idx)?
                     } else {
                         // Non-page incremental entries are stored as whole files.
-                        self.read_full_block(rel, &path, layer, file_algo, block_idx)?
+                        self.read_full_block(rel, &path, file_algo, block_idx)?
                     }
                 } else {
-                    self.read_full_block(rel, &path, layer, file_algo, block_idx)?
+                    self.read_full_block(rel, &path, file_algo, block_idx)?
                 };
 
                 if data.is_none() {
@@ -1428,7 +1420,6 @@ impl Overlay {
         &self,
         rel: &Path,
         base_path: &Path,
-        _layer: &Layer,
         compression: Option<CompressionAlgorithm>,
         block_idx: u64,
     ) -> Result<Option<Vec<u8>>> {
@@ -1619,11 +1610,7 @@ impl Overlay {
         if read == 0 {
             return Ok(None);
         }
-        if read < buf.len() {
-            for b in buf.iter_mut().skip(read) {
-                *b = 0;
-            }
-        }
+        buf[read..].fill(0);
         Ok(Some(buf))
     }
 
@@ -2348,7 +2335,6 @@ impl Overlay {
             if let Some(data) = self.read_full_block(
                 rel,
                 &path,
-                layer,
                 self.file_compression_for_layer(idx, rel),
                 block_idx,
             )? {
@@ -3078,7 +3064,7 @@ impl Overlay {
             _ => None,
         };
 
-        let mut reader = self.open_incremental_reader(inc_path, layer.compression)?;
+        let mut reader = self.open_incremental_reader(inc_path)?;
         let out = fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -3144,11 +3130,7 @@ impl Overlay {
         Ok(())
     }
 
-    fn open_incremental_reader(
-        &self,
-        path: &Path,
-        _compression: Option<CompressionAlgorithm>,
-    ) -> Result<Box<dyn Read>> {
+    fn open_incremental_reader(&self, path: &Path) -> Result<Box<dyn Read>> {
         let file = fs::File::open(path)?;
         Ok(Box::new(BufReader::new(file)))
     }

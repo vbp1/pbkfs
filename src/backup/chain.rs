@@ -77,4 +77,3 @@ impl BackupChain {
         Self::from_target_backup(store, &binding.backup_id)
     }
 }
-
