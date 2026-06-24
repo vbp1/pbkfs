@@ -2,11 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    backup::metadata::{BackupStore, CompressionAlgorithm},
-    binding::BindingRecord,
-    Error, Result,
-};
+use crate::{backup::metadata::BackupStore, binding::BindingRecord, Error, Result};
 
 use super::metadata::{BackupMetadata, BackupType};
 
@@ -18,19 +14,10 @@ pub enum ChainIntegrity {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub enum CompressionMix {
-    AllCompressed,
-    AllUncompressed,
-    Mixed,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BackupChain {
     pub target_backup_id: String,
     pub elements: Vec<BackupMetadata>,
-    pub compressed_mix: CompressionMix,
     pub integrity_state: ChainIntegrity,
-    pub compression_algorithms: Vec<CompressionAlgorithm>,
 }
 
 impl BackupChain {
@@ -75,15 +62,10 @@ impl BackupChain {
             return Err(Error::MissingBackup(target_backup_id.to_string()).into());
         }
 
-        let compressed_mix = classify_compression(&chain);
-        let compression_algorithms = compression_algorithms(&chain);
-
         Ok(Self {
             target_backup_id: target_backup_id.to_string(),
             elements: chain,
-            compressed_mix,
             integrity_state: integrity,
-            compression_algorithms,
         })
     }
 
@@ -96,36 +78,3 @@ impl BackupChain {
     }
 }
 
-fn classify_compression(chain: &[BackupMetadata]) -> CompressionMix {
-    let mut compressed = 0usize;
-    let mut uncompressed = 0usize;
-    for bk in chain {
-        if bk.is_compressed() {
-            compressed += 1;
-        } else {
-            uncompressed += 1;
-        }
-    }
-
-    match (compressed, uncompressed) {
-        (0, _) => CompressionMix::AllUncompressed,
-        (_, 0) => CompressionMix::AllCompressed,
-        _ => CompressionMix::Mixed,
-    }
-}
-
-fn compression_algorithms(chain: &[BackupMetadata]) -> Vec<CompressionAlgorithm> {
-    let mut set = HashSet::new();
-    for bk in chain {
-        if let Some(algo) = bk.compression_algorithm() {
-            set.insert(algo);
-        }
-    }
-    let mut list: Vec<_> = set.into_iter().collect();
-    list.sort_by_key(|a| match a {
-        CompressionAlgorithm::Zlib => 0,
-        CompressionAlgorithm::Lz4 => 1,
-        CompressionAlgorithm::Zstd => 2,
-    });
-    list
-}

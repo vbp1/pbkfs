@@ -283,20 +283,6 @@ impl Overlay {
         )
     }
 
-    pub fn new_with_algorithms<P: AsRef<Path>, Q: AsRef<Path>>(
-        base: P,
-        diff: Q,
-        compression_algorithms: Vec<CompressionAlgorithm>,
-    ) -> Result<Self> {
-        let layer = Layer {
-            root: base.as_ref().to_path_buf(),
-            compression: compression_algorithms.first().copied(),
-            incremental: false,
-            backup_mode: BackupMode::Full,
-        };
-        Self::new_with_layers_and_block_size(base, diff, vec![layer], DEFAULT_BLCKSZ)
-    }
-
     pub fn new_with_layers<P: AsRef<Path>, Q: AsRef<Path>>(
         base: P,
         diff: Q,
@@ -2001,7 +1987,6 @@ impl Overlay {
 
     fn fsync_pg_datafile(&self, rel: &Path, datasync: bool) -> Result<()> {
         let (patch_path, full_path) = self.delta_paths(rel);
-        let mut synced = false;
 
         if patch_path.exists() {
             let f = fs::File::open(&patch_path)?;
@@ -2010,7 +1995,6 @@ impl Overlay {
             } else {
                 f.sync_all()?;
             }
-            synced = true;
         }
 
         if full_path.exists() {
@@ -2020,7 +2004,6 @@ impl Overlay {
             } else {
                 f.sync_all()?;
             }
-            synced = true;
         }
 
         let diff_path = self.inner.diff.join(rel);
@@ -2031,12 +2014,8 @@ impl Overlay {
             } else {
                 f.sync_all()?;
             }
-            synced = true;
         }
 
-        if !synced {
-            // Nothing to sync: datafile untouched.
-        }
         Ok(())
     }
 

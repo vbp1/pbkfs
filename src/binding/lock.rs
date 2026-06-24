@@ -280,20 +280,6 @@ impl BindingRecord {
     }
 }
 
-impl LockMarker {
-    pub fn read(path: &Path) -> Result<Self> {
-        let data = std::fs::read(path)?;
-        let marker: LockMarker = serde_json::from_slice(&data)?;
-        Ok(marker)
-    }
-
-    pub fn from_diff_dir(path: &Path) -> Result<Self> {
-        let data = std::fs::read(path.join(LOCK_FILE))?;
-        let marker: LockMarker = serde_json::from_slice(&data)?;
-        Ok(marker)
-    }
-}
-
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
