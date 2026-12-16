@@ -114,9 +114,11 @@ For block-level reads, the overlay walks layers from newest → oldest:
 - If a layer is **incremental** and has a `.pagemap`, the pagemap acts as an existence filter:
   - if the bit is not set, the block is skipped in that layer.
 - Datafile page streams are stored in a pg_probackup format (`BackupPageHeader {block, compressed_size} + page_bytes`):
-  - pbkfs builds a per-file index (block→offset) once and reuses it for reads and logical length.
+  - Readers share an immutable block-to-offset index per physical file, so different layers of the same relation never share offsets.
+  - When `backup_content.control` declares a `page_header_map` slice, pbkfs reads only that slice. It validates zlib framing, CRC32C, block order, offsets, and the end-of-stream sentinel. Each requested page must match its on-disk header. The supported layout is the 24-byte little-endian `BackupPageHeader2` record.
+  - Without map metadata, pbkfs indexes the page stream directly. A declared but missing or invalid map is a read error, not a reason to use plain bytes or an older layer.
   - Per-page compression is handled via the layer’s compression algorithm.
-- For “format mismatch” cases, pbkfs falls back to a plain block read from the underlying file.
+- For unmapped FULL files with a page-stream format mismatch, pbkfs falls back to a plain block read.
 
 ### Logical length rules
 pbkfs reports a **logical size** (what PostgreSQL expects), not raw on-disk sizes in pg_probackup files:

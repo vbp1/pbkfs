@@ -1,5 +1,8 @@
 //! Copy-on-write overlay helpers used by tests and FUSE adapter.
 
+mod header_map;
+
+use header_map::HeaderMap;
 use std::{
     collections::{HashMap, HashSet},
     ffi::OsString,
@@ -68,6 +71,7 @@ struct FileMeta {
     external_dir_num: u32,
     n_blocks: Option<u64>,
     full_size: Option<u64>,
+    header_map: std::result::Result<Option<HeaderMap>, &'static str>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -83,6 +87,14 @@ struct BackupContentEntry {
     n_blocks: Option<String>,
     #[serde(rename = "full_size")]
     full_size: Option<String>,
+    #[serde(default)]
+    n_headers: serde_json::Value,
+    #[serde(default)]
+    hdr_off: serde_json::Value,
+    #[serde(default)]
+    hdr_size: serde_json::Value,
+    #[serde(default)]
+    hdr_crc: serde_json::Value,
 }
 
 #[derive(Debug, Clone)]
@@ -190,7 +202,7 @@ struct BlockCacheEntry {
     sources: HashMap<u64, BlockSource>,
     // Block indexes per physical path (layer or diff file) to avoid mixing
     // incremental/full variants of the same relation.
-    pg_block_index: HashMap<PathBuf, Vec<BlockIndexEntry>>,
+    pg_block_index: HashMap<PathBuf, Arc<BlockIndex>>,
     // Highest byte offset written via FUSE, used to extend logical length for
     // datafiles even when deltas are empty (no bitmap/full growth).
     max_written_end: Option<u64>,
@@ -205,6 +217,20 @@ struct BlockIndexEntry {
     block: u32,
     offset: u64,
     compressed_size: i32,
+}
+
+#[derive(Debug)]
+struct BlockIndex {
+    entries: Vec<BlockIndexEntry>,
+    mapped: bool,
+}
+
+// Map failures must never be interpreted as plain files or inherited pages.
+#[derive(Debug, thiserror::Error)]
+#[error("page_header_map for {path}: {source:#}")]
+struct MapError {
+    path: PathBuf,
+    source: anyhow::Error,
 }
 
 type DeltaFileLockMap = HashMap<u64, Arc<RwLock<()>>>;
@@ -856,9 +882,11 @@ impl Overlay {
             // For per-page stored files (all pg_probackup main-fork datafiles),
             // inspect BackupPageHeader stream to find highest block.
             let stream_len = match self.pg_block_index(rel, &path) {
-                Ok(index) if !index.is_empty() => {
-                    index.last().map(|e| self.block_offset(e.block as u64 + 1))
-                }
+                Err(err) if err.is::<MapError>() => return Err(err),
+                Ok(index) if !index.entries.is_empty() => index
+                    .entries
+                    .last()
+                    .map(|e| self.block_offset(e.block as u64 + 1)),
                 _ => None,
             };
 
@@ -1591,18 +1619,53 @@ impl Overlay {
         // Index is kept sorted by block, so use binary search instead of
         // scanning the whole slice on every page read.
         let target = match index
+            .entries
             .binary_search_by_key(&(block_idx as u32), |e| e.block)
             .ok()
-            .map(|i| &index[i])
+            .map(|i| &index.entries[i])
         {
             Some(v) => v,
             None => return Ok(None),
         };
 
-        let mut reader = fs::File::open(src)?;
-        reader.seek(SeekFrom::Start(target.offset))?;
-        let mut buf = vec![0u8; target.compressed_size as usize];
-        reader.read_exact(&mut buf)?;
+        let result = self.read_indexed_page(rel, src, target, compression, index.mapped);
+        if index.mapped {
+            return result.map_err(|source| {
+                MapError {
+                    path: src.to_owned(),
+                    source,
+                }
+                .into()
+            });
+        }
+        result
+    }
+
+    fn read_indexed_page(
+        &self,
+        rel: &Path,
+        src: &Path,
+        target: &BlockIndexEntry,
+        compression: Option<CompressionAlgorithm>,
+        mapped: bool,
+    ) -> Result<Option<Vec<u8>>> {
+        let file = fs::File::open(src)?;
+        let prefix = if mapped {
+            std::mem::size_of::<BackupPageHeader>()
+        } else {
+            0
+        };
+        let mut buf = vec![0u8; prefix + target.compressed_size as usize];
+        file.read_exact_at(&mut buf, target.offset - prefix as u64)?;
+        if mapped {
+            anyhow::ensure!(
+                buf[..4] == target.block.to_le_bytes()
+                    && buf[4..8] == target.compressed_size.to_le_bytes(),
+                "page header mismatch for block {}",
+                target.block
+            );
+            buf.drain(..prefix);
+        }
 
         let page = self.decompress_page_if_needed(compression, target.compressed_size, buf)?;
         if page.len() != self.inner.block_size.get() {
@@ -2658,6 +2721,7 @@ impl Overlay {
                 .and_then(|s| s.parse::<u32>().ok())
                 .unwrap_or(0);
 
+            let header_map = HeaderMap::parse(&entry);
             result.insert(
                 entry.path,
                 FileMeta {
@@ -2666,6 +2730,7 @@ impl Overlay {
                     external_dir_num,
                     n_blocks,
                     full_size,
+                    header_map,
                 },
             );
         }
@@ -3176,21 +3241,68 @@ impl Overlay {
     /// relation path and physical source file. Shared between logical length
     /// calculation and page reads so that we scan the on-disk page stream at
     /// most once per file.
-    fn pg_block_index(&self, rel: &Path, src: &Path) -> Result<Vec<BlockIndexEntry>> {
+    fn pg_block_index(&self, rel: &Path, src: &Path) -> Result<Arc<BlockIndex>> {
         let mut cache = self.inner.cache.lock().unwrap();
         let entry = cache.entry(rel.to_path_buf()).or_default();
         if let Some(idx) = entry.pg_block_index.get(src) {
-            return Ok(idx.clone());
+            return Ok(Arc::clone(idx));
         }
         drop(cache);
 
-        let built = self.build_pg_block_index(rel, src)?;
+        let built = match self.mapped_index(rel, src).map_err(|source| MapError {
+            path: src.to_owned(),
+            source,
+        })? {
+            Some(entries) => BlockIndex {
+                entries,
+                mapped: true,
+            },
+            None => BlockIndex {
+                entries: self.build_pg_block_index(rel, src)?,
+                mapped: false,
+            },
+        };
         let mut cache = self.inner.cache.lock().unwrap();
         let entry = cache.entry(rel.to_path_buf()).or_default();
-        entry
+        let index = entry
             .pg_block_index
-            .insert(src.to_path_buf(), built.clone());
-        Ok(built)
+            .entry(src.to_path_buf())
+            .or_insert_with(|| Arc::new(built));
+        Ok(Arc::clone(index))
+    }
+
+    fn mapped_index(&self, rel: &Path, src: &Path) -> Result<Option<Vec<BlockIndexEntry>>> {
+        let Some(layer) = self
+            .inner
+            .layers
+            .iter()
+            .find(|layer| src.strip_prefix(&layer.root) == Ok(rel))
+        else {
+            return Ok(None);
+        };
+        let root = &layer.root;
+        let meta = {
+            let mut cache = self.inner.file_meta.lock().unwrap();
+            let files = cache
+                .entry(root.clone())
+                .or_insert_with(|| Self::load_backup_content_for_root(root));
+            let key = rel.to_string_lossy();
+            files
+                .get(key.as_ref())
+                .or_else(|| files.get(&format!("database/{key}")))
+                .copied()
+        };
+        let Some(meta) = meta.filter(|m| m.is_datafile && m.external_dir_num == 0) else {
+            return Ok(None);
+        };
+        let Some(map) = meta
+            .header_map
+            .map_err(|name| anyhow::anyhow!("invalid or missing {name}"))?
+        else {
+            return Ok(None);
+        };
+        map.read(root, src, self.inner.block_size.get(), meta.n_blocks)
+            .map(Some)
     }
 
     fn build_pg_block_index(&self, rel: &Path, src: &Path) -> Result<Vec<BlockIndexEntry>> {
