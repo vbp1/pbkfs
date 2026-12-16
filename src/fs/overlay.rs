@@ -444,6 +444,11 @@ impl Overlay {
         let rel = relative.as_ref();
         let diff_path = self.inner.diff.join(rel);
         if diff_path.exists() {
+            if self.is_pg_datafile(rel) {
+                if let Some(len) = self.logical_len(rel)? {
+                    return self.read_range(rel, 0, len as usize);
+                }
+            }
             return Ok(Some(fs::read(diff_path)?));
         }
 
@@ -487,13 +492,13 @@ impl Overlay {
         let is_wal = self.is_pg_wal_child(rel);
         let diff_path = self.inner.diff.join(rel);
 
-        // If already in diff and the path is NOT present in any base layer
-        // (brand-new file), serve directly without block materialization to
-        // avoid copy-up on creation.
+        // A new relation's backing file carries its name, not its pages.
+        // Only ordinary files can bypass delta reconstruction here.
         let layers = self.matching_layers(rel);
         let is_datafile = self.is_pg_datafile(rel);
         let has_truncate_marker = is_datafile && self.truncate_marker_len(rel).is_some();
-        if layers.is_empty() && diff_path.exists() {
+        let diff_only = layers.is_empty() && diff_path.try_exists()?;
+        if diff_only && !is_datafile {
             let meta_len = fs::metadata(&diff_path)?.len();
             if offset >= meta_len {
                 self.inner
@@ -515,7 +520,7 @@ impl Overlay {
         }
 
         // Quick existence check to short-circuit missing files.
-        if layers.is_empty() && !has_truncate_marker {
+        if layers.is_empty() && !diff_only && !has_truncate_marker {
             return Ok(None);
         }
 
@@ -715,6 +720,11 @@ impl Overlay {
             // datafile in backup_content.control, treat it as absent (e.g.,
             // dropped relation) even if older backups still have the file.
             let Some(meta) = self.top_layer_datafile_meta(rel) else {
+                // A relation created after the backup has no catalog entry.
+                // Do not expose a dropped relation from an older layer.
+                if self.inner.diff.join(rel).try_exists()? && self.matching_layers(rel).is_empty() {
+                    return Ok(Some(self.diff_datafile_len(rel)?));
+                }
                 return Ok(None);
             };
 
@@ -762,8 +772,7 @@ impl Overlay {
         }
     }
 
-    /// Combine the backup's logical length with any extensions in the diff.
-    fn datafile_logical_len(&self, rel: &Path, meta: FileMeta) -> Result<Option<u64>> {
+    fn diff_datafile_len(&self, rel: &Path) -> Result<u64> {
         // Always derive logical length from all writable surfaces (diff copy,
         // delta patch/full) plus backup layers. Never rely on cached sizes:
         // PostgreSQL may extend relations via writes, and stale cached lengths
@@ -852,6 +861,12 @@ impl Overlay {
             }
         }
 
+        Ok(best)
+    }
+
+    /// Combine the backup's logical length with any extensions in the diff.
+    fn datafile_logical_len(&self, rel: &Path, meta: FileMeta) -> Result<Option<u64>> {
+        let mut best = self.diff_datafile_len(rel)?;
         // The target's block count includes inherited pages and reflects truncation.
         // Building a page index here would read every relation during readdirplus.
         if let Some(blocks) = meta.n_blocks {
@@ -1753,12 +1768,16 @@ impl Overlay {
         let block_size = self.inner.block_size.get() as u64;
         let file_lock = self.file_lock(rel);
         let _file_guard = file_lock.read();
+        // A write can be the first access after a remount. Load existing slots
+        // before opening (and potentially creating) either delta file.
+        let bitmap = self.inner.delta_index.get_or_load_bitmap(&patch_path)?;
         let patch_file = open_patch(&patch_path)?;
         let full_file = open_full(&full_path)?;
-        let bitmap = self.inner.delta_index.get_or_create_empty(&patch_path);
 
-        let truncate_marker = self.truncate_marker_path(rel);
-        let truncated_to_zero = truncate_marker.exists();
+        let truncated_to_zero = self.truncate_marker_path(rel).try_exists()?;
+        let new_relation = !truncated_to_zero
+            && self.top_layer_datafile_meta(rel).is_none()
+            && self.matching_layers(rel).is_empty();
         let mut written = 0usize;
         while written < data.len() {
             let absolute = offset + written as u64;
@@ -1899,12 +1918,26 @@ impl Overlay {
             written += chunk_len;
         }
 
-        if truncated_to_zero {
-            let next_len = self
-                .truncate_marker_len(rel)
-                .unwrap_or(0)
-                .max(offset.saturating_add(data.len() as u64));
-            self.write_truncate_marker_len(rel, next_len)?;
+        if truncated_to_zero || new_relation {
+            // Extending a relation with zero pages produces no delta slots.
+            // Serialize length updates so a shorter write cannot undo an extension.
+            drop(_file_guard);
+            let _guard = file_lock.write();
+            let end = offset.saturating_add(data.len() as u64);
+            if truncated_to_zero {
+                if self.truncate_marker_len(rel).is_some_and(|len| end > len) {
+                    self.write_truncate_marker_len(rel, end)?;
+                }
+            } else {
+                let file = fs::OpenOptions::new()
+                    .create(true)
+                    .truncate(false)
+                    .write(true)
+                    .open(self.inner.diff.join(rel))?;
+                if end > file.metadata()?.len() {
+                    file.set_len(end)?;
+                }
+            }
         }
 
         self.cleanup_file_lock(rel, &file_lock);
@@ -2071,8 +2104,11 @@ impl Overlay {
         }
 
         let diff_path = self.inner.diff.join(rel);
-        if diff_path.exists() {
-            let f = fs::File::open(&diff_path)?;
+        for path in [diff_path, self.truncate_marker_path(rel)] {
+            if !path.try_exists()? {
+                continue;
+            }
+            let f = fs::File::open(path)?;
             if datasync {
                 f.sync_data()?;
             } else {
@@ -2132,10 +2168,16 @@ impl Overlay {
             fs::create_dir_all(parent)?;
         }
         if size == 0 {
+            // Truncate is not unlink: FUSE must still resolve the inode for
+            // getattr, reopen and fsync, even without an underlying backup file.
+            fs::File::create(&diff_path)?;
             self.write_truncate_marker_len(rel, 0)?;
-            let _ = fs::remove_file(&diff_path);
-            let _ = fs::remove_file(&patch_path);
-            let _ = fs::remove_file(&full_path);
+            for path in [&patch_path, &full_path] {
+                match fs::remove_file(path) {
+                    Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err.into()),
+                    _ => {}
+                }
+            }
             self.inner.delta_index.invalidate(&patch_path);
             self.clear_block_locks_for(rel);
             self.clear_dirty_for_rel(rel);

@@ -143,7 +143,7 @@ FUSE operations are executed by a small internal worker pool. For each inode, wr
 ### PostgreSQL datafiles: delta storage (`.patch` + `.full`)
 Datafiles are optimized to avoid whole-file copy-up and to keep diffs compact.
 
-When a write is **8 KiB aligned** (offset and length are multiples of PostgreSQL `BLCKSZ`), pbkfs stores it as per-page delta:
+PBKFS splits writes at 8 KiB page boundaries and stores a delta per page:
 - It computes the “base page” by reading from backup layers only (ignoring any diff copy) to ensure deltas are relative to immutable backup data.
 - It applies the write chunk to the base page and computes a delta:
   - **Empty** (no changes): slot is cleared.
@@ -154,7 +154,8 @@ On disk:
 - `<rel>.patch`: sparse file with a fixed 512-byte slot per block number (plus a header).
   - Contains `SlotHeader { kind, flags, payload_len }` and optional payload.
 - `<rel>.full`: sparse file with a 4096-byte header and 8 KiB pages at fixed offsets.
-- An in-memory cached bitmap (loaded from `.patch`) tracks whether a block is Empty/Patch/FullRef for fast reads.
+- The first read or write after remount loads the block bitmap from `.patch` so a write preserves previously stored pages.
+- Relations created after the backup have a sparse backing file in the diff. It preserves the filename and zero-filled extensions; reads reconstruct pages from `.patch` and `.full` even when there is no backup layer for the relation.
 
 #### Patch file format (`*.patch`)
 The patch file is a sparse, fixed-slot index keyed by PostgreSQL block number (`blkno`, 0-based).
@@ -194,13 +195,13 @@ The v2 payload encodes byte-level modifications relative to the 8 KiB base page 
 
 If the computed patch does not fit into `504` bytes (`512 - 8`), pbkfs stores the full 8 KiB page in `*.full` and writes a `FULL_REF` slot in `*.patch`.
 
-If a datafile write is **not** 8 KiB aligned, pbkfs falls back to copy-up and writes into the diff file directly.
+For a partial page write, PBKFS applies any existing delta before changing the requested bytes, then computes the new delta against the original base page.
 
 ### Truncate and unlink for datafiles
 - Truncate of datafiles is implemented as a combination of:
   - setting the diff file length,
   - clearing delta slots beyond the new end and punching holes in `.full` where applicable,
-  - special handling for size `0` (drop delta artifacts and shadow the base relation as empty).
+  - for size `0`, removing delta artifacts and keeping an empty backing file so the relation can be reopened and synced. The `.pbkfs-truncate0` marker records the length and prevents reads from resurrecting old pages.
 - Unlink removes the diff copy plus `.patch`/`.full`, clears cached bitmaps and per-block locks.
 
 ### fsync and `--perf-unsafe`

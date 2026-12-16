@@ -2256,3 +2256,68 @@ mod header_map {
         Ok(())
     }
 }
+
+#[test]
+fn new_relation_reads_delta_and_preserves_zero_extension() -> pbkfs::Result<()> {
+    let base = tempdir()?;
+    let diff = tempdir()?;
+    let rel = Path::new("base/1/51551");
+    let path = diff.path().join(rel);
+    fs::create_dir_all(path.parent().unwrap())?;
+    fs::File::create(&path)?; // FUSE create leaves an empty backing file.
+    let overlay = Overlay::new(base.path(), diff.path())?;
+    let page = [0x53; BLCKSZ];
+    overlay.write_at(rel, 0, &page)?;
+    overlay.write_at(rel, BLCKSZ as u64 + 2, b"abc")?;
+    overlay.write_at(rel, 2 * BLCKSZ as u64, &[0; BLCKSZ])?;
+    overlay.fsync_path(rel, false)?;
+    let mut expected = vec![0; BLCKSZ * 3];
+    expected[..BLCKSZ].copy_from_slice(&page);
+    expected[BLCKSZ + 2..BLCKSZ + 5].copy_from_slice(b"abc");
+    for view in [overlay, Overlay::new(base.path(), diff.path())?] {
+        assert_eq!(view.logical_len_for(rel)?, Some(expected.len() as u64));
+        assert_eq!(view.read_range(rel, 0, expected.len())?.unwrap(), expected);
+        assert_eq!(view.read(rel)?.unwrap(), expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn new_relation_survives_zero_truncate_and_reopen() -> pbkfs::Result<()> {
+    let base = tempdir()?;
+    let diff = tempdir()?;
+    let rel = Path::new("base/1/51550");
+    let path = diff.path().join(rel);
+    fs::create_dir_all(path.parent().unwrap())?;
+    fs::File::create(&path)?;
+    let overlay = Overlay::new(base.path(), diff.path())?;
+    overlay.write_at(rel, 0, &[9; BLCKSZ])?;
+    overlay.truncate_pg_datafile(rel, 0)?;
+    assert_eq!(fs::metadata(&path)?.len(), 0);
+    let view = Overlay::new(base.path(), diff.path())?;
+    view.ensure_copy_up(rel)?;
+    view.fsync_path(rel, false)?;
+    assert_eq!(view.logical_len_for(rel)?, Some(0));
+    view.write_at(rel, 3, b"ok")?;
+    assert_eq!(view.read_range(rel, 0, BLCKSZ)?.unwrap(), b"\0\0\0ok");
+    Ok(())
+}
+
+#[test]
+fn new_relation_write_first_after_remount_preserves_other_pages() -> pbkfs::Result<()> {
+    let base = tempdir()?;
+    let diff = tempdir()?;
+    let rel = Path::new("base/1/51552");
+    let path = diff.path().join(rel);
+    fs::create_dir_all(path.parent().unwrap())?;
+    fs::File::create(path)?;
+    let overlay = Overlay::new(base.path(), diff.path())?;
+    overlay.write_at(rel, 0, &[7; BLCKSZ])?;
+    overlay.write_at(rel, BLCKSZ as u64, b"abcd")?;
+    drop(overlay);
+    let view = Overlay::new(base.path(), diff.path())?;
+    view.write_at(rel, BLCKSZ as u64 + 1, b"X")?;
+    assert_eq!(view.read_range(rel, BLCKSZ as u64, 4)?.unwrap(), b"aXcd");
+    assert_eq!(view.read_range(rel, 0, 3)?.unwrap(), [7; 3]);
+    Ok(())
+}
