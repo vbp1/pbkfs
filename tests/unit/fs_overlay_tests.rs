@@ -2108,3 +2108,151 @@ fn is_pg_datafile_patterns() {
     assert!(!overlay.is_pg_datafile(Path::new("base/16389/16402_ptrack")));
     assert!(!overlay.is_pg_datafile(Path::new("config/postgresql.conf")));
 }
+
+mod header_map {
+    use super::*;
+    const REL: &str = "base/1/1234";
+    const FULL: &[(u32, u32)] = &[(0, 0), (1, 8200), (0, 16400)];
+    // CRC32C over the raw BackupPageHeader2 array, including its sentinel.
+    const FULL_CRC: u32 = 474981651;
+
+    fn layer(
+        dir: &Path,
+        records: &[(u32, u32)],
+        crc: u32,
+        incremental: bool,
+    ) -> pbkfs::Result<Layer> {
+        let root = dir.join("database");
+        fs::create_dir_all(root.join("base/1"))?;
+        let mut file = fs::File::create(root.join(REL))?;
+        let mut raw = Vec::new();
+        for (i, &(block, pos)) in records.iter().enumerate() {
+            raw.extend([0; 8]);
+            raw.extend(block.to_le_bytes());
+            raw.extend(pos.to_le_bytes());
+            raw.extend([0; 8]);
+            if i + 1 < records.len() {
+                write_incremental_entry(
+                    &mut file,
+                    block,
+                    &[if incremental {
+                        b'X'
+                    } else {
+                        b'A' + u8::try_from(block)?
+                    }; BLCKSZ],
+                )?;
+            }
+        }
+        let bytes = compress_zlib_block(&raw)?;
+        fs::write(
+            dir.join("page_header_map"),
+            [b"prefix".as_slice(), &bytes, b"suffix"].concat(),
+        )?;
+        let meta = serde_json::json!({"path":REL,"is_datafile":"1","n_blocks":"2","n_headers":(records.len()-1).to_string(),"hdr_off":"6","hdr_size":bytes.len().to_string(),"hdr_crc":crc.to_string()});
+        fs::write(dir.join("backup_content.control"), meta.to_string())?;
+        Ok(Layer {
+            root,
+            compression: None,
+            incremental,
+            backup_mode: if incremental {
+                BackupMode::Delta
+            } else {
+                BackupMode::Full
+            },
+        })
+    }
+
+    #[test]
+    fn mapped_delta_inherits_full_pages_and_caches_both_indexes() -> pbkfs::Result<()> {
+        let dir = tempdir()?;
+        let full = layer(&dir.path().join("full"), FULL, FULL_CRC, false)?;
+        let inc = layer(
+            &dir.path().join("inc"),
+            &[(1, 0), (0, 8200)],
+            3222241841,
+            true,
+        )?;
+        let overlay =
+            Overlay::new_with_layers(dir.path(), dir.path().join("diff"), vec![inc, full])?;
+        assert_eq!(overlay.read_range(REL, 0, 1)?, Some(vec![b'A']));
+        for name in ["full", "inc"] {
+            fs::remove_file(dir.path().join(name).join("page_header_map"))?;
+        }
+        assert_eq!(overlay.read_range(REL, BLCKSZ as u64, 1)?, Some(vec![b'X']));
+        Ok(())
+    }
+
+    #[test]
+    fn mapped_read_skips_unrequested_headers_but_checks_requested_one() -> pbkfs::Result<()> {
+        let dir = tempdir()?;
+        let full = layer(dir.path(), FULL, FULL_CRC, false)?;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(full.root.join(REL))?
+            .write_all_at(&0i32.to_le_bytes(), 4)?;
+        let overlay = Overlay::new(&full.root, dir.path().join("diff"))?;
+        assert_eq!(overlay.read_range(REL, BLCKSZ as u64, 1)?, Some(vec![b'B']));
+        let err = overlay.read_range(REL, 0, 1).unwrap_err();
+        assert!(err.to_string().contains("page_header_map"), "{err:#}");
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_map_fields_and_short_or_trailing_data_are_errors() -> pbkfs::Result<()> {
+        for (field, value) in [
+            ("hdr_crc", serde_json::Value::Null),
+            ("hdr_off", serde_json::json!("18446744073709551615")),
+            ("n_headers", serde_json::json!("invalid")),
+            ("hdr_size", serde_json::json!("1")),
+            ("hdr_size", serde_json::json!("trailing")),
+        ] {
+            let dir = tempdir()?;
+            let full = layer(dir.path(), FULL, FULL_CRC, false)?;
+            let path = dir.path().join("backup_content.control");
+            let mut meta: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+            if value == "trailing" {
+                let len = meta[field].as_str().unwrap().parse::<usize>()?;
+                meta[field] = (len + 1).to_string().into();
+            } else {
+                meta[field] = value;
+            }
+            fs::write(path, meta.to_string())?;
+            let overlay = Overlay::new(&full.root, dir.path().join("diff"))?;
+            let err = overlay.read_range(REL, 0, 1).unwrap_err();
+            assert!(
+                err.to_string().contains("page_header_map"),
+                "{field}: {err:#}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_maps_must_not_read_plain_bytes_or_an_older_layer() -> pbkfs::Result<()> {
+        for (records, crc) in [
+            (FULL, 0),
+            (&[(0, 0), (1, 8201), (0, 16400)][..], 797122223),
+            (&[(1, 0), (0, 8200), (0, 16400)][..], 3045154618),
+        ] {
+            let dir = tempdir()?;
+            let full = layer(dir.path(), records, crc, false)?;
+            let overlay = Overlay::new(&full.root, dir.path().join("diff"))?;
+            let err = overlay.read_range(REL, 0, 1).unwrap_err();
+            assert!(err.to_string().contains("page_header_map"), "{err:#}");
+        }
+        let dir = tempdir()?;
+        let full = layer(&dir.path().join("full"), FULL, FULL_CRC, false)?;
+        let inc = layer(
+            &dir.path().join("inc"),
+            &[(1, 0), (0, 8200)],
+            3222241841,
+            true,
+        )?;
+        fs::remove_file(dir.path().join("inc/page_header_map"))?;
+        let overlay =
+            Overlay::new_with_layers(dir.path(), dir.path().join("diff"), vec![inc, full])?;
+        let err = overlay.read_range(REL, BLCKSZ as u64, 1).unwrap_err();
+        assert!(err.to_string().contains("page_header_map"), "{err:#}");
+        Ok(())
+    }
+}
