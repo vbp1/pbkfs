@@ -47,6 +47,28 @@ fn overlay_reads_base_and_writes_to_diff() -> pbkfs::Result<()> {
 }
 
 #[test]
+fn ordinary_file_truncate_overrides_backup_length() -> pbkfs::Result<()> {
+    let base = tempdir()?;
+    let diff = tempdir()?;
+    let rel = Path::new("postgresql.auto.conf");
+    let original = b"# original settings\n";
+    fs::write(base.path().join(rel), original)?;
+    let overlay = Overlay::new(base.path(), diff.path())?;
+    overlay.ensure_copy_up(rel)?;
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(overlay.diff_root().join(rel))?;
+
+    for len in [4, 0] {
+        file.set_len(len)?;
+        assert_eq!(overlay.logical_len_for(rel)?, Some(len));
+        assert_eq!(overlay.read_range(rel, len, 1)?, Some(Vec::new()));
+    }
+    assert_eq!(fs::read(base.path().join(rel))?, original);
+    Ok(())
+}
+
+#[test]
 fn overlay_creates_new_files_in_diff_only() -> pbkfs::Result<()> {
     let base = tempdir()?;
     let diff = tempdir()?;
@@ -790,6 +812,83 @@ fn page_mode_incremental_without_pagemap_falls_back() -> pbkfs::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn datafile_metadata_defers_open_until_page_read() -> pbkfs::Result<()> {
+    use std::{ffi::CString, io::ErrorKind, os::fd::FromRawFd};
+
+    let base = tempdir()?;
+    let diff = tempdir()?;
+    let rel = Path::new("base/1/2662");
+    let root = base.path().join("database");
+    let path = root.join(rel);
+    fs::create_dir_all(path.parent().unwrap())?;
+    write_incremental_entry(&mut fs::File::create(&path)?, 0, &[42; BLCKSZ])?;
+    fs::write(
+        base.path().join("backup_content.control"),
+        r#"{"path":"base/1/2662","is_datafile":"1","n_blocks":"1","full_size":"8192"}"#,
+    )?;
+
+    // SAFETY: inotify_init1 returns a new descriptor owned by this test.
+    let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: fd is valid and ownership is transferred exactly once.
+    let mut events = unsafe { fs::File::from_raw_fd(fd) };
+    let name = CString::new(path.as_os_str().as_encoded_bytes())?;
+    // SAFETY: name is NUL-terminated and lives through the call.
+    if unsafe { libc::inotify_add_watch(fd, name.as_ptr(), libc::IN_OPEN) } < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let overlay = Overlay::new(&root, diff.path())?;
+    assert_eq!(overlay.logical_len_for(rel)?, Some(BLCKSZ as u64));
+    let mut buf = [0; 256];
+    assert_eq!(
+        events.read(&mut buf).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+    assert_eq!(overlay.read_range(rel, 0, 1)?, Some(vec![42]));
+    assert!(events.read(&mut buf)? > 0);
+    Ok(())
+}
+
+#[test]
+fn target_block_count_limits_an_inherited_datafile() -> pbkfs::Result<()> {
+    let base = tempdir()?;
+    let diff = tempdir()?;
+    let rel = Path::new("base/1/2662");
+    let full = base.path().join("FULL/database");
+    let inc = base.path().join("DELTA/database");
+    fs::create_dir_all(full.join("base/1"))?;
+    fs::create_dir_all(&inc)?;
+    let mut file = fs::File::create(full.join(rel))?;
+    write_incremental_entry(&mut file, 0, &[42; BLCKSZ])?;
+    write_incremental_entry(&mut file, 1, &[43; BLCKSZ])?;
+    fs::write(
+        base.path().join("DELTA/backup_content.control"),
+        r#"{"path":"base/1/2662","is_datafile":"1","size":"-1","n_blocks":"1"}"#,
+    )?;
+    let layers = vec![
+        Layer {
+            root: inc,
+            compression: None,
+            incremental: true,
+            backup_mode: BackupMode::Delta,
+        },
+        Layer {
+            root: full,
+            compression: None,
+            incremental: false,
+            backup_mode: BackupMode::Full,
+        },
+    ];
+    let overlay = Overlay::new_with_layers(base.path(), diff.path(), layers)?;
+    assert_eq!(overlay.logical_len_for(rel)?, Some(BLCKSZ as u64));
+    assert_eq!(overlay.read_range(rel, 0, 1)?, Some(vec![42]));
+    Ok(())
+}
+
 #[test]
 fn page_mode_incremental_respects_full_size_metadata() -> pbkfs::Result<()> {
     let base = tempdir()?;
@@ -1094,7 +1193,8 @@ fn block_read_materializes_only_requested_blocks() -> pbkfs::Result<()> {
     // Diff file should exist with block 1 written but block 0 still a hole.
     let diff_path = overlay.diff_root().join(rel);
     let meta = fs::metadata(&diff_path)?;
-    assert!(meta.len() >= (BLCKSZ * 2) as u64);
+    assert_eq!(meta.len(), base_bytes.len() as u64);
+    assert_eq!(overlay.logical_len_for(rel)?, Some(meta.len()));
     // Sparse indicator: allocated bytes smaller than logical length.
     assert!(meta.blocks() * 512 < meta.len());
 
