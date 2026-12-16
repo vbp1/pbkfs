@@ -678,9 +678,8 @@ impl Overlay {
         }
 
         // For heap/index files stored in page-mode format, physical file size
-        // (with per-page headers/compression) is not the logical size. Derive
-        // length from the highest page number we can observe and cache the
-        // result per relation, invalidating it on writes/truncates.
+        // (with per-page headers/compression) is not the logical size. Cache
+        // the logical length per relation, invalidating it on writes/truncates.
         if self.is_pg_datafile(rel) {
             if let Some(len) = self.truncate_marker_len(rel) {
                 return Ok(Some(len));
@@ -689,9 +688,9 @@ impl Overlay {
             // If the top (target) backup does not list this relation as a
             // datafile in backup_content.control, treat it as absent (e.g.,
             // dropped relation) even if older backups still have the file.
-            if !self.top_layer_has_datafile(rel) {
+            let Some(meta) = self.top_layer_datafile_meta(rel) else {
                 return Ok(None);
-            }
+            };
 
             // Fast path: reuse cached logical length when available. Writes and
             // truncates clear this field to avoid stale sizes.
@@ -703,7 +702,7 @@ impl Overlay {
                 }
             }
 
-            let len = self.datafile_logical_len(rel)?;
+            let len = self.datafile_logical_len(rel, meta)?;
             if let Some(v) = len {
                 if let Ok(mut cache) = self.inner.cache.lock() {
                     let entry = cache.entry(rel.to_path_buf()).or_default();
@@ -713,13 +712,14 @@ impl Overlay {
             return Ok(len);
         }
 
-        // Always read current diff file size from disk, not cache.
-        // Files can be extended via writes, and cached sizes become stale.
-        let diff_len = fs::metadata(self.inner.diff.join(rel))
-            .map(|m| m.len())
-            .ok();
-        let mut best: u64 = diff_len.unwrap_or(0);
+        // An ordinary diff file owns its length, even after truncation to zero.
+        match fs::metadata(self.inner.diff.join(rel)) {
+            Ok(meta) => return Ok(Some(meta.len())),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
 
+        let mut best = 0;
         for (idx, path) in self.matching_layers(rel) {
             if let Ok(meta) = fs::metadata(&path) {
                 best = best.max(meta.len());
@@ -736,9 +736,8 @@ impl Overlay {
         }
     }
 
-    /// Compute logical length for PostgreSQL datafiles (tables and indexes)
-    /// using page indexes rather than raw compressed file sizes.
-    fn datafile_logical_len(&self, rel: &Path) -> Result<Option<u64>> {
+    /// Combine the backup's logical length with any extensions in the diff.
+    fn datafile_logical_len(&self, rel: &Path, meta: FileMeta) -> Result<Option<u64>> {
         // Always derive logical length from all writable surfaces (diff copy,
         // delta patch/full) plus backup layers. Never rely on cached sizes:
         // PostgreSQL may extend relations via writes, and stale cached lengths
@@ -823,6 +822,25 @@ impl Overlay {
                         best,
                         "logical_len_cache_written_end"
                     );
+                }
+            }
+        }
+
+        // The target's block count includes inherited pages and reflects truncation.
+        // Building a page index here would read every relation during readdirplus.
+        if let Some(blocks) = meta.n_blocks {
+            let len = blocks
+                .checked_mul(self.inner.block_size.get() as u64)
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "datafile length overflow")
+                })?;
+            return Ok(Some(best.max(len)));
+        }
+        // On incremental layers full_size may describe only the changed pages.
+        if !self.inner.layers[0].incremental {
+            if let Some(len) = meta.full_size {
+                if len % self.inner.block_size.get() as u64 == 0 {
+                    return Ok(Some(best.max(len)));
                 }
             }
         }
@@ -1366,6 +1384,9 @@ impl Overlay {
             if let Some(parent) = diff_path.parent() {
                 fs::create_dir_all(parent)?;
             }
+            // Capture the source length before creating the sparse diff file.
+            let data_end = offset.saturating_add(data.len() as u64);
+            let required_len = self.logical_len(rel)?.unwrap_or(data_end).max(data_end);
             let out = fs::OpenOptions::new()
                 .create(true)
                 .read(true)
@@ -1373,13 +1394,6 @@ impl Overlay {
                 .truncate(false)
                 .open(&diff_path)?;
             out.write_all_at(&data, offset)?;
-            // Preserve the logical file length reported by source layers without
-            // artificially extending to full block size for small files.
-            let data_end = offset.saturating_add(data.len() as u64);
-
-            // Compute fresh logical length to avoid stale sizes.
-            let logical_len = self.logical_len(rel)?.unwrap_or(data_end);
-            let required_len = logical_len.max(data_end);
             if out.metadata()?.len() < required_len {
                 out.set_len(required_len)?;
             }
@@ -2436,34 +2450,17 @@ impl Overlay {
 
     pub fn top_layer_has_datafile(&self, relative: impl AsRef<Path>) -> bool {
         let rel = relative.as_ref();
+        self.is_pg_datafile(rel) && self.top_layer_datafile_meta(rel).is_some()
+    }
 
-        if !self.is_pg_datafile(rel) {
-            return false;
-        }
-
-        let top_root = match self.inner.layers.first() {
-            Some(layer) => layer.root.clone(),
-            None => return false,
-        };
-
-        let mut cache = match self.inner.file_meta.lock() {
-            Ok(c) => c,
-            Err(_) => return false,
-        };
-
-        let layer_map = if let Some(m) = cache.get(&top_root) {
-            m
-        } else {
-            let map = Self::load_backup_content_for_root(&top_root);
-            cache.insert(top_root.clone(), map);
-            cache.get(&top_root).unwrap()
-        };
-
-        if let Some(meta) = Self::lookup_file_meta(layer_map, rel) {
-            meta.is_datafile && meta.external_dir_num == 0
-        } else {
-            false
-        }
+    fn top_layer_datafile_meta(&self, rel: &Path) -> Option<FileMeta> {
+        let root = &self.inner.layers.first()?.root;
+        let mut cache = self.inner.file_meta.lock().ok()?;
+        let layer_map = cache
+            .entry(root.clone())
+            .or_insert_with(|| Self::load_backup_content_for_root(root));
+        Self::lookup_file_meta(layer_map, rel)
+            .filter(|meta| meta.is_datafile && meta.external_dir_num == 0)
     }
 
     /// Return names of virtual datafiles that exist only in backup metadata
