@@ -131,8 +131,21 @@ Other files may be served through an already-open host file descriptor for perfo
 
 1) **Non-materializing mode** (used for datafiles, and for `pg_wal/*` under `--no-wal`)  
    - Does *not* create/extend a diff copy just because of reads.
-   - For unmodified relations with `page_header_map`, `read_mapped_range()` reads up to 128 adjacent stream records at once. It fills requested blocks newest-first, skipping shadowed pages and validating each selected header. These reads use the shared index directly, bypassing the per-block source cache and its hit/miss counters.
-   - Relations with local changes, truncation markers, explicit `.pagemap` filters or unmapped streams use `read_block_data()` for each touched block:
+   - For relations with `page_header_map`, `read_mapped_range()` reads up to
+     128 adjacent stream records at once. It fills requested blocks
+     newest-first, skipping shadowed pages and validating each selected header.
+     These reads use the shared index directly, bypassing the per-block source
+     cache and its hit/miss counters.
+   - For 8 KiB pages with local deltas, the reader snapshots each changed slot
+     or FULL page under its block lock. A FULL page shadows all backup layers.
+     PATCH and PATCH_LZ4 need the whole original page, even for an unaligned
+     request. The reader fetches the base pages in batches without holding
+     block locks, applies the captured patches, then returns the requested
+     bytes. The relation read lock excludes truncation and removal throughout
+     the request.
+   - Plain diff copies with possible sparse holes, truncation markers, explicit
+     `.pagemap` filters, unmapped streams and deltas with nonstandard block
+     sizes use `read_block_data()` for each touched block:
      - If a datafile delta exists in `pbk_diff` (`.patch`/`.full`), it is applied first.
      - Otherwise it locates a base block in the backup layers and reconstructs it.
      - Missing blocks for datafiles are treated as **zero pages** (important for WAL replay extending relations).
@@ -143,6 +156,19 @@ Other files may be served through an already-open host file descriptor for perfo
    - After materialization, the response is read from the diff file.
 
 ### How base blocks are found (layer traversal)
+The overlay caches the physical layer paths and the presence of `.pagemap`
+filters for each relation, not the mutable contents or length of the diff.
+Failed filesystem probes do not publish a partial layer list. The backup must
+remain immutable for the lifetime of the mount.
+
+Page-stream reads share a mount-local LRU cache keyed by physical path.
+At mount time, its capacity is set to one quarter of the process's soft
+`RLIMIT_NOFILE`, rounded down and capped at 8192 descriptors. A soft limit
+below four disables retention. Reads use positional I/O. Eviction does not
+interrupt in-flight reads. I/O errors remove the failing descriptor and
+propagate to the caller. This cache is separate from FUSE open handles. It
+never stores writable diff files or WAL files.
+
 For block-level reads, the overlay walks layers from newest → oldest:
 - If a layer is **incremental** and has a `.pagemap`, the pagemap acts as an existence filter:
   - if the bit is not set, the block is skipped in that layer.

@@ -2228,6 +2228,109 @@ mod header_map {
     }
 
     #[test]
+    fn mapped_ranges_mix_full_patches_and_inherited_pages_after_remount() -> pbkfs::Result<()> {
+        let dir = tempdir()?;
+        let records: Vec<_> = (0..=130).map(|i| (i, 8200 * i)).collect();
+        let full = layer(&dir.path().join("full"), &records, 550292382, false)?;
+        let inc = layer(
+            &dir.path().join("inc"),
+            &[(1, 0), (0, 8200)],
+            3222241841,
+            true,
+        )?;
+        let control = inc.root.parent().unwrap().join("backup_content.control");
+        let mut meta: serde_json::Value = serde_json::from_slice(&fs::read(&control)?)?;
+        meta["n_blocks"] = "130".into();
+        fs::write(control, meta.to_string())?;
+        let open = || {
+            Overlay::new_with_layers(
+                dir.path(),
+                dir.path().join("diff"),
+                vec![inc.clone(), full.clone()],
+            )
+        };
+        let view = open()?;
+        let mut expected = view.read_range(REL, 0, 130 * BLCKSZ)?.unwrap();
+        for (block, page) in [(127, delta_fixture::dense_page(77)), (128, [42; BLCKSZ])] {
+            let start = block * BLCKSZ;
+            view.write_at(REL, start as u64, &page)?;
+            expected[start..start + BLCKSZ].copy_from_slice(&page);
+        }
+        view.write_at(REL, BLCKSZ as u64 + 9, b"delta")?;
+        expected[BLCKSZ + 9..BLCKSZ + 14].copy_from_slice(b"delta");
+        drop(view);
+        // The local FULL shadows a corrupt backup header. Adjacent PATCHes still need their bases.
+        fs::OpenOptions::new()
+            .write(true)
+            .open(full.root.join(REL))?
+            .write_all_at(&999u32.to_le_bytes(), 127 * 8200)?;
+        let view = open()?;
+        assert_eq!(
+            view.read_range(REL, 3, expected.len() - 9)?.unwrap(),
+            &expected[3..expected.len() - 6]
+        );
+        let (patch, _) = view.delta_paths(Path::new(REL));
+        let file = fs::OpenOptions::new().read(true).write(true).open(patch)?;
+        let checksum = 129 * 512 + 8;
+        let mut b = [0];
+        file.read_exact_at(&mut b, checksum)?;
+        file.write_all_at(&[b[0] ^ 1], checksum)?;
+        let err = view
+            .read_range(REL, 127 * BLCKSZ as u64, BLCKSZ + 1)
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("CRC32C"), "{err:#}");
+        Ok(())
+    }
+
+    #[test]
+    fn mapped_range_reads_backup_after_reverting_the_last_patch() -> pbkfs::Result<()> {
+        let dir = tempdir()?;
+        let full = layer(dir.path(), FULL, FULL_CRC, false)?;
+        let view = Overlay::new(&full.root, dir.path().join("diff"))?;
+        view.write_at(REL, BLCKSZ as u64, b"X")?;
+        view.write_at(REL, BLCKSZ as u64, b"B")?;
+        assert_eq!(
+            view.read_range(REL, BLCKSZ as u64 - 1, 2)?,
+            Some(b"AB".to_vec())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn mapped_read_never_tears_a_page_during_slot_transitions() -> pbkfs::Result<()> {
+        let dir = tempdir()?;
+        let full = layer(dir.path(), FULL, FULL_CRC, false)?;
+        let view = Overlay::new(&full.root, dir.path().join("diff"))?;
+        let mut small = [b'B'; BLCKSZ];
+        small[9] = 0;
+        let pages = [
+            small,
+            [7; BLCKSZ],
+            delta_fixture::dense_page(18),
+            [b'B'; BLCKSZ],
+        ];
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                barrier.wait();
+                for page in pages.iter().cycle().take(160) {
+                    view.write_at(REL, BLCKSZ as u64, page).unwrap();
+                }
+            });
+            barrier.wait();
+            for _ in 0..160 {
+                let bytes = view
+                    .read_range(REL, BLCKSZ as u64 - 1, BLCKSZ + 1)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(bytes[0], b'A');
+                assert!(pages.iter().any(|p| p[..] == bytes[1..]));
+            }
+        });
+        Ok(())
+    }
+
+    #[test]
     fn mapped_range_validates_each_selected_header_only() -> pbkfs::Result<()> {
         let dir = tempdir()?;
         let full = layer(&dir.path().join("full"), FULL, FULL_CRC, false)?;
@@ -2250,6 +2353,26 @@ mod header_map {
             overlay.read_range(REL, BLCKSZ as u64 - 1, 2)?,
             Some(b"AX".to_vec())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn failed_layer_probe_does_not_cache_an_incomplete_chain() -> pbkfs::Result<()> {
+        let dir = tempdir()?;
+        let full = layer(&dir.path().join("full"), FULL, FULL_CRC, false)?;
+        let inc = layer(&dir.path().join("inc"), FULL, FULL_CRC, true)?;
+        let path = inc.root.join(REL);
+        let saved = path.with_extension("saved");
+        fs::rename(&path, &saved)?;
+        std::os::unix::fs::symlink(&path, &path)?;
+        let view = Overlay::new_with_layers(dir.path(), dir.path().join("diff"), vec![inc, full])?;
+        let err = view.read_range(REL, 0, 1).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().unwrap().raw_os_error(),
+            Some(libc::ELOOP)
+        );
+        fs::rename(saved, &path)?;
+        assert_eq!(view.read_range(REL, 0, 1)?, Some(b"X".to_vec()));
         Ok(())
     }
 

@@ -158,11 +158,26 @@ pub(super) fn read_patched_page(
     base: &[u8; PAGE_SIZE],
 ) -> Result<[u8; PAGE_SIZE]> {
     let (kind, _, payload) = read_patch_slot(file, block)?;
+    apply_patch_payload(kind, &payload, block, base)
+}
+
+/// Apply a validated slot snapshot after releasing its block lock.
+pub(super) fn apply_patch_payload(
+    kind: SlotKind,
+    payload: &[u8],
+    block: u64,
+    base: &[u8; PAGE_SIZE],
+) -> Result<[u8; PAGE_SIZE]> {
     match kind {
-        SlotKind::Patch => apply_patch_v2(base, &payload),
+        SlotKind::Patch => apply_patch_v2(base, payload),
         SlotKind::PatchLz4 => {
             // The slot header has already guaranteed a checksum and a nonempty block.
-            let (checksum, compressed) = payload.split_at(CRC_LEN);
+            let (checksum, compressed) =
+                payload
+                    .split_at_checked(CRC_LEN)
+                    .ok_or_else(|| Error::CorruptedPatch {
+                        reason: format!("short PATCH_LZ4 checksum at block {block}"),
+                    })?;
             let mut page = [0; PAGE_SIZE];
             let n = lz4_flex::block::decompress_into_with_dict(compressed, &mut page, base)
                 .map_err(|e| Error::CorruptedPatch {
