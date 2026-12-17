@@ -279,3 +279,48 @@ fn delta_storage_keeps_patch_files_small() -> pbkfs::Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn concurrent_first_reads_preserve_the_whole_file_length() -> pbkfs::Result<()> {
+    let base = tempdir()?;
+    let diff = tempdir()?;
+    let overlay = Overlay::new(base.path(), diff.path())?;
+    const BLOCK: usize = 8192;
+    const READERS: usize = 8;
+    let bytes: Vec<u8> = (0..(READERS - 1) * BLOCK + 257)
+        .map(|i| (i / BLOCK + 1) as u8)
+        .collect();
+    // Each file gives the readers a fresh first copy-up. The last block is short.
+    let files: Vec<_> = (0..32).map(|i| format!("data-{i}.bin")).collect();
+    for name in &files {
+        fs::write(base.path().join(name), &bytes)?;
+    }
+    let start = std::sync::Barrier::new(READERS);
+    thread::scope(|scope| {
+        for block in 0..READERS {
+            let (view, start, files, bytes) = (&overlay, &start, &files, &bytes);
+            scope.spawn(move || {
+                let offset = block * BLOCK;
+                let expected = &bytes[offset..bytes.len().min(offset + BLOCK)];
+                // Do not leave other readers waiting at a barrier on failure.
+                let mut results = Vec::new();
+                for name in files {
+                    start.wait();
+                    results.push(view.read_range(name, offset as u64, BLOCK));
+                }
+                for result in results {
+                    let data = result.unwrap().unwrap();
+                    assert_eq!(data.len(), expected.len());
+                    assert_eq!(data, expected);
+                }
+            });
+        }
+    });
+    for name in files {
+        assert_eq!(
+            fs::metadata(overlay.diff_root().join(name))?.len(),
+            bytes.len() as u64
+        );
+    }
+    Ok(())
+}

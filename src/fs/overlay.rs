@@ -455,6 +455,8 @@ impl Overlay {
                     return self.read_range(rel, 0, len as usize);
                 }
             }
+            let lock = self.file_lock(rel);
+            let _guard = lock.read();
             return Ok(Some(fs::read(diff_path)?));
         }
 
@@ -699,6 +701,12 @@ impl Overlay {
     }
 
     fn logical_len(&self, rel: &Path) -> Result<Option<u64>> {
+        // A newly created sparse copy is not authoritative until the first
+        // block and the file's full logical length are both in place.
+        let is_datafile = self.is_pg_datafile(rel);
+        let lock = (!is_datafile).then(|| self.file_lock(rel));
+        let _guard = lock.as_ref().map(|lock| lock.read());
+
         // For PostgreSQL transaction/status files we should not combine lengths
         // from multiple backups: use the diff file if present, otherwise the
         // file from the newest matching layer only.
@@ -720,7 +728,7 @@ impl Overlay {
         // For heap/index files stored in page-mode format, physical file size
         // (with per-page headers/compression) is not the logical size. Cache
         // the logical length per relation, invalidating it on writes/truncates.
-        if self.is_pg_datafile(rel) {
+        if is_datafile {
             if let Some(len) = self.truncate_marker_len(rel) {
                 return Ok(Some(len));
             }
@@ -1439,6 +1447,8 @@ impl Overlay {
             // Capture the source length before creating the sparse diff file.
             let data_end = offset.saturating_add(data.len() as u64);
             let required_len = self.logical_len(rel)?.unwrap_or(data_end).max(data_end);
+            let lock = self.file_lock(rel);
+            let _guard = lock.write();
             let out = fs::OpenOptions::new()
                 .create(true)
                 .read(true)
@@ -2878,6 +2888,8 @@ impl Overlay {
     /// Ensure a diff-side copy exists for the provided relative path, performing
     /// a decompress-on-first-read copy-up using the layer's compression algorithm.
     pub fn ensure_copy_up(&self, rel: &Path) -> Result<()> {
+        let lock = (!self.is_pg_datafile(rel)).then(|| self.file_lock(rel));
+        let _guard = lock.as_ref().map(|lock| lock.write());
         let diff_path = self.inner.diff.join(rel);
         if diff_path.exists() {
             return Ok(());
