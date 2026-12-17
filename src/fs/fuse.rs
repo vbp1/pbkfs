@@ -307,6 +307,7 @@ impl FsTask {
                     if is_wal {
                         if let Some(state) = wal_state {
                             if !state.present {
+                                error!(operation="read", path=%rel.display(), offset, size, errno=ENOENT, reason="missing WAL state", "fs_worker_task_failed");
                                 ok = false;
                                 reply.error(ENOENT);
                                 // handled
@@ -356,10 +357,12 @@ impl FsTask {
                             }
                         }
                         Ok(None) => {
+                            error!(operation="read", path=%rel.display(), offset, size, errno=ENOENT, reason="path absent from overlay", "fs_worker_task_failed");
                             ok = false;
                             reply.error(ENOENT);
                         }
-                        Err(_) => {
+                        Err(err) => {
+                            error!(operation="read", path=%rel.display(), offset, size, errno=EIO, error=%format_args!("{err:#}"), "fs_worker_task_failed");
                             ok = false;
                             reply.error(EIO);
                         }
@@ -372,6 +375,7 @@ impl FsTask {
                             reply.data(&buf);
                         }
                         Err(err) => {
+                            error!(operation="read_handle", path=%rel.display(), offset, size, errno=err.raw_os_error().unwrap_or(EIO), error=%err, "fs_worker_task_failed");
                             ok = false;
                             reply.error(err.raw_os_error().unwrap_or(EIO));
                         }
@@ -380,10 +384,12 @@ impl FsTask {
                     match overlay.read_range(&rel, offset, size) {
                         Ok(Some(bytes)) => reply.data(&bytes),
                         Ok(None) => {
+                            error!(operation="read", path=%rel.display(), offset, size, errno=ENOENT, reason="path absent from overlay", "fs_worker_task_failed");
                             ok = false;
                             reply.error(ENOENT);
                         }
-                        Err(_) => {
+                        Err(err) => {
+                            error!(operation="read", path=%rel.display(), offset, size, errno=EIO, error=%format_args!("{err:#}"), "fs_worker_task_failed");
                             ok = false;
                             reply.error(EIO);
                         }
@@ -405,8 +411,9 @@ impl FsTask {
 
                 let start_off = offset.max(0) as u64;
                 if let Err(err) = overlay.write_at(&rel, start_off, &data) {
-                    debug!(
-                        error = ?err,
+                    error!(
+                        operation = "write",
+                        error = %format_args!("{err:#}"),
                         path = %rel.display(),
                         offset = start_off,
                         len = data.len(),
@@ -462,6 +469,7 @@ impl FsTask {
                 pending_ops.wait_for_preceding(ino, seq);
 
                 if let Err(err) = overlay.fsync_path(&rel, datasync) {
+                    error!(operation="fsync", path=%rel.display(), ino, seq, datasync, error=%format_args!("{err:#}"), "fs_worker_task_failed");
                     ok = false;
                     reply.error(OverlayFs::err_from_anyhow(err));
                 } else {

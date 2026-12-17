@@ -436,6 +436,9 @@ pub fn create_full(path: &Path) -> Result<()> {
         .truncate(true)
         .open(path)?;
 
+    #[cfg(test)]
+    creation_tests::before_full_header();
+
     let mut header = vec![0u8; FULL_HEADER_SIZE as usize];
     header[..FULL_MAGIC.len()].copy_from_slice(FULL_MAGIC);
     header[8..10].copy_from_slice(&FULL_VERSION.to_le_bytes());
@@ -724,3 +727,7 @@ pub fn load_bitmap_from_patch(path: &Path) -> Result<BlockBitmap> {
 
     Ok(bm)
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/fs_delta_creation_tests.rs"]
+mod creation_tests;

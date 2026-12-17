@@ -2148,7 +2148,7 @@ mod header_map {
             dir.join("page_header_map"),
             [b"prefix".as_slice(), &bytes, b"suffix"].concat(),
         )?;
-        let meta = serde_json::json!({"path":REL,"is_datafile":"1","n_blocks":"2","n_headers":(records.len()-1).to_string(),"hdr_off":"6","hdr_size":bytes.len().to_string(),"hdr_crc":crc.to_string()});
+        let meta = serde_json::json!({"path":REL,"is_datafile":"1","n_blocks":(records.len()-1).max(2).to_string(),"n_headers":(records.len()-1).to_string(),"hdr_off":"6","hdr_size":bytes.len().to_string(),"hdr_crc":crc.to_string()});
         fs::write(dir.join("backup_content.control"), meta.to_string())?;
         Ok(Layer {
             root,
@@ -2179,6 +2179,89 @@ mod header_map {
             fs::remove_file(dir.path().join(name).join("page_header_map"))?;
         }
         assert_eq!(overlay.read_range(REL, BLCKSZ as u64, 1)?, Some(vec![b'X']));
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_first_read_spans_multiple_mapped_runs() -> pbkfs::Result<()> {
+        let dir = tempdir()?;
+        let records: Vec<_> = (0..=130).map(|i| (i, 8200 * i)).collect();
+        let full = layer(dir.path(), &records, 550292382, false)?;
+        let overlay = Overlay::new(&full.root, dir.path().join("diff"))?;
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    start.wait();
+                    let bytes = overlay.read_range(REL, 0, 130 * BLCKSZ).unwrap().unwrap();
+                    assert_eq!(bytes.len(), 130 * BLCKSZ);
+                    for (i, page) in bytes.chunks_exact(BLCKSZ).enumerate() {
+                        assert!(page.iter().all(|b| *b == b'A' + i as u8));
+                    }
+                });
+            }
+        });
+        assert!(!overlay.diff_root().join(REL).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn mapped_ranges_preserve_partial_edges_and_local_changes() -> pbkfs::Result<()> {
+        let dir = tempdir()?;
+        let full = layer(dir.path(), FULL, FULL_CRC, false)?;
+        let overlay = Overlay::new(&full.root, dir.path().join("diff"))?;
+        let read = || overlay.read_range(REL, (BLCKSZ - 2) as u64, 5);
+        assert_eq!(read()?, Some(b"AABBB".to_vec()));
+        assert_eq!(
+            overlay.read_range(REL, 3, 2 * BLCKSZ)?.unwrap().len(),
+            2 * BLCKSZ - 3
+        );
+        overlay.write_at(REL, BLCKSZ as u64, b"Z")?;
+        assert_eq!(read()?, Some(b"AAZBB".to_vec()));
+        overlay.truncate_pg_datafile(Path::new(REL), 0)?;
+        overlay.truncate_pg_datafile(Path::new(REL), (2 * BLCKSZ) as u64)?;
+        assert_eq!(read()?, Some(vec![0; 5]));
+        Ok(())
+    }
+
+    #[test]
+    fn mapped_range_validates_each_selected_header_only() -> pbkfs::Result<()> {
+        let dir = tempdir()?;
+        let full = layer(&dir.path().join("full"), FULL, FULL_CRC, false)?;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(full.root.join(REL))?
+            .write_all_at(&42u32.to_le_bytes(), 8200)?;
+        let overlay = Overlay::new(&full.root, dir.path().join("one"))?;
+        let err = overlay.read_range(REL, 0, BLCKSZ + 1).unwrap_err();
+        assert!(format!("{err:#}").contains("header mismatch for block 1"));
+        let inc = layer(
+            &dir.path().join("inc"),
+            &[(1, 0), (0, 8200)],
+            3222241841,
+            true,
+        )?;
+        let overlay =
+            Overlay::new_with_layers(dir.path(), dir.path().join("two"), vec![inc, full])?;
+        assert_eq!(
+            overlay.read_range(REL, BLCKSZ as u64 - 1, 2)?,
+            Some(b"AX".to_vec())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn mapped_ranges_honor_incremental_pagemap() -> pbkfs::Result<()> {
+        let dir = tempdir()?;
+        let full = layer(&dir.path().join("full"), FULL, FULL_CRC, false)?;
+        let inc = layer(&dir.path().join("inc"), FULL, FULL_CRC, true)?;
+        fs::write(inc.root.join(REL).with_extension("pagemap"), [1])?;
+        let overlay =
+            Overlay::new_with_layers(dir.path(), dir.path().join("diff"), vec![inc, full])?;
+        assert_eq!(
+            overlay.read_range(REL, BLCKSZ as u64 - 1, 2)?,
+            Some(b"XB".to_vec())
+        );
         Ok(())
     }
 
