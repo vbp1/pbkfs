@@ -1,6 +1,12 @@
 //! Implementation of `pbkfs stat` subcommand.
 
-use std::path::PathBuf;
+use std::{
+    fs::{self, OpenOptions},
+    io::Write,
+    os::unix::{fs::OpenOptionsExt, io::AsRawFd},
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 use clap::{Args, ValueEnum};
 use serde_json;
@@ -59,6 +65,26 @@ pub fn execute(args: StatArgs) -> Result<()> {
         return Err(Error::Cli("mount process not running (stale PID file)".into()).into());
     }
 
+    // Serialize stat clients through the existing worker-owned file. Opening
+    // with O_TRUNC would erase another client's response before locking it.
+    let mut snapshot = OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&stat_path)?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while unsafe { libc::flock(snapshot.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::WouldBlock || Instant::now() >= deadline {
+            return Err(err.into());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if !crate::cli::pid::pid_matches_record(&record) {
+        return Err(Error::Cli("mount process not running (stale PID file)".into()).into());
+    }
+    // Invalidate the previous response before signalling. Identical snapshots
+    // are valid; neither their contents nor mtime can establish freshness.
+    snapshot.set_len(0)?;
     let sig = if args.counters_reset {
         libc::SIGUSR2
     } else {
@@ -72,47 +98,40 @@ pub fn execute(args: StatArgs) -> Result<()> {
         return Err(Error::Cli(format!("failed to signal mount process: {err}")).into());
     }
 
-    // Read stat file and wait briefly for the worker to update it after signalling.
-    // The file may already exist (initialized to "{}"), so we must wait for a "fresh" payload.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    let mut last_bytes: Option<Vec<u8>> = None;
-    let value: serde_json::Value = loop {
-        match std::fs::read(&stat_path) {
-            Ok(bytes) => {
-                last_bytes = Some(bytes.clone());
-                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                    if v.get("overlay").is_some() && v.get("fuse").is_some() {
-                        break v;
-                    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let value = loop {
+        let bytes = fs::read(&stat_path)?;
+        if !bytes.is_empty() {
+            match serde_json::from_slice::<serde_json::Value>(&bytes) {
+                Ok(v) => {
+                    anyhow::ensure!(
+                        v["pid"].as_i64() == Some(i64::from(record.pid))
+                            && v["overlay"].is_object()
+                            && v["fuse"].is_object(),
+                        "invalid stats from mount process {}",
+                        record.pid
+                    );
+                    break v;
                 }
+                Err(e) if e.is_eof() && Instant::now() < deadline => {}
+                Err(e) => return Err(e.into()),
             }
-            Err(_e) if std::time::Instant::now() < deadline => {}
-            Err(e) => return Err(Error::Io(e).into()),
         }
-
-        if std::time::Instant::now() >= deadline {
-            let raw = last_bytes
-                .as_deref()
-                .map(|b| String::from_utf8_lossy(b).to_string())
-                .unwrap_or_else(|| "<missing>".into());
-            return Err(Error::Cli(format!("failed to read fresh stats (timeout): {raw}")).into());
+        if Instant::now() >= deadline {
+            return Err(Error::Cli("failed to read fresh stats (timeout)".into()).into());
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(10));
     };
 
     match args.format {
-        StatFormat::Json => {
-            let out = serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string());
-            println!("{out}");
-            let _ = std::fs::write(&stat_path, out.as_bytes());
-        }
+        StatFormat::Json => println!("{}", serde_json::to_string_pretty(&value)?),
         StatFormat::Text => {
             let out = format_text(&value);
+            snapshot.set_len(0)?;
+            snapshot.write_all(out.as_bytes())?;
             println!("{out}");
-            let _ = std::fs::write(&stat_path, out.as_bytes());
         }
     }
-
     Ok(())
 }
 

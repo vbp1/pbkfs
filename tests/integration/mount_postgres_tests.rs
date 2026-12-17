@@ -1068,59 +1068,59 @@ fn stat_command_dumps_and_resets_counters_when_fuse_available() -> pbkfs::Result
         anyhow::bail!("unexpected mount failure: {stderr}");
     }
 
-    // Generate some traffic to bump counters.
-    let base_path = mnt.path().join("data/base.txt");
-    let _ = fs::read(&base_path)?;
-    fs::write(&base_path, b"from-diff")?;
-    assert_eq!(b"from-diff".as_slice(), fs::read(&base_path)?.as_slice());
-
-    let out = Command::new(pbkfs_bin())
-        .arg("stat")
-        .arg("--mnt-path")
-        .arg(mnt.path())
-        .arg("--format")
-        .arg("json")
-        .arg("--counters-reset")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .expect("stat should run");
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        if stderr.contains("Permission denied") || stderr.contains("/dev/fuse") {
-            eprintln!("skipping stat integration test: {stderr}");
-            return Ok(());
-        }
-        anyhow::bail!("unexpected stat failure: {stderr}");
-    }
-
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout)?;
-    assert!(v.get("overlay").is_some());
-    assert!(v.get("fuse").is_some());
-
-    // After reset, immediate second stat should show zeroed "copy-up" counters.
-    let out2 = Command::new(pbkfs_bin())
-        .arg("stat")
-        .arg("--mnt-path")
-        .arg(mnt.path())
-        .arg("--format")
-        .arg("json")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .expect("stat should run");
-    if !out2.status.success() {
-        anyhow::bail!(
-            "unexpected stat failure after reset: {}",
-            String::from_utf8_lossy(&out2.stderr)
+    let check = (|| -> pbkfs::Result<()> {
+        let stat = |format: &str, reset: bool| -> pbkfs::Result<_> {
+            let mut cmd = Command::new(pbkfs_bin());
+            cmd.args(["stat", "-D"])
+                .arg(mnt.path())
+                .args(["--format", format]);
+            if reset {
+                cmd.arg("--counters-reset");
+            }
+            let out = cmd.output()?;
+            anyhow::ensure!(
+                out.status.success(),
+                "stat failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            Ok(out.stdout)
+        };
+        let json = |reset| -> pbkfs::Result<serde_json::Value> {
+            Ok(serde_json::from_slice(&stat("json", reset)?)?)
+        };
+        let base_path = mnt.path().join("data/base.txt");
+        let _ = fs::read(&base_path)?;
+        fs::write(&base_path, b"from-diff")?;
+        anyhow::ensure!(fs::read(&base_path)? == b"from-diff");
+        let first = json(true)?;
+        anyhow::ensure!(first["overlay"].is_object() && first["fuse"].is_object());
+        let after = json(false)?;
+        anyhow::ensure!(
+            after["overlay"]["bytes_copied"] == 0 && after["overlay"]["blocks_copied"] == 0
         );
-    }
-
-    let v2: serde_json::Value = serde_json::from_slice(&out2.stdout)?;
-    let bytes_copied = v2["overlay"]["bytes_copied"].as_u64().unwrap_or(0);
-    let blocks_copied = v2["overlay"]["blocks_copied"].as_u64().unwrap_or(0);
-    assert_eq!(0, bytes_copied);
-    assert_eq!(0, blocks_copied);
+        let text = String::from_utf8(stat("text", false)?)?;
+        let path = mnt.path().join(pbkfs::cli::pid::DEFAULT_STAT_FILE_REL);
+        anyhow::ensure!(
+            text.contains("overlay=") && fs::read_to_string(&path)?.trim() == text.trim()
+        );
+        // Two concurrent clients must receive different, post-signal snapshots.
+        let mut totals = thread::scope(|scope| {
+            let other = scope.spawn(|| json(false));
+            [json(false), other.join().unwrap()]
+        })
+        .into_iter()
+        .map(|result| {
+            result?["fuse"]["tasks_total"]
+                .as_u64()
+                .ok_or_else(|| anyhow::anyhow!("missing tasks_total"))
+        })
+        .collect::<pbkfs::Result<Vec<_>>>()?;
+        totals.sort_unstable();
+        anyhow::ensure!(totals[0] < totals[1], "reused snapshot: {totals:?}");
+        let last: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+        anyhow::ensure!(last["fuse"]["tasks_total"] == totals[1]);
+        Ok(())
+    })();
 
     // Cleanup via CLI unmount.
     let out = Command::new(pbkfs_bin())
@@ -1138,7 +1138,7 @@ fn stat_command_dumps_and_resets_counters_when_fuse_available() -> pbkfs::Result
         );
     }
 
-    Ok(())
+    check
 }
 
 /// Phase 8: force-unmount a busy mount (requires working FUSE).
@@ -1309,5 +1309,66 @@ fn unmount_falls_back_when_pid_is_stale_when_fuse_available() -> pbkfs::Result<(
         }
     }
 
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn stat_waits_for_worker_instead_of_replaying_a_previous_snapshot() -> pbkfs::Result<()> {
+    use pbkfs::cli::pid::{prepare_pid_record, DEFAULT_PID_FILE_REL, DEFAULT_STAT_FILE_REL};
+    let mnt = tempdir()?;
+    let stat = mnt.path().join(DEFAULT_STAT_FILE_REL);
+    fs::create_dir(mnt.path().join(".pbkfs"))?;
+    // A small signal-driven worker makes the previous valid JSON observable
+    // before the fresh response, without relying on FUSE scheduling.
+    let mut worker = Command::new("sh")
+        .current_dir(mnt.path())
+        .args([
+            "-c",
+            r#"
+            respond() {
+                sleep 0.1
+                printf '{"pid":%s,"overlay":{},"fuse":{"tasks_total":42}}' "$$" > .pbkfs/stat
+                exit 0
+            }
+            trap respond USR1
+            echo ready
+            while :; do sleep 0.05; done
+        "#,
+        ])
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let result = (|| -> pbkfs::Result<_> {
+        use std::io::Read;
+        let mut ready = [0; 6];
+        worker.stdout.take().unwrap().read_exact(&mut ready)?;
+        anyhow::ensure!(&ready == b"ready\n");
+        prepare_pid_record(
+            &mnt.path().join(DEFAULT_PID_FILE_REL),
+            mnt.path(),
+            worker.id() as i32,
+        )?;
+        fs::write(
+            &stat,
+            serde_json::json!({"pid":worker.id(),"overlay":{},"fuse":{"tasks_total":7}})
+                .to_string(),
+        )?;
+        Ok(Command::new(pbkfs_bin())
+            .args(["stat", "--format", "json", "-D"])
+            .arg(mnt.path())
+            .output()?)
+    })();
+    if worker.try_wait()?.is_none() {
+        worker.kill()?;
+    }
+    worker.wait()?;
+    let out = result?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(value["fuse"]["tasks_total"], 42);
     Ok(())
 }
