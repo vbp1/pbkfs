@@ -1,5 +1,6 @@
 //! Copy-on-write overlay helpers used by tests and FUSE adapter.
 
+mod backup_files;
 mod header_map;
 mod mapped_range;
 
@@ -209,6 +210,8 @@ impl OverlayMetricsInner {
 struct BlockCacheEntry {
     materialized: HashSet<u64>,
     sources: HashMap<u64, BlockSource>,
+    // The immutable physical sources are independent of local writes.
+    page_sources: Option<Arc<[PageSource]>>,
     // Block indexes per physical path (layer or diff file) to avoid mixing
     // incremental/full variants of the same relation.
     pg_block_index: HashMap<PathBuf, Arc<IndexSlot>>,
@@ -219,6 +222,13 @@ struct BlockCacheEntry {
     // delta artifacts. Kept separate from max_written_end so that writes can
     // invalidate it without dropping other cache state.
     logical_len: Option<u64>,
+}
+
+#[derive(Debug)]
+struct PageSource {
+    layer: usize,
+    path: PathBuf,
+    has_pagemap: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -254,6 +264,7 @@ struct OverlayInner {
     base: PathBuf,
     /// Root for diff contents (`<diff_dir>/data`).
     diff: PathBuf,
+    backup_files: backup_files::BackupFiles,
     layers: Vec<Layer>, // newest -> oldest
     block_size: NonZeroUsize,
     inflight: Mutex<HashSet<PathBuf>>, // tracks in-progress copy-ups per path
@@ -338,6 +349,7 @@ impl Overlay {
     ) -> Result<Self> {
         let block_size = NonZeroUsize::new(block_size)
             .ok_or_else(|| Error::Cli("block size cannot be zero".into()))?;
+        let backup_files = backup_files::BackupFiles::new()?;
         let base_path = base.as_ref().to_path_buf();
         let diff_root = diff.as_ref().to_path_buf();
         let data_path = diff_root.join("data");
@@ -349,6 +361,7 @@ impl Overlay {
             inner: Arc::new(OverlayInner {
                 base: base_path,
                 diff: data_path,
+                backup_files,
                 layers,
                 block_size,
                 inflight: Mutex::new(HashSet::new()),
@@ -509,8 +522,12 @@ impl Overlay {
 
         // A new relation's backing file carries its name, not its pages.
         // Only ordinary files can bypass delta reconstruction here.
-        let layers = self.matching_layers(rel);
         let is_datafile = self.is_pg_datafile(rel);
+        let sources = is_datafile.then(|| self.page_sources(rel)).transpose()?;
+        let no_backup = match &sources {
+            Some(layers) => layers.is_empty(),
+            None => self.matching_layers(rel).is_empty(),
+        };
         // Keep the backing pages, marker and delta slots consistent across a range.
         let lock = is_datafile.then(|| self.file_lock(rel));
         let _guard = lock.as_ref().map(|lock| lock.read());
@@ -520,7 +537,7 @@ impl Overlay {
             None
         };
         let has_truncate_marker = marker.is_some();
-        let diff_only = layers.is_empty() && diff_path.try_exists()?;
+        let diff_only = no_backup && diff_path.try_exists()?;
         if diff_only && !is_datafile {
             let meta_len = fs::metadata(&diff_path)?.len();
             if offset >= meta_len {
@@ -543,7 +560,7 @@ impl Overlay {
         }
 
         // Quick existence check to short-circuit missing files.
-        if layers.is_empty() && !diff_only && !has_truncate_marker {
+        if no_backup && !diff_only && !has_truncate_marker {
             return Ok(None);
         }
 
@@ -607,7 +624,7 @@ impl Overlay {
         let should_materialize = !(is_datafile || (is_wal && self.inner.no_wal));
 
         if !should_materialize {
-            if is_datafile && !has_truncate_marker && end_offset > offset {
+            if let Some(layers) = sources.filter(|_| !has_truncate_marker && end_offset > offset) {
                 if let Some(bytes) = self.read_mapped_range(rel, offset, end_offset, &layers)? {
                     return Ok(Some(bytes));
                 }
@@ -848,18 +865,7 @@ impl Overlay {
             _ => false,
         };
         if patch_len.is_some() && !covered {
-            let cached = self.inner.delta_index.is_cached(&patch_path);
-            let bitmap = self.inner.delta_index.get_or_load_bitmap(&patch_path)?;
-            if !cached {
-                self.inner
-                    .metrics
-                    .delta_bitmaps_loaded
-                    .fetch_add(1, Ordering::Relaxed);
-                self.inner
-                    .metrics
-                    .delta_bitmaps_total_bytes
-                    .fetch_add(bitmap.len_bytes() as u64, Ordering::Relaxed);
-            }
+            let bitmap = self.delta_bitmap(&patch_path)?;
 
             if let Some(max_blk) = bitmap.max_set_block() {
                 best = best.max(self.block_offset(max_blk + 1));
@@ -1724,14 +1730,15 @@ impl Overlay {
         compression: Option<CompressionAlgorithm>,
         mapped: bool,
     ) -> Result<Option<Vec<u8>>> {
-        let file = fs::File::open(src)?;
         let prefix = if mapped {
             std::mem::size_of::<BackupPageHeader>()
         } else {
             0
         };
         let mut buf = vec![0u8; prefix + target.compressed_size as usize];
-        file.read_exact_at(&mut buf, target.offset - prefix as u64)?;
+        self.inner
+            .backup_files
+            .read_at(src, &mut buf, target.offset - prefix as u64)?;
         self.decode_indexed_page(rel, target, compression, mapped, &buf)
             .map(|page| Some(page.into_owned()))
     }
@@ -1834,10 +1841,7 @@ impl Overlay {
         if let Some(parent) = patch_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        if let Some(parent) = full_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-
+        // The .full and .patch files always share the same parent.
         let block_size = self.inner.block_size.get() as u64;
         let file_lock = self.file_lock(rel);
         let shared = file_lock.read();
@@ -2417,6 +2421,22 @@ impl Overlay {
     }
 
     /// The caller holds the relation lock for the read or truncate.
+    fn delta_bitmap(&self, patch_path: &Path) -> Result<Arc<crate::fs::delta::BlockBitmap>> {
+        let cached = self.inner.delta_index.is_cached(patch_path);
+        let bitmap = self.inner.delta_index.get_or_load_bitmap(patch_path)?;
+        if !cached {
+            self.inner
+                .metrics
+                .delta_bitmaps_loaded
+                .fetch_add(1, Ordering::Relaxed);
+            self.inner
+                .metrics
+                .delta_bitmaps_total_bytes
+                .fetch_add(bitmap.len_bytes() as u64, Ordering::Relaxed);
+        }
+        Ok(bitmap)
+    }
+
     fn read_datafile_delta(
         &self,
         rel: &Path,
@@ -2432,18 +2452,7 @@ impl Overlay {
         let outcome = {
             let _block_guard = block_lock.read();
 
-            let cached = self.inner.delta_index.is_cached(&patch_path);
-            let bitmap = self.inner.delta_index.get_or_load_bitmap(&patch_path)?;
-            if !cached {
-                self.inner
-                    .metrics
-                    .delta_bitmaps_loaded
-                    .fetch_add(1, Ordering::Relaxed);
-                self.inner
-                    .metrics
-                    .delta_bitmaps_total_bytes
-                    .fetch_add(bitmap.len_bytes() as u64, Ordering::Relaxed);
-            }
+            let bitmap = self.delta_bitmap(&patch_path)?;
 
             let direct: Option<Result<Option<Vec<u8>>>> = match bitmap.get(block_idx) {
                 0b00 => Some(Ok(None)),
@@ -2489,35 +2498,24 @@ impl Overlay {
             return Ok([0u8; PAGE_SIZE]);
         }
 
-        for (idx, layer) in self.inner.layers.iter().enumerate() {
-            let path = layer.root.join(rel);
-            if !path.exists() {
-                continue;
-            }
-
-            if layer.incremental {
-                if let Some(pagemap) = self.load_pagemap(&path)? {
-                    if !pagemap.contains(&(block_idx as u32)) {
-                        continue;
-                    }
+        for source in self.page_sources(rel)?.iter() {
+            let layer = &self.inner.layers[source.layer];
+            let path = &source.path;
+            if source.has_pagemap {
+                let map = fs::read(path.with_extension("pagemap"))?;
+                if !map
+                    .get((block_idx / 8) as usize)
+                    .is_some_and(|byte| byte & (1 << (block_idx % 8)) != 0)
+                {
+                    continue;
                 }
-                if let Some(data) = self.read_pg_data_block(
-                    rel,
-                    &path,
-                    self.file_compression_for_layer(idx, rel),
-                    block_idx,
-                )? {
-                    return Ok(self.pad_block(&data));
-                }
-                continue;
             }
-
-            if let Some(data) = self.read_full_block(
-                rel,
-                &path,
-                self.file_compression_for_layer(idx, rel),
-                block_idx,
-            )? {
+            let data = if layer.incremental {
+                self.read_pg_data_block(rel, path, layer.compression, block_idx)?
+            } else {
+                self.read_full_block(rel, path, layer.compression, block_idx)?
+            };
+            if let Some(data) = data {
                 return Ok(self.pad_block(&data));
             }
         }
@@ -3757,6 +3755,45 @@ impl Overlay {
             "waiting for copy-up to finish",
         ))
         .into())
+    }
+
+    // Do not hold the shared cache mutex during filesystem probes. Only
+    // publish a complete list: an NFS error must not hide a newer layer.
+    fn page_sources(&self, rel: &Path) -> Result<Arc<[PageSource]>> {
+        if let Some(sources) = self
+            .inner
+            .cache
+            .lock()
+            .unwrap()
+            .get(rel)
+            .and_then(|entry| entry.page_sources.clone())
+        {
+            return Ok(sources);
+        }
+        let mut sources = Vec::new();
+        for (idx, layer) in self.inner.layers.iter().enumerate() {
+            let path = layer.root.join(rel);
+            if path.try_exists()? {
+                let has_pagemap =
+                    layer.incremental && path.with_extension("pagemap").try_exists()?;
+                sources.push(PageSource {
+                    layer: idx,
+                    path,
+                    has_pagemap,
+                });
+            }
+        }
+        let sources: Arc<[PageSource]> = sources.into();
+        if !sources.is_empty() {
+            self.inner
+                .cache
+                .lock()
+                .unwrap()
+                .entry(rel.to_path_buf())
+                .or_default()
+                .page_sources = Some(sources.clone());
+        }
+        Ok(sources)
     }
 
     fn matching_layers(&self, rel: &Path) -> Vec<(usize, PathBuf)> {
