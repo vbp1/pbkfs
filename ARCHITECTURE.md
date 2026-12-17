@@ -317,6 +317,7 @@ When `--no-wal` is enabled:
 - `pbkfs stat` signals the worker and prints a refreshed snapshot from `<pbk_target>/.pbkfs/stat`:
   - `SIGUSR1` dumps counters,
   - `SIGUSR2` dumps and resets counters (`--counters-reset`).
+  - CLI clients lock the transient stat file before clearing it and signalling the worker. They wait up to two seconds for a complete snapshot from the expected PID. A failed request can leave the file empty. JSON clients never rewrite the worker response; text clients format it under the same lock.
 
 ## Tests
 - Unit tests: pure logic (chain resolution, overlay/delta, binding).

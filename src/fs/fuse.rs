@@ -32,6 +32,15 @@ use crate::fs::pending::PendingOps;
 use crate::Result;
 
 const TTL: Duration = Duration::from_secs(1);
+
+fn attr_ttl(rel: &Path) -> Duration {
+    // The worker writes this response directly into the diff, outside FUSE.
+    if rel == Path::new(crate::cli::pid::DEFAULT_STAT_FILE_REL) {
+        Duration::ZERO
+    } else {
+        TTL
+    }
+}
 const GENERATION: u64 = 0;
 // PostgreSQL OID is u32: up to 10 decimal digits (4_294_967_295).
 const MAX_OID_DIGITS: usize = 10;
@@ -1161,7 +1170,7 @@ impl Filesystem for OverlayFs {
         };
 
         match self.stat_path(&rel) {
-            Some((attr, _)) => reply.entry(&TTL, &attr, GENERATION),
+            Some((attr, _)) => reply.entry(&attr_ttl(&rel), &attr, GENERATION),
             None => reply.error(ENOENT),
         };
     }
@@ -1176,8 +1185,12 @@ impl Filesystem for OverlayFs {
         // Wait for pending writes to complete before getting attributes
         self.pending_ops.wait_barrier(ino);
 
-        match self.rel_for(ino).and_then(|p| self.stat_path(&p)) {
-            Some((attr, _)) => reply.attr(&TTL, &attr),
+        let Some(rel) = self.rel_for(ino) else {
+            reply.error(ENOENT);
+            return;
+        };
+        match self.stat_path(&rel) {
+            Some((attr, _)) => reply.attr(&attr_ttl(&rel), &attr),
             None => reply.error(ENOENT),
         }
     }
@@ -2091,7 +2104,7 @@ impl Filesystem for OverlayFs {
         }
 
         match self.stat_path(&rel) {
-            Some((attr, _)) => reply.attr(&TTL, &attr),
+            Some((attr, _)) => reply.attr(&attr_ttl(&rel), &attr),
             None => reply.error(ENOENT),
         }
     }
