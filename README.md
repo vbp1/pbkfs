@@ -58,6 +58,9 @@ pbkfs mount \
   --diff-dir /var/lib/pbkfs/diff-main
 ```
 
+Before reusing a diff with a different binary, check
+[diff format compatibility](#diff-format-compatibility).
+
 **Unmount:**
 ```bash
 pbkfs unmount --mnt-path /mnt/pbkfs-main
@@ -75,6 +78,26 @@ pbkfs stat --mnt-path /mnt/pbkfs-main --counters-reset
 pbkfs cleanup --diff-dir /var/lib/pbkfs/diff-main          # safe cleanup
 pbkfs cleanup --diff-dir /var/lib/pbkfs/diff-main --force  # force wipe even if the diff looks in-use (dangerous)
 ```
+
+## Diff format compatibility
+
+Before upgrading, stop PostgreSQL, unmount PBKFS and keep a copy of the entire
+`pbk_diff` directory if you may need to roll back. Use that copy with the old
+binary and the same backup chain. It will not include later writes.
+
+- **Mount:** PBKFS accepts `diff_format_version` 1 or 2 in
+  `.pbkfs-binding.json`. A missing field means 1. Mounting writes version 2
+  without converting existing delta files. `--force` cannot override an
+  unsupported format. `pbkfs_version` is the program version, not the format.
+- **Write:** Each `.patch` starts at v2. Only the first `PATCH_LZ4` write to
+  that file upgrades it to v3. Both versions can coexist in a single diff.
+  The `.full` format stays at v1.
+- **Downgrade:** Older binaries may mount the diff but fail when they encounter
+  a v3 patch or a two-field truncate marker. Do not edit version fields to
+  bypass a compatibility error. Use a compatible binary or the saved copy.
+
+See [on-disk format versions](ARCHITECTURE.md#on-disk-format-versions) for
+validation and upgrade rules.
 
 ## CLI Notes (selected options)
 - `mount`:

@@ -12,6 +12,11 @@ use crate::{backup::metadata::new_binding_id, fs::overlay, Error, Result};
 
 pub const BINDING_FILE: &str = ".pbkfs-binding.json";
 pub const LOCK_FILE: &str = ".pbkfs-lock";
+const DIFF_FORMAT_VERSION: u32 = 2;
+
+fn legacy_diff_format() -> u32 {
+    1
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LockMarker {
@@ -31,6 +36,9 @@ pub struct BindingRecord {
     pub owner_pid: i32,
     pub owner_host: String,
     pub pbkfs_version: String,
+    /// Storage capabilities of the writer, independent of the package version.
+    #[serde(default = "legacy_diff_format")]
+    pub diff_format_version: u32,
     pub state: BindingState,
     /// Marker that this diff directory has ever been mounted with `--no-wal`.
     /// Defaults to false for backward compatibility with older binding files.
@@ -97,13 +105,7 @@ impl DiffDir {
     }
 
     pub fn load_binding(&self) -> Result<Option<BindingRecord>> {
-        let path = self.binding_path();
-        if !path.exists() {
-            return Ok(None);
-        }
-        let contents = fs::read(path)?;
-        let record: BindingRecord = serde_json::from_slice(&contents)?;
-        Ok(Some(record))
+        BindingRecord::load_optional(&self.path)
     }
 }
 
@@ -169,6 +171,29 @@ pub fn cleanup_diff_dir(diff_dir: &DiffDir, force: bool) -> Result<()> {
 }
 
 impl BindingRecord {
+    fn load_optional(dir: &Path) -> Result<Option<Self>> {
+        let path = dir.join(BINDING_FILE);
+        if !path.try_exists()? {
+            return Ok(None);
+        }
+        Ok(Some(serde_json::from_slice(&fs::read(path)?)?))
+    }
+
+    /// Read before probing writability or creating worker files, even with --force.
+    pub(crate) fn load_for_mount(dir: &Path) -> Result<Option<Self>> {
+        let binding = Self::load_optional(dir)?;
+        if let Some(record) = &binding {
+            let version = record.diff_format_version;
+            if !(1..=DIFF_FORMAT_VERSION).contains(&version) {
+                return Err(Error::Cli(format!(
+                    "unsupported diff format version {version} in {} (supported: 1..={DIFF_FORMAT_VERSION}); use a compatible PBKFS binary",
+                    dir.display()
+                )).into());
+            }
+        }
+        Ok(binding)
+    }
+
     pub fn new(
         instance_name: impl Into<String>,
         backup_id: impl Into<String>,
@@ -190,6 +215,7 @@ impl BindingRecord {
             owner_pid,
             owner_host: owner_host.into(),
             pbkfs_version: pbkfs_version.into(),
+            diff_format_version: DIFF_FORMAT_VERSION,
             state: BindingState::Active,
             no_wal_used: false,
         }
@@ -268,6 +294,7 @@ impl BindingRecord {
         owner_pid: i32,
         owner_host: impl Into<String>,
     ) {
+        self.diff_format_version = DIFF_FORMAT_VERSION;
         self.pbk_target_path = pbk_target_path.into();
         self.owner_pid = owner_pid;
         self.owner_host = owner_host.into();

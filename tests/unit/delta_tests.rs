@@ -18,6 +18,9 @@ use pbkfs::fs::overlay::Overlay;
 use pbkfs::Error;
 use pbkfs::Result as PbResult;
 
+#[path = "../common/delta_fixture.rs"]
+mod delta_fixture;
+
 const BLCKSZ: usize = 8192;
 
 struct EnvGuard {
@@ -160,7 +163,7 @@ fn v2_decoding_rejects_out_of_range_pos() {
 #[test]
 fn large_delta_falls_back_to_full() {
     let base = filled_page(0);
-    let modified = filled_page(1);
+    let modified = delta_fixture::dense_page(1);
 
     let diff = compute_delta(&base, &modified);
     assert!(matches!(diff, DeltaDiff::Full(_)));
@@ -285,11 +288,13 @@ fn compute_delta_boundary_at_payload_limit() {
     assert_eq!(len, PATCH_PAYLOAD_MAX);
     assert!(matches!(diff, DeltaDiff::PatchV2 { .. }));
 
-    // Adding one more change should exceed the budget and become FULL.
-    let mut modified_full = modified;
-    modified_full[601] = 3;
-    let diff_full = compute_delta(&base, &modified_full);
-    assert!(matches!(diff_full, DeltaDiff::Full(_)));
+    // A compressible overflow uses the dictionary, not FULL.
+    modified[601] = 3;
+    let compressed = compute_delta(&base, &modified);
+    assert!(matches!(compressed, DeltaDiff::PatchLz4 { .. }));
+    assert!(compressed.serialized_len() <= PATCH_PAYLOAD_MAX);
+    let full = compute_delta(&base, &delta_fixture::dense_page(5));
+    assert!(matches!(full, DeltaDiff::Full(_)));
 }
 
 #[test]
@@ -789,8 +794,8 @@ fn punch_hole_failure_keeps_full_and_counts_metric() -> PbResult<()> {
 
     let overlay = Overlay::new(base.path(), diff.path())?;
 
-    // First write a FULL change (all 1s)
-    overlay.write_at(rel, 0, &vec![1u8; BLCKSZ])?;
+    // First force a FULL change.
+    overlay.write_at(rel, 0, &delta_fixture::dense_page(1))?;
 
     // Then write a tiny patch so FULL -> PATCH triggers punch_hole
     let mut small = vec![0u8; BLCKSZ];
@@ -804,7 +809,7 @@ fn punch_hole_failure_keeps_full_and_counts_metric() -> PbResult<()> {
     let full = open_full(&full_path)?;
     let page = read_full_page(&full, 0)?;
     // Hole punch failed, old FULL remains.
-    assert_eq!(page[0], 1);
+    assert_eq!(page, delta_fixture::dense_page(1));
     Ok(())
 }
 
@@ -912,5 +917,126 @@ fn bitmap_scans_sparse_slots_and_validates_the_last_batch() -> PbResult<()> {
     let err = index.get_or_load_bitmap(&path).unwrap_err();
     assert!(err.to_string().contains("short page"));
     assert!(!index.is_cached(&path));
+    Ok(())
+}
+
+#[test]
+fn dictionary_patch_rejects_corruption_on_read_and_rewrite() -> PbResult<()> {
+    let base = tempdir()?;
+    let diff = tempdir()?;
+    let rel = Path::new("base/1/30005");
+    let original = delta_fixture::dense_page(45);
+    fs::create_dir_all(base.path().join("base/1"))?;
+    fs::write(base.path().join(rel), original)?;
+    let mut moved = original;
+    moved.copy_within(128..PAGE_SIZE - 128, 256);
+    let mount = || Overlay::new(base.path(), diff.path());
+    let overlay = mount()?;
+    overlay.write_at(rel, 0, &moved)?;
+    let (path, _) = overlay.delta_paths(rel);
+    drop(overlay);
+    let file = open_patch(&path)?;
+    let (kind, flags, payload) = read_patch_slot(&file, 0)?;
+    assert_eq!((kind, flags), (SlotKind::PatchLz4, 2));
+    assert!((5..=PATCH_PAYLOAD_MAX).contains(&payload.len()));
+    let mut slot = [0; PATCH_SLOT_SIZE];
+    let offset = PATCH_SLOT_SIZE as u64;
+    file.read_exact_at(&mut slot, offset)?;
+    let reject = |bad: &[u8; PATCH_SLOT_SIZE]| -> PbResult<()> {
+        file.write_all_at(bad, offset)?;
+        let overlay = mount()?;
+        let read = overlay.read_range(rel, 0, PAGE_SIZE).unwrap_err();
+        let write = overlay.write_at(rel, 10, b"x").unwrap_err();
+        for err in [read, write] {
+            assert!(
+                matches!(
+                    err.downcast_ref::<Error>(),
+                    Some(Error::CorruptedPatch { .. } | Error::InvalidPatchFile { .. })
+                ),
+                "{err:#}"
+            );
+        }
+        let mut unchanged = [0; PATCH_SLOT_SIZE];
+        file.read_exact_at(&mut unchanged, offset)?;
+        assert_eq!(unchanged, *bad);
+        Ok(())
+    };
+    for (index, value) in [
+        (0, 0),
+        (0, 1),
+        (0, 2),
+        (1, 1),
+        (8, slot[8] ^ 1),
+        (7 + payload.len(), slot[7 + payload.len()] ^ 1),
+    ] {
+        let mut bad = slot;
+        bad[index] = value;
+        reject(&bad)?;
+    }
+    for len in [0u16, 4, 5, 505] {
+        let mut bad = slot;
+        bad[2..4].copy_from_slice(&len.to_le_bytes());
+        reject(&bad)?;
+    }
+    fs::write(base.path().join(rel), delta_fixture::dense_page(46))?;
+    reject(&slot)?;
+    fs::write(base.path().join(rel), original)?;
+    assert_eq!(mount()?.read_range(rel, 0, PAGE_SIZE)?.unwrap(), moved);
+    Ok(())
+}
+
+#[test]
+fn patch_format_upgrades_only_for_dictionary_slots() -> PbResult<()> {
+    let base = tempdir()?;
+    let diff = tempdir()?;
+    let rel = Path::new("base/1/30006");
+    fs::create_dir_all(base.path().join("base/1"))?;
+    fs::write(base.path().join(rel), [0; 3 * PAGE_SIZE])?;
+    let mount = || Overlay::new(base.path(), diff.path());
+    let view = mount()?;
+    view.write_at(rel, 0, b"abc")?;
+    view.write_at(rel, PAGE_SIZE as u64, &delta_fixture::dense_page(9))?;
+    let (path, full) = view.delta_paths(rel);
+    let file = open_patch(&path)?;
+    let before = fs::read(&path)?;
+    assert_eq!(&before[8..10], &2u16.to_le_bytes());
+    drop(view);
+    assert_eq!(mount()?.read_range(rel, 0, 3)?.unwrap(), b"abc");
+    assert_eq!(fs::read(&path)?, before);
+    let offset = (2 * PAGE_SIZE) as u64;
+    mount()?.write_at(rel, offset, &[88; PAGE_SIZE])?;
+    let after = fs::read(&path)?;
+    assert_eq!(&after[8..10], &3u16.to_le_bytes());
+    assert_eq!(&after[10..before.len()], &before[10..]);
+    assert_eq!(&fs::read(full)?[8..10], &1u16.to_le_bytes());
+    assert_eq!(read_patch_slot(&file, 2)?.0, SlotKind::PatchLz4);
+    let reader = mount()?;
+    assert_eq!(reader.read_range(rel, 0, 3)?.unwrap(), b"abc");
+    assert_eq!(
+        reader
+            .read_range(rel, PAGE_SIZE as u64, PAGE_SIZE)?
+            .unwrap(),
+        delta_fixture::dense_page(9)
+    );
+    assert_eq!(
+        reader.read_range(rel, offset, PAGE_SIZE)?.unwrap(),
+        [88; PAGE_SIZE]
+    );
+    drop(reader);
+    // A v2 declaration must never authorize the experimental kind 3.
+    file.write_all_at(&2u16.to_le_bytes(), 8)?;
+    assert!(read_patch_slot(&file, 2).is_err());
+    assert!(pbkfs::fs::delta::load_bitmap_from_patch(&path).is_err());
+    assert!(mount()?.write_at(rel, 0, b"x").is_err());
+    file.write_all_at(&3u16.to_le_bytes(), 8)?;
+    mount()?.write_at(rel, offset, &[0; PAGE_SIZE])?;
+    assert_eq!(&fs::read(&path)?[8..10], &3u16.to_le_bytes());
+    for version in [0u16, 1, 4, u16::MAX] {
+        file.write_all_at(&version.to_le_bytes(), 8)?;
+        assert!(open_patch(&path)
+            .unwrap_err()
+            .to_string()
+            .contains("unsupported version"));
+    }
     Ok(())
 }

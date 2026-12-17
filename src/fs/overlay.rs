@@ -28,10 +28,10 @@ use crate::{
     backup::metadata::{BackupMode, CompressionAlgorithm},
     env_lock,
     fs::delta::{
-        apply_patch_v2, compute_delta, hash_path, open_full, open_patch, punch_full_hole,
-        read_full_page, read_patch_slot, shrink_full_tail, write_empty_slot, write_full_page,
-        write_full_ref_slot, write_patch_slot, DeltaDiff, DeltaIndex, SlotKind, FULL_HEADER_SIZE,
-        PAGE_SIZE, PATCH_SLOT_SIZE,
+        compute_delta, hash_path, open_full, open_patch, punch_full_hole, read_full_page,
+        read_patched_page, shrink_full_tail, write_empty_slot, write_full_page,
+        write_full_ref_slot, write_patch_slot, DeltaDiff, DeltaIndex, FULL_HEADER_SIZE, PAGE_SIZE,
+        PATCH_SLOT_SIZE,
     },
     Error, Result,
 };
@@ -1876,19 +1876,7 @@ impl Overlay {
                 let mut new_page = match old_kind {
                     0b00 => base,
                     0b01 => read_full_page(&full_file, block_no)?,
-                    0b10 => {
-                        let (kind, _flags, payload) = read_patch_slot(&patch_file, block_no)?;
-                        match kind {
-                            SlotKind::Patch => apply_patch_v2(&base, &payload)?,
-                            SlotKind::Empty => base,
-                            SlotKind::FullRef => {
-                                return Err(Error::InvalidPatchFile {
-                                    reason: "bitmap/slot kind mismatch (expected PATCH)".into(),
-                                }
-                                .into())
-                            }
-                        }
-                    }
+                    0b10 => read_patched_page(&patch_file, block_no, &base)?,
                     _ => {
                         return Err(Error::InvalidPatchFile {
                             reason: "reserved bitmap bits 11 encountered".into(),
@@ -1926,9 +1914,12 @@ impl Overlay {
                             bitmap.set(block_no, 0);
                         }
                     }
-                    DeltaDiff::PatchV2 { .. } => {
-                        let payload = delta.to_patch_bytes().unwrap();
-                        write_patch_slot(&patch_file, block_no, &payload)?;
+                    DeltaDiff::PatchV2 { ref payload } | DeltaDiff::PatchLz4 { ref payload } => {
+                        if matches!(delta, DeltaDiff::PatchLz4 { .. }) {
+                            bitmap.write_lz4_slot(&patch_file, block_no, payload)?;
+                        } else {
+                            write_patch_slot(&patch_file, block_no, payload)?;
+                        }
                         self.mark_dirty_path(patch_path.clone());
                         if old_kind == 0b01 {
                             self.inner
@@ -2473,19 +2464,10 @@ impl Overlay {
                 result
             } else {
                 let patch_file = open_patch(&patch_path)?;
-                let (kind, _flags, payload) = read_patch_slot(&patch_file, block_idx)?;
-                match kind {
-                    SlotKind::Patch => {
-                        let base = self.read_base_block(rel, block_idx, marker)?;
-                        let patched = apply_patch_v2(&base, &payload)?;
-                        Ok(Some(patched.to_vec()))
-                    }
-                    SlotKind::FullRef => Err(Error::InvalidPatchFile {
-                        reason: "bitmap/slot kind mismatch (expected PATCH)".into(),
-                    }
-                    .into()),
-                    SlotKind::Empty => Ok(None),
-                }
+                let base = self.read_base_block(rel, block_idx, marker)?;
+                Ok(Some(
+                    read_patched_page(&patch_file, block_idx, &base)?.to_vec(),
+                ))
             }
         }?;
 

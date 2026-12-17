@@ -69,3 +69,25 @@ fn binding_persists_no_wal_flag() -> pbkfs::Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn diff_format_is_independent_of_the_writer_version() -> pbkfs::Result<()> {
+    let root = tempdir()?;
+    let diff = DiffDir::new(root.path())?;
+    let record = BindingRecord::new("main", "FULL1", "/store", "/mnt", 42, "host", "99.1.2");
+    let mut json = serde_json::to_value(&record)?;
+    assert_eq!(json["diff_format_version"], 2);
+    json.as_object_mut().unwrap().remove("diff_format_version");
+    let legacy = serde_json::to_vec(&json)?;
+    std::fs::write(diff.binding_path(), &legacy)?;
+    let old = diff.load_binding()?.unwrap();
+    assert_eq!(old.diff_format_version, 1);
+    assert_eq!(old.pbkfs_version, "99.1.2");
+    assert_eq!(std::fs::read(diff.binding_path())?, legacy);
+    for bad in [serde_json::Value::Null, "2".into(), (-1).into()] {
+        json["diff_format_version"] = bad;
+        std::fs::write(diff.binding_path(), serde_json::to_vec(&json)?)?;
+        assert!(diff.load_binding().is_err());
+    }
+    Ok(())
+}

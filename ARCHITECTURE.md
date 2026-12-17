@@ -44,12 +44,44 @@ pbkfs operates with three paths:
 - `pbk_diff` (read-write): writable directory that stores all changes and pbkfs metadata.
 
 Key metadata files:
-- `pbk_diff/.pbkfs-binding.json`: binding record that “pins” a diff directory to `(pbk_store, instance, backup_id, pbk_target)` and tracks the last owner PID/host/version.
+
+- `pbk_diff/.pbkfs-binding.json`: binds the diff to the store, instance,
+  backup and mount path. It also records the owner PID and host.
 - `pbk_diff/.pbkfs-lock`: lock marker used to prevent concurrent mounts and to recover stale mounts.
 - `pbk_diff/.pbkfs-dirty`: created when mounting with `--perf-unsafe`; indicates deferred fsync state.
 - `<pbk_target>/.pbkfs/worker.pid`: PID record of the background worker (stored in diff layer and visible through the mounted FS).
 - `<pbk_target>/.pbkfs/stat`: worker-produced stat snapshot (stored in diff layer and visible through the mounted FS).
 - `<pbk_target>/.pbkfs/pbkfs.log`: default background log file (when `--log-sink file`).
+
+### On-disk format versions
+
+`diff_format_version` in `.pbkfs-binding.json` describes the directory format.
+`pbkfs_version` identifies the binary that created the binding. It does not
+control compatibility. Each delta file has its own version in its header.
+
+| Object | Accepted versions | When the version changes |
+| --- | --- | --- |
+| Diff binding | 1 (also if absent), 2 | Mount writes 2 before FUSE starts. |
+| `.patch` | 2, 3 | The first `PATCH_LZ4` write upgrades that file to 3. |
+| `.full` | 1 | No change when a patch file upgrades. |
+
+**Mount validation.** A missing version field in an existing binding means
+format 1. A missing binding requires an initial mount. Both CLI modes reject
+unknown directory versions before creating worker files, recovering locks or
+removing a dirty marker, even with `--force`. A format 2 diff can contain
+both patch versions and both forms of the truncate marker. Mounting does not
+scan or rewrite all files: PBKFS validates each file header on open.
+
+**Per-file upgrade.** New patch files start at v2. Writers share a segment
+lock while updating and syncing the v3 header before the first compressed
+slot becomes visible. Existing slots stay intact. A v3 file containing only
+legacy slots is valid, including after an interrupted upgrade. Removing the
+last compressed slot does not downgrade the header. A `PATCH_LZ4` slot under
+a v2 header is invalid, even if the directory format is 2.
+
+Older binaries may ignore the directory version. A successful mount alone
+does not prove they can read every file. See the
+[rollback guidance](README.md#diff-format-compatibility).
 
 ## Mount lifecycle (console vs background)
 ### Console mode (`pbkfs mount --console`)
@@ -150,7 +182,8 @@ PBKFS splits writes at 8 KiB page boundaries and stores a delta per page:
 - It applies the write chunk to the base page and computes a delta:
   - **Empty** (no changes): slot is cleared.
   - **Patch** (v2 byte-stream encoding, fits in 512-byte slot budget): written into `<rel>.patch`.
-  - **Full** (too big for a patch slot): full 8 KiB page written into `<rel>.full`, and `<rel>.patch` stores a “full-ref” slot.
+  - **PatchLz4** (v2 overflow, dictionary-compressed payload fits): written into the same slot in a v3 file.
+  - **Full** (too big for either encoding): full 8 KiB page written into `<rel>.full`, and `<rel>.patch` stores a “full-ref” slot.
 
 On disk:
 - `<rel>.patch`: sparse file with a fixed 512-byte slot per block number (plus a header).
@@ -164,7 +197,7 @@ The patch file is a sparse, fixed-slot index keyed by PostgreSQL block number (`
 
 **Header (offset 0, size 512 bytes)**
 - `magic` (8 bytes): `PBKPATCH`
-- `version` (u16 LE): `2`
+- `version` (u16 LE): `2` for legacy slots only, `3` to allow `PATCH_LZ4` alongside all legacy kinds
 - `flags` (u16 LE): currently `0`
 - `page_size` (u32 LE): `8192` (PostgreSQL `BLCKSZ`)
 - `slot_size` (u32 LE): `512`
@@ -179,8 +212,10 @@ The patch file is a sparse, fixed-slot index keyed by PostgreSQL block number (`
   - `0` = `EMPTY` (no override; read falls back to base)
   - `1` = `PATCH` (apply patch payload to base page)
   - `2` = `FULL_REF` (page is stored in the companion `*.full` file)
+  - `3` = `PATCH_LZ4` (one dictionary-compressed page)
 - `flags` (u8):
   - bit `0x01` (`SLOT_FLAG_V2`) is required for `PATCH` slots (v2 encoding)
+  - `0x02` is reserved for `PATCH_LZ4` and required as its exact flag value
 - `payload_len` (u16 LE): number of payload bytes (must be `> 0` for `PATCH`, must fit in one slot)
 - `_reserved` (4 bytes): zero
 - `payload` (0..504 bytes): starts at offset 8 within the slot
@@ -195,12 +230,20 @@ The v2 payload encodes byte-level modifications relative to the 8 KiB base page 
   - if `== 255`: followed by `u16 LE` delta value (allows sparse jumps)
 - The payload is never empty for `PATCH` slots; “no changes” is represented by an `EMPTY` slot.
 
-If the computed patch does not fit into `504` bytes (`512 - 8`), pbkfs stores the full 8 KiB page in `*.full` and writes a `FULL_REF` slot in `*.patch`.
+**PATCH_LZ4 payload**
+If v2 exceeds 504 bytes, PBKFS compresses the entire new page as a raw LZ4 block using the original 8 KiB base page as its external dictionary. The payload is the reconstructed page's CRC32C (u32 LE), followed by 1–500 compressed bytes without a size prefix. Larger results use `FULL_REF`. Both patch types share the same bitmap value. Reads and partial rewrites require an exact 8192-byte decode and matching checksum; a bad slot is an error, never a request for the base page.
+
+See [on-disk format versions](#on-disk-format-versions) for the upgrade order.
 
 For a partial page write, PBKFS applies any existing delta before changing the requested bytes, then computes the new delta against the original base page.
 
 ### Truncate and unlink for datafiles
-- The `.pbkfs-truncate0` marker records a relation's logical EOF and the surviving backup prefix. Both are byte counts. A numeric marker (`length`, including legacy markers) has no surviving prefix. A marker of the form `length:base_end` preserves full backup pages below the block-aligned `base_end`. Older binaries do not understand this two-field form; do not reopen such diffs with them.
+
+- The `.pbkfs-truncate0` marker records a relation's logical EOF and the
+  surviving backup prefix in bytes. A numeric marker (`length`) has no
+  surviving prefix. `length:base_end` preserves full backup pages below the
+  block-aligned `base_end`. Readers that only support numeric markers cannot
+  interpret this form.
 - Shrinking clips trailing `.patch` slots and `.full` pages. If EOF falls inside a page, the retained bytes of that page and a zero-filled tail are stored together as a full page. Truncating to zero removes both delta files and leaves an empty backing file for reopen and fsync.
 - Extending a truncated relation increases its logical EOF without moving the backup boundary. A missing delta above that boundary reads as zeros. Patches there are relative to a zero page, not the discarded backup page.
 - The marker is replaced by rename under the relation lock; normal fsync also syncs its parent directory. A malformed marker is an error in the overlay, not a zero-length relation.

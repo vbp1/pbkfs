@@ -291,6 +291,7 @@ pub fn mount(args: MountArgs) -> Result<MountContext> {
         .ok_or_else(|| Error::Cli("diff_dir is required".into()))
         .map(canonicalize_path)?;
 
+    let existing_binding = BindingRecord::load_for_mount(&diff_dir_path)?;
     let dirty_marker = diff_dir_path.join(crate::fs::overlay::DIRTY_MARKER);
     if dirty_marker.exists() {
         if !args.force {
@@ -328,7 +329,6 @@ pub fn mount(args: MountArgs) -> Result<MountContext> {
         }
     }
 
-    let existing_binding = diff_dir.load_binding()?;
     let mut recovered_stale = false;
     let binding = if let Some(mut binding) = existing_binding {
         if binding.no_wal_used {
@@ -652,6 +652,7 @@ fn validate_launcher(args: &MountArgs) -> Result<()> {
     // Validate target early to avoid daemonizing only to fail immediately.
     validate_empty(mnt_path)?;
 
+    let existing_binding = BindingRecord::load_for_mount(diff_dir_path)?;
     fs::create_dir_all(diff_dir_path)?;
     let diff_dir = DiffDir::new(diff_dir_path)?;
     diff_dir.ensure_writable()?;
@@ -660,7 +661,7 @@ fn validate_launcher(args: &MountArgs) -> Result<()> {
     let _ = args.daemon_defaults()?;
 
     // If binding exists, validate that store matches and optional args align.
-    if let Some(binding) = diff_dir.load_binding()? {
+    if let Some(binding) = existing_binding {
         binding.validate_store_path(pbk_store)?;
         binding.validate_binding_args(args.instance.as_deref(), args.backup_id.as_deref())?;
         if diff_dir.lock_path().exists() && binding.is_owner_alive() {
@@ -787,6 +788,11 @@ fn run_mount_worker(
     background: bool,
 ) -> Result<()> {
     let defaults = args.daemon_defaults()?;
+    let diff_dir = args
+        .diff_dir
+        .as_ref()
+        .ok_or_else(|| Error::Cli("diff_dir is required".into()))?;
+    BindingRecord::load_for_mount(diff_dir)?;
 
     if background {
         // Background: file-by-default logging (unless journald is selected).
@@ -811,10 +817,6 @@ fn run_mount_worker(
     }
 
     // Create PID record in diff layer so it is visible through FUSE.
-    let diff_dir = args
-        .diff_dir
-        .as_ref()
-        .ok_or_else(|| Error::Cli("diff_dir is required".into()))?;
     crate::cli::pid::prepare_pid_record(&defaults.pid_diff, diff_dir, process::id() as i32)?;
 
     if let Some(hs) = handshake {

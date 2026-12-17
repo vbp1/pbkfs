@@ -17,6 +17,9 @@ use pbkfs::fs::{
 };
 use tempfile::tempdir;
 
+#[path = "../common/delta_fixture.rs"]
+mod delta_fixture;
+
 fn v1_patch_len(base: &[u8; PAGE_SIZE], new_page: &[u8; PAGE_SIZE]) -> usize {
     let mut len = 0usize;
     let mut idx = 0usize;
@@ -259,9 +262,16 @@ fn v2_boundary_patch_then_full() -> pbkfs::Result<()> {
         "full file should still be header-only when patch fits"
     );
 
-    // Second write adds one more change; should flip to FULL_REF.
-    let mut page_full = page_patch;
-    page_full[601] = 3;
+    // A single extra byte crosses the v2 limit but fits compressed.
+    page_patch[601] = 3;
+    overlay.write_at(rel, 0, &page_patch)?;
+    assert_eq!(
+        read_patch_slot(&patch_file, 0)?.0,
+        pbkfs::fs::delta::SlotKind::PatchLz4
+    );
+    assert_eq!(overlay.read_range(rel, 0, PAGE_SIZE)?.unwrap(), page_patch);
+
+    let page_full = delta_fixture::dense_page(4);
     overlay.write_at(rel, 0, &page_full)?;
 
     let (kind2, _flags2, payload2) = read_patch_slot(&open_patch(&patch_path)?, 0)?;
@@ -319,7 +329,7 @@ fn full_to_patch_to_full_transition() -> pbkfs::Result<()> {
     let overlay = Overlay::new(base.path(), diff.path())?;
 
     // Force FULL by writing a dense page.
-    overlay.write_at(rel, 0, &vec![1u8; PAGE_SIZE])?;
+    overlay.write_at(rel, 0, &delta_fixture::dense_page(1))?;
     let (patch_path, full_path) = overlay.delta_paths(rel);
     let (kind_full, _flags_full, _payload_full) = read_patch_slot(&open_patch(&patch_path)?, 0)?;
     assert_eq!(kind_full, pbkfs::fs::delta::SlotKind::FullRef);
@@ -345,12 +355,103 @@ fn full_to_patch_to_full_transition() -> pbkfs::Result<()> {
     );
 
     // Another dense write should go back to FULL.
-    overlay.write_at(rel, 0, &vec![2u8; PAGE_SIZE])?;
+    overlay.write_at(rel, 0, &delta_fixture::dense_page(2))?;
     let (kind_full_again, _, _) = read_patch_slot(&open_patch(&patch_path)?, 0)?;
     assert_eq!(kind_full_again, pbkfs::fs::delta::SlotKind::FullRef);
     let full = open_full(&full_path)?;
     let stored = read_full_page(&full, 0)?;
-    assert_eq!(stored[0], 2u8);
+    assert_eq!(stored, delta_fixture::dense_page(2));
 
+    Ok(())
+}
+
+#[test]
+fn dictionary_patch_survives_remount_and_partial_rewrite() -> pbkfs::Result<()> {
+    let base = tempdir()?;
+    let diff = tempdir()?;
+    let rel = Path::new("base/1/30004");
+    std::fs::create_dir_all(base.path().join("base/1"))?;
+    let original = delta_fixture::dense_page(42);
+    std::fs::write(base.path().join(rel), original)?;
+    let mut moved = original;
+    moved.copy_within(128..PAGE_SIZE - 128, 256);
+    assert!(lz4_flex::block::compress(&moved).len() > PATCH_PAYLOAD_MAX);
+    let mount = || Overlay::new(base.path(), diff.path());
+    let overlay = mount()?;
+    overlay.write_at(rel, 0, &delta_fixture::dense_page(9))?;
+    let (patch, full) = overlay.delta_paths(rel);
+    let file = open_patch(&patch)?;
+    assert_eq!(read_patch_slot(&file, 0)?.0 as u8, 2);
+    overlay.write_at(rel, 0, &moved)?;
+    assert_eq!(read_patch_slot(&file, 0)?.0 as u8, 3);
+    assert_eq!(full.metadata()?.len(), 4096);
+    drop(overlay);
+    let overlay = mount()?;
+    overlay.write_at(rel, 11, b"abc")?;
+    moved[11..14].copy_from_slice(b"abc");
+    assert_eq!(read_patch_slot(&file, 0)?.0 as u8, 3);
+    drop(overlay);
+    let overlay = mount()?;
+    assert_eq!(overlay.read_range(rel, 0, PAGE_SIZE)?.unwrap(), moved);
+    overlay.write_at(rel, 0, &original)?;
+    assert_eq!(read_patch_slot(&file, 0)?.0 as u8, 0);
+    drop(overlay);
+    assert_eq!(mount()?.read_range(rel, 0, PAGE_SIZE)?.unwrap(), original);
+    Ok(())
+}
+
+#[test]
+fn concurrent_dictionary_writers_upgrade_one_legacy_segment() -> pbkfs::Result<()> {
+    use std::os::unix::fs::FileExt;
+    const WRITERS: usize = 8;
+    let base = tempdir()?;
+    let diff = tempdir()?;
+    let rel = Path::new("base/1/30007");
+    std::fs::create_dir_all(base.path().join("base/1"))?;
+    std::fs::write(base.path().join(rel), vec![0; (WRITERS + 1) * PAGE_SIZE])?;
+    let mount = || Overlay::new(base.path(), diff.path());
+    let legacy = mount()?;
+    legacy.write_at(rel, 0, b"legacy")?;
+    let (path, _) = legacy.delta_paths(rel);
+    drop(legacy);
+    // Crash window: v3 was flushed but no new slot was published yet.
+    let file = open_patch(&path)?;
+    let mut header = [0; 2];
+    file.read_exact_at(&mut header, 8)?;
+    assert_eq!(u16::from_le_bytes(header), 2);
+    file.write_all_at(&3u16.to_le_bytes(), 8)?;
+    file.sync_data()?;
+    assert_eq!(mount()?.read_range(rel, 0, 6)?.unwrap(), b"legacy");
+    // Restore the legacy fixture before racing the first v3 writes.
+    file.write_all_at(&header, 8)?;
+    let overlay = mount()?;
+    let barrier = std::sync::Barrier::new(WRITERS);
+    thread::scope(|scope| {
+        for i in 1..=WRITERS {
+            let barrier = &barrier;
+            let view = &overlay;
+            scope.spawn(move || {
+                barrier.wait();
+                view.write_at(rel, (i * PAGE_SIZE) as u64, &[i as u8; PAGE_SIZE])
+                    .unwrap();
+            });
+        }
+    });
+    drop(overlay);
+    file.read_exact_at(&mut header, 8)?;
+    assert_eq!(u16::from_le_bytes(header), 3);
+    let view = mount()?;
+    assert_eq!(view.read_range(rel, 0, 6)?.unwrap(), b"legacy");
+    for i in 1..=WRITERS {
+        assert_eq!(
+            read_patch_slot(&file, i as u64)?.0,
+            pbkfs::fs::delta::SlotKind::PatchLz4
+        );
+        assert_eq!(
+            view.read_range(rel, (i * PAGE_SIZE) as u64, PAGE_SIZE)?
+                .unwrap(),
+            [i as u8; PAGE_SIZE]
+        );
+    }
     Ok(())
 }
