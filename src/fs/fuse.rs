@@ -1,6 +1,8 @@
 //! FUSE adapter that projects a read-only base (`pbk_store`) with a
 //! copy-on-write diff (`pbk_diff`).
 
+mod detached;
+use detached::Detached;
 use std::{
     collections::{HashMap, HashSet},
     ffi::OsStr,
@@ -240,8 +242,18 @@ impl MountStats {
     }
 }
 
+// Namespace changes drain reads as well as writes. Separate tracking keeps
+// independent reads parallel and releases a ticket even on early return.
+struct ReadTicket(Arc<PendingOps>, u64, u64);
+impl Drop for ReadTicket {
+    fn drop(&mut self) {
+        self.0.decrement(self.1, self.2);
+    }
+}
+
 enum FsTask {
     Read {
+        ticket: ReadTicket,
         overlay: Overlay,
         rel: PathBuf,
         offset: u64,
@@ -301,6 +313,7 @@ impl FsTask {
 
         match self {
             FsTask::Read {
+                ticket: _ticket,
                 overlay,
                 rel,
                 offset,
@@ -579,6 +592,9 @@ pub struct OverlayFs {
     next_ino: Mutex<u64>,
     handles: Mutex<HashMap<u64, OpenHandle>>, // fh -> handle
     next_fh: AtomicU64,
+    open_counts: HashMap<u64, usize>,
+    detached: HashMap<u64, Detached>,
+    reads: Arc<PendingOps>,
     stats: MountStats,
     pending_ops: Arc<PendingOps>,
     worker_pool: FsWorkerPool,
@@ -603,6 +619,9 @@ impl OverlayFs {
             next_ino: Mutex::new(2),
             handles: Mutex::new(HashMap::new()),
             next_fh: AtomicU64::new(2),
+            open_counts: HashMap::new(),
+            detached: HashMap::new(),
+            reads: Arc::new(PendingOps::new()),
             stats: stats.clone(),
             pending_ops,
             worker_pool,
@@ -635,13 +654,23 @@ impl OverlayFs {
         }
     }
 
-    fn insert_handle(&self, fh: u64, handle: OpenHandle) {
+    fn insert_handle(&mut self, ino: u64, fh: u64, handle: OpenHandle) {
+        *self.open_counts.entry(ino).or_default() += 1;
         self.handles.lock().unwrap().insert(fh, handle);
         self.stats.incr_handles_open();
     }
 
-    fn remove_handle(&self, fh: u64) {
-        let _ = self.handles.lock().unwrap().remove(&fh);
+    fn remove_handle(&mut self, ino: u64, fh: u64) {
+        if self.handles.lock().unwrap().remove(&fh).is_none() {
+            return;
+        }
+        if let Some(n) = self.open_counts.get_mut(&ino) {
+            *n -= 1;
+            if *n == 0 {
+                self.open_counts.remove(&ino);
+                self.detached.remove(&ino);
+            }
+        }
         self.stats.decr_handles_open();
     }
 
@@ -716,6 +745,17 @@ impl OverlayFs {
         self.whiteout_rel(rel)
             .map(|w| self.overlay.diff_root().join(w).exists())
             .unwrap_or(false)
+    }
+
+    fn create_new_name(&self, rel: &Path) -> io::Result<()> {
+        // A newly created relation must not inherit the deleted backup's EOF,
+        // pages or patch dictionary, even after a remount.
+        if self.overlay.is_pg_datafile(rel) && self.is_whiteouted(rel) {
+            self.overlay
+                .truncate_pg_datafile(rel, 0)
+                .map_err(|err| io::Error::from_raw_os_error(Self::err_from_anyhow(err)))?;
+        }
+        self.clear_whiteout(rel)
     }
 
     fn clear_whiteout(&self, rel: &Path) -> io::Result<()> {
@@ -805,22 +845,6 @@ impl OverlayFs {
                     .and_then(|(path, _, _)| fs::symlink_metadata(path).ok().map(|m| m.len()))
             })
             .unwrap_or(0)
-    }
-
-    fn wal_state_set_present(&self, rel: &Path, target_len: u64, mode: u32) {
-        let mode = mode & 0o777;
-        self.wal_state_upsert(rel, |existing| {
-            let prev_len = existing
-                .as_ref()
-                .map(|s| s.logical_size)
-                .unwrap_or_else(|| self.wal_backing_len(rel));
-            let prev_mode = existing.as_ref().map(|s| s.mode).unwrap_or(mode);
-            WalFileState {
-                present: true,
-                logical_size: prev_len.max(target_len),
-                mode: prev_mode,
-            }
-        });
     }
 
     fn wal_default_mode(&self, rel: &Path) -> u32 {
@@ -1125,10 +1149,10 @@ impl OverlayFs {
             FileType::RegularFile
         };
 
-        // Prefer logical length from overlay so that sizes of PostgreSQL
-        // relation files and other objects that pg_probackup stores in its own
-        // on-disk format match the view produced by `pg_probackup restore`.
-        let logical_size = if file_type.is_file() {
+        // The regular-file handle reads only the selected layer. A longer
+        // parent must not extend the reported EOF.
+        // Relations have their own logical length across layers and deltas.
+        let logical_size = if file_type.is_file() && self.overlay.is_pg_datafile(rel) {
             self.overlay
                 .logical_len_for(rel)
                 .ok()
@@ -1182,6 +1206,10 @@ impl Filesystem for OverlayFs {
     }
 
     fn getattr(&mut self, _req: &Request<'_>, ino: u64, _fh: Option<u64>, reply: ReplyAttr) {
+        if let Some(old) = self.detached.get(&ino) {
+            reply.attr(&Duration::ZERO, &old.attr);
+            return;
+        }
         // Wait for pending writes to complete before getting attributes
         self.pending_ops.wait_barrier(ino);
 
@@ -1265,7 +1293,7 @@ impl Filesystem for OverlayFs {
         }
 
         let fh = self.alloc_fh();
-        self.insert_handle(fh, OpenHandle { file, from_diff });
+        self.insert_handle(ino, fh, OpenHandle { file, from_diff });
 
         reply.opened(fh, 0);
     }
@@ -1281,6 +1309,13 @@ impl Filesystem for OverlayFs {
         _lock_owner: Option<u64>,
         reply: ReplyData,
     ) {
+        if let Some(old) = self.detached.get_mut(&ino) {
+            match old.read(&self.overlay, offset.max(0) as u64, size) {
+                Ok(bytes) => reply.data(&bytes),
+                Err(e) => reply.error(Self::err_from_anyhow(e)),
+            }
+            return;
+        }
         let rel = match self.rel_for(ino) {
             Some(p) => p,
             None => {
@@ -1330,6 +1365,7 @@ impl Filesystem for OverlayFs {
         };
 
         let task = FsTask::Read {
+            ticket: ReadTicket(self.reads.clone(), ino, self.reads.increment(ino)),
             overlay: self.overlay.clone(),
             rel: rel_for_task,
             offset: off,
@@ -1353,6 +1389,13 @@ impl Filesystem for OverlayFs {
         _lock_owner: Option<u64>,
         reply: ReplyWrite,
     ) {
+        if let Some(old) = self.detached.get_mut(&ino) {
+            match old.write(&self.overlay, offset.max(0) as u64, data) {
+                Ok(()) => reply.written(data.len() as u32),
+                Err(e) => reply.error(Self::err_from_anyhow(e)),
+            }
+            return;
+        }
         let rel = match self.rel_for(ino) {
             Some(p) => p,
             None => {
@@ -1440,14 +1483,14 @@ impl Filesystem for OverlayFs {
     fn release(
         &mut self,
         _req: &Request<'_>,
-        _ino: u64,
+        ino: u64,
         fh: u64,
         _flags: i32,
         _lock_owner: Option<u64>,
         _flush: bool,
         reply: ReplyEmpty,
     ) {
-        self.remove_handle(fh);
+        self.remove_handle(ino, fh);
         reply.ok();
     }
 
@@ -1580,15 +1623,20 @@ impl Filesystem for OverlayFs {
             }
         };
 
-        if let Err(err) = self.clear_whiteout(&rel) {
+        if let Err(err) = self.create_new_name(&rel) {
             reply.error(Self::err_code(err));
             return;
         }
         if self.no_wal && Self::is_pg_wal_child(&rel) {
-            self.wal_state_set_present(&rel, 0, mode);
-            let _ino = self.get_or_insert_ino(&rel);
+            self.wal_state_upsert(&rel, |_| WalFileState {
+                logical_size: 0,
+                mode: mode & 0o777,
+                present: true,
+            });
+            let ino = self.get_or_insert_ino(&rel);
             let fh = self.alloc_fh();
             self.insert_handle(
+                ino,
                 fh,
                 OpenHandle {
                     file: None,
@@ -1611,12 +1659,13 @@ impl Filesystem for OverlayFs {
             match opts.open(&path) {
                 Ok(file) => {
                     let _ = file.set_permissions(PermissionsExt::from_mode(mode & 0o777));
-                    let _ino = self.get_or_insert_ino(&rel);
+                    let ino = self.get_or_insert_ino(&rel);
                     match self.stat_path(&rel) {
                         Some((attr, _)) => {
                             // Allocate file handle and register it (like open() does)
                             let fh = self.alloc_fh();
                             self.insert_handle(
+                                ino,
                                 fh,
                                 OpenHandle {
                                     file: Some(Arc::new(file)),
@@ -1658,12 +1707,16 @@ impl Filesystem for OverlayFs {
             }
         };
 
-        if let Err(err) = self.clear_whiteout(&rel) {
+        if let Err(err) = self.create_new_name(&rel) {
             reply.error(Self::err_code(err));
             return;
         }
         if self.no_wal && Self::is_pg_wal_child(&rel) {
-            self.wal_state_set_present(&rel, 0, mode);
+            self.wal_state_upsert(&rel, |_| WalFileState {
+                logical_size: 0,
+                mode: mode & 0o777,
+                present: true,
+            });
             match self.stat_path(&rel) {
                 Some((attr, _)) => reply.entry(&TTL, &attr, GENERATION),
                 None => reply.error(ENOENT),
@@ -1750,10 +1803,19 @@ impl Filesystem for OverlayFs {
         // Wait for pending writes on this file before deleting
         if let Some(ino) = self.inodes.lock().unwrap().get(&rel).copied() {
             self.pending_ops.wait_barrier(ino);
+            self.reads.wait_barrier(ino);
         }
 
+        let pinned = match self.pin_destination(&rel) {
+            Ok(p) => p,
+            Err(e) => {
+                reply.error(Self::err_from_anyhow(e));
+                return;
+            }
+        };
         if self.no_wal && Self::is_pg_wal_child(&rel) {
             self.wal_state_mark_deleted(&rel);
+            self.retire(&rel, pinned);
             reply.ok();
             return;
         }
@@ -1764,6 +1826,7 @@ impl Filesystem for OverlayFs {
                 reply.error(Self::err_from_anyhow(err));
                 return;
             }
+            self.retire(&rel, pinned);
             if self.path_exists_in_base(&rel) {
                 if let Err(err) = self.create_whiteout(&rel) {
                     reply.error(Self::err_code(err));
@@ -1794,6 +1857,7 @@ impl Filesystem for OverlayFs {
             }
         }
 
+        self.retire(&rel, pinned);
         if self.path_exists_in_base(&rel) || diff_path.exists() {
             if let Err(err) = self.create_whiteout(&rel) {
                 reply.error(Self::err_code(err));
@@ -1894,6 +1958,7 @@ impl Filesystem for OverlayFs {
             if let Some(ino) = inodes.get(&src_rel).copied() {
                 drop(inodes);
                 self.pending_ops.wait_barrier(ino);
+                self.reads.wait_barrier(ino);
             }
         }
         {
@@ -1901,6 +1966,7 @@ impl Filesystem for OverlayFs {
             if let Some(ino) = inodes.get(&dst_rel).copied() {
                 drop(inodes);
                 self.pending_ops.wait_barrier(ino);
+                self.reads.wait_barrier(ino);
             }
         }
 
@@ -1909,6 +1975,17 @@ impl Filesystem for OverlayFs {
             return;
         }
 
+        if src_rel == dst_rel {
+            reply.ok();
+            return;
+        }
+        let pinned = match self.pin_destination(&dst_rel) {
+            Ok(p) => p,
+            Err(e) => {
+                reply.error(Self::err_from_anyhow(e));
+                return;
+            }
+        };
         if is_src_wal || is_dst_wal {
             let src_state = if is_src_wal {
                 self.wal_state_get(&src_rel)
@@ -1928,8 +2005,13 @@ impl Filesystem for OverlayFs {
                     .as_ref()
                     .map(|s| s.mode)
                     .unwrap_or_else(|| self.wal_default_mode(&dst_rel));
-                self.wal_state_set_present(&dst_rel, base_len, mode);
+                self.wal_state_upsert(&dst_rel, |_| WalFileState {
+                    logical_size: base_len,
+                    mode: mode & 0o777,
+                    present: true,
+                });
             }
+            self.retire(&dst_rel, pinned);
             self.move_inode(&src_rel, &dst_rel);
             reply.ok();
             return;
@@ -1953,6 +2035,7 @@ impl Filesystem for OverlayFs {
                 reply.error(Self::err_from_anyhow(err));
                 return;
             }
+            self.retire(&dst_rel, pinned);
             self.move_inode(&src_rel, &dst_rel);
             if self.path_exists_in_base(&src_rel) {
                 if let Err(err) = self.create_whiteout(&src_rel) {
@@ -1978,6 +2061,7 @@ impl Filesystem for OverlayFs {
 
         match fs::rename(&src_path, &dst_path) {
             Ok(()) => {
+                self.retire(&dst_rel, pinned);
                 self.move_inode(&src_rel, &dst_rel);
                 if self.path_exists_in_base(&src_rel) {
                     if let Err(err) = self.create_whiteout(&src_rel) {
@@ -2011,6 +2095,13 @@ impl Filesystem for OverlayFs {
         _flags: Option<u32>,
         reply: ReplyAttr,
     ) {
+        if let Some(old) = self.detached.get_mut(&ino) {
+            match old.setattr(&self.overlay, size, mode) {
+                Ok(()) => reply.attr(&Duration::ZERO, &old.attr),
+                Err(e) => reply.error(Self::err_from_anyhow(e)),
+            }
+            return;
+        }
         let rel = match self.rel_for(ino) {
             Some(r) => r,
             None => {
@@ -2117,7 +2208,7 @@ impl Filesystem for OverlayFs {
         _lock_owner: u64,
         reply: ReplyEmpty,
     ) {
-        if self.rel_for(ino).is_none() {
+        if !self.detached.contains_key(&ino) && self.rel_for(ino).is_none() {
             reply.error(ENOENT);
             return;
         }
@@ -2125,6 +2216,13 @@ impl Filesystem for OverlayFs {
     }
 
     fn fsync(&mut self, _req: &Request<'_>, ino: u64, _fh: u64, datasync: bool, reply: ReplyEmpty) {
+        if let Some(old) = self.detached.get_mut(&ino) {
+            match old.sync(datasync) {
+                Ok(()) => reply.ok(),
+                Err(e) => reply.error(Self::err_code(e)),
+            }
+            return;
+        }
         let rel = match self.rel_for(ino) {
             Some(r) => r,
             None => {
@@ -2169,6 +2267,10 @@ impl Filesystem for OverlayFs {
         _mode: i32,
         reply: ReplyEmpty,
     ) {
+        if self.detached.contains_key(&ino) {
+            reply.ok();
+            return;
+        }
         let rel = match self.rel_for(ino) {
             Some(r) => r,
             None => {

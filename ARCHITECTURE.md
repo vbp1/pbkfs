@@ -207,7 +207,22 @@ FUSE operations are executed by a small internal worker pool. For each inode, wr
 - reads wait for preceding writes when necessary,
 - fsync observes all preceding writes.
 
+### Open files and name reuse
+Before unlink or replacement by rename, the dispatcher drains outstanding reads,
+writes and syncs of the affected inodes. The source inode follows a rename.
+The old destination loses its name, but open handles share its contents and
+size until the last release. A newly created file gets a distinct inode.
+
+For an open relation, PBKFS pins the old delta descriptors, bitmap and backup
+boundary. Late writes use a private sparse file in the diff, unlinked immediately
+after creation. Only changed pages consume space. Reads of untouched pages can
+still consult the immutable backup. The dispatcher serializes operations on
+these unnamed files. No orphan state is needed after a remount.
+
 ### Regular files (non-datafiles)
+FUSE reports the length of the file selected for reading. An older, longer
+copy in a parent backup must not extend the size of an ordinary file.
+
 - For any write intent, pbkfs ensures a writable copy exists under `pbk_diff/data/<rel>` (“copy-up”):
   - directories are created as needed,
   - symlinks are recreated as symlinks,

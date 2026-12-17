@@ -1,5 +1,6 @@
 //! Copy-on-write overlay helpers used by tests and FUSE adapter.
 
+pub(super) mod detached;
 mod header_map;
 mod mapped_range;
 mod open_files;
@@ -2342,6 +2343,16 @@ impl Overlay {
             fs::create_dir_all(parent)?;
         }
 
+        // A diff-only source uses a zero dictionary. Preserve that boundary
+        // when its new name would otherwise resolve to a backup relation.
+        if !src_truncate_marker.try_exists()?
+            && self.matching_layers(src).is_empty()
+            && !self.top_layer_has_datafile(src)
+            && (self.top_layer_has_datafile(dst) || !self.matching_layers(dst).is_empty())
+        {
+            let len = fs::metadata(&src_diff)?.len();
+            self.write_truncate_marker(src, TruncateMarker { len, base_end: 0 })?;
+        }
         self.invalidate_cache(src);
         self.invalidate_cache(dst);
         self.inner.open_files.forget_pair(&src_patch, &src_full);
