@@ -17,6 +17,9 @@ use pbkfs::fs::delta::{
 use pbkfs::fs::overlay::{Layer, Overlay};
 use tempfile::tempdir;
 
+#[path = "../common/delta_fixture.rs"]
+mod delta_fixture;
+
 const BLCKSZ: usize = 8192;
 
 #[test]
@@ -587,8 +590,8 @@ fn delta_write_stores_full_for_large_change() -> pbkfs::Result<()> {
 
     let overlay = Overlay::new(base.path(), diff.path())?;
 
-    // Write a very different page (all 1s) to trigger FULL.
-    let page = vec![1u8; BLCKSZ];
+    // A compressible dense page would fit a PATCH_LZ4 slot.
+    let page = delta_fixture::dense_page(1);
     overlay.write_at(rel, 0, &page)?;
 
     let (patch_path, full_path) = overlay.delta_paths(rel);
@@ -2471,8 +2474,9 @@ mod deferred_delta_index {
     fn corrupt_deferred_delta_fails_first_read_and_write() -> pbkfs::Result<()> {
         let (base, diff) = fixture()?;
         let view = Overlay::new(base.path().join("database"), diff.path())?;
-        let (patch, _) = view.delta_paths(Path::new(REL));
+        let (patch, full) = view.delta_paths(Path::new(REL));
         // Leave a nonzero FULL page without its FULL_REF in the last slot.
+        write_full_page(&open_full(&full)?, 1, &[77; BLCKSZ])?;
         pbkfs::fs::delta::write_empty_slot(&open_patch(&patch)?, 1)?;
         assert_eq!(view.logical_len_for(REL)?, Some(2 * BLCKSZ as u64));
         assert_eq!(view.metrics().delta_bitmaps_loaded, 0);
@@ -2594,9 +2598,9 @@ mod partial_truncate {
         let rel = Path::new(REL);
         let view = open()?;
         view.write_at(rel, 0, b"abc")?;
-        view.write_at(rel, B, &[71; BLCKSZ])?;
+        view.write_at(rel, B, &delta_fixture::dense_page(71))?;
         view.write_at(rel, 2 * B, b"old")?;
-        view.write_at(rel, 3 * B, &[72; BLCKSZ])?;
+        view.write_at(rel, 3 * B, &delta_fixture::dense_page(72))?;
         drop(view);
         open()?.truncate_pg_datafile(rel, 2 * B)?;
         let view = open()?;
@@ -2604,15 +2608,18 @@ mod partial_truncate {
         let view = open()?;
         assert_eq!(view.logical_len_for(rel)?, Some(3 * B + 4));
         assert_eq!(view.read_range(rel, 0, 4)?.unwrap(), [97, 98, 99, 42]);
-        assert_eq!(view.read_range(rel, B, BLCKSZ)?.unwrap(), [71; BLCKSZ]);
+        assert_eq!(
+            view.read_range(rel, B, BLCKSZ)?.unwrap(),
+            delta_fixture::dense_page(71)
+        );
         assert_eq!(view.read_range(rel, 2 * B, BLCKSZ)?.unwrap(), [0; BLCKSZ]);
         assert_eq!(view.read_range(rel, 3 * B, 4)?.unwrap(), b"\0\0\0z");
         Ok(())
     }
 
     #[test]
-    fn shrink_inside_backup_patch_and_full_pages() -> pbkfs::Result<()> {
-        for changed in [0, 1, 2] {
+    fn shrink_inside_backup_patch_lz4_and_full_pages() -> pbkfs::Result<()> {
+        for changed in [0, 1, 2, 3] {
             let (base, diff) = fixture()?;
             let open = || Overlay::new(base.path().join("database"), diff.path());
             let rel = Path::new(REL);
@@ -2623,6 +2630,9 @@ mod partial_truncate {
                 expected[8..14].copy_from_slice(b"abcdef");
             } else if changed == 2 {
                 expected.fill(93);
+                view.write_at(rel, B, &expected)?;
+            } else if changed == 3 {
+                expected = delta_fixture::dense_page(93);
                 view.write_at(rel, B, &expected)?;
             }
             drop(view);

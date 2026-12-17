@@ -25,12 +25,16 @@ pub const PATCH_SLOT_SIZE: usize = 512;
 /// Maximum payload bytes that fit into a single slot.
 pub const PATCH_PAYLOAD_MAX: usize = PATCH_SLOT_SIZE - 8; // minus kind/flags/payload_len/reserved
 const PATCH_MAGIC: &[u8; 8] = b"PBKPATCH";
-const PATCH_VERSION: u16 = 2;
+const PATCH_VERSION_V2: u16 = 2;
+const PATCH_VERSION_LZ4: u16 = 3;
+const PATCH_VERSION_OFFSET: u64 = 8;
 const FULL_MAGIC: &[u8; 8] = b"PBKFULL\0";
 const FULL_VERSION: u16 = 1;
 pub const FULL_HEADER_SIZE: u64 = 4096;
 /// Slot flag indicating the v2 byte-stream encoding.
 pub const SLOT_FLAG_V2: u8 = 0x01;
+const SLOT_FLAG_LZ4: u8 = 0x02;
+const CRC_LEN: usize = 4;
 
 /// Slot kind, stored in the on-disk `.patch` header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +42,7 @@ pub enum SlotKind {
     Empty = 0,
     Patch = 1,
     FullRef = 2,
+    PatchLz4 = 3,
 }
 
 /// Result of comparing two pages.
@@ -45,6 +50,7 @@ pub enum SlotKind {
 pub enum DeltaDiff {
     Empty,
     PatchV2 { payload: Vec<u8> },
+    PatchLz4 { payload: Vec<u8> },
     Full(Box<[u8; PAGE_SIZE]>),
 }
 
@@ -53,12 +59,12 @@ impl DeltaDiff {
     pub fn serialized_len(&self) -> usize {
         match self {
             DeltaDiff::Empty => 0,
-            DeltaDiff::PatchV2 { payload } => payload.len(),
+            DeltaDiff::PatchV2 { payload } | DeltaDiff::PatchLz4 { payload } => payload.len(),
             DeltaDiff::Full(_) => PAGE_SIZE,
         }
     }
 
-    /// Serialize patch segments into an on-disk payload.
+    /// Return a v2 payload for `write_patch_slot`, never dictionary-compressed bytes.
     pub fn to_patch_bytes(&self) -> Option<Vec<u8>> {
         match self {
             DeltaDiff::PatchV2 { payload } => Some(payload.clone()),
@@ -112,12 +118,7 @@ pub fn encode_delta_v2(base: &[u8; PAGE_SIZE], new_page: &[u8; PAGE_SIZE]) -> Re
     Ok(payload)
 }
 
-/// Compute a delta between `base` and `new_page` using the v2 encoding.
-///
-/// Returns:
-/// - `DeltaDiff::Empty` when pages are identical,
-/// - `DeltaDiff::PatchV2` when changes fit into a single PATCH slot,
-/// - `DeltaDiff::Full` when the patch would exceed the slot budget.
+/// Prefer v2, then try a dictionary-compressed page before using FULL.
 pub fn compute_delta(base: &[u8; PAGE_SIZE], new_page: &[u8; PAGE_SIZE]) -> DeltaDiff {
     if base == new_page {
         return DeltaDiff::Empty;
@@ -139,9 +140,48 @@ pub fn compute_delta(base: &[u8; PAGE_SIZE], new_page: &[u8; PAGE_SIZE]) -> Delt
     if payload.len() <= PATCH_PAYLOAD_MAX {
         DeltaDiff::PatchV2 { payload }
     } else {
-        let mut full = [0u8; PAGE_SIZE];
-        full.copy_from_slice(new_page);
-        DeltaDiff::Full(Box::new(full))
+        let compressed = lz4_flex::block::compress_with_dict(new_page, base);
+        if compressed.len() > PATCH_PAYLOAD_MAX - CRC_LEN {
+            return DeltaDiff::Full(Box::new(*new_page));
+        }
+        let mut payload = Vec::with_capacity(CRC_LEN + compressed.len());
+        payload.extend_from_slice(&super::crc32c(new_page).to_le_bytes());
+        payload.extend_from_slice(&compressed);
+        DeltaDiff::PatchLz4 { payload }
+    }
+}
+
+/// Decode one bitmap PATCH entry, including read-modify-write after remount.
+pub(super) fn read_patched_page(
+    file: &File,
+    block: u64,
+    base: &[u8; PAGE_SIZE],
+) -> Result<[u8; PAGE_SIZE]> {
+    let (kind, _, payload) = read_patch_slot(file, block)?;
+    match kind {
+        SlotKind::Patch => apply_patch_v2(base, &payload),
+        SlotKind::PatchLz4 => {
+            // The slot header has already guaranteed a checksum and a nonempty block.
+            let (checksum, compressed) = payload.split_at(CRC_LEN);
+            let mut page = [0; PAGE_SIZE];
+            let n = lz4_flex::block::decompress_into_with_dict(compressed, &mut page, base)
+                .map_err(|e| Error::CorruptedPatch {
+                    reason: format!("invalid PATCH_LZ4 at block {block}: {e}"),
+                })?;
+            if n != PAGE_SIZE || checksum != super::crc32c(&page).to_le_bytes() {
+                return Err(Error::CorruptedPatch {
+                    reason: format!(
+                        "PATCH_LZ4 length or CRC32C mismatch at block {block} ({n} bytes)"
+                    ),
+                }
+                .into());
+            }
+            Ok(page)
+        }
+        _ => Err(Error::InvalidPatchFile {
+            reason: format!("bitmap/slot kind mismatch at block {block} (expected PATCH)"),
+        }
+        .into()),
     }
 }
 
@@ -217,6 +257,10 @@ fn full_offset(block_no: u64) -> u64 {
 
 /// Create or open a `.patch` file, validating header.
 pub fn open_patch(path: &Path) -> Result<File> {
+    Ok(open_versioned_patch(path)?.0)
+}
+
+fn open_versioned_patch(path: &Path) -> Result<(File, u16)> {
     if !path.exists() {
         create_patch(path)?;
     }
@@ -239,7 +283,7 @@ pub fn open_patch(path: &Path) -> Result<File> {
         .into());
     }
     let version = u16::from_le_bytes([buf[8], buf[9]]);
-    if version != PATCH_VERSION {
+    if !matches!(version, PATCH_VERSION_V2 | PATCH_VERSION_LZ4) {
         return Err(Error::InvalidPatchFile {
             reason: format!("unsupported version {version}"),
         }
@@ -259,7 +303,7 @@ pub fn open_patch(path: &Path) -> Result<File> {
         }
         .into());
     }
-    Ok(file)
+    Ok((file, version))
 }
 
 /// Create a new patch file with header.
@@ -276,12 +320,38 @@ pub fn create_patch(path: &Path) -> Result<()> {
 
     let mut header = vec![0u8; PATCH_SLOT_SIZE];
     header[..PATCH_MAGIC.len()].copy_from_slice(PATCH_MAGIC);
-    header[8..10].copy_from_slice(&PATCH_VERSION.to_le_bytes());
+    header[8..10].copy_from_slice(&PATCH_VERSION_V2.to_le_bytes());
     header[12..16].copy_from_slice(&(PAGE_SIZE as u32).to_le_bytes());
     header[16..20].copy_from_slice(&(PATCH_SLOT_SIZE as u32).to_le_bytes());
     file.write_all(&header)?;
     file.flush()?;
     Ok(())
+}
+
+fn require_lz4_version(version: u16, block: u64) -> Result<()> {
+    if version != PATCH_VERSION_LZ4 {
+        return Err(Error::InvalidPatchFile {
+            reason: format!("PATCH_LZ4 at block {block} requires patch version {PATCH_VERSION_LZ4}, got {version}"),
+        }.into());
+    }
+    Ok(())
+}
+
+// Check the redundant tag even on EMPTY and FULL_REF: a damaged kind must
+// not silently discard a dictionary patch while rebuilding the bitmap.
+fn validate_lz4_header(header: &[u8], block: u64) -> Result<()> {
+    if header[0] == SlotKind::PatchLz4 as u8 {
+        let len = u16::from_le_bytes([header[2], header[3]]) as usize;
+        if header[1] == SLOT_FLAG_LZ4 && (CRC_LEN + 1..=PATCH_PAYLOAD_MAX).contains(&len) {
+            return Ok(());
+        }
+    } else if header[1] & SLOT_FLAG_LZ4 == 0 {
+        return Ok(());
+    }
+    Err(Error::InvalidPatchFile {
+        reason: format!("invalid PATCH_LZ4 header at block {block}"),
+    }
+    .into())
 }
 
 /// Read a single slot from `.patch`. Returns (kind, flags, payload).
@@ -298,10 +368,17 @@ pub fn read_patch_slot(file: &File, block_no: u64) -> Result<(SlotKind, u8, Vec<
         }
         .into());
     }
+    validate_lz4_header(&hdr, block_no)?;
     let kind = match hdr[0] {
         0 => SlotKind::Empty,
         1 => SlotKind::Patch,
         2 => SlotKind::FullRef,
+        3 => {
+            let mut bytes = [0; 2];
+            file.read_exact_at(&mut bytes, PATCH_VERSION_OFFSET)?;
+            require_lz4_version(u16::from_le_bytes(bytes), block_no)?;
+            SlotKind::PatchLz4
+        }
         _ => {
             return Err(Error::InvalidPatchFile {
                 reason: "unknown slot kind".into(),
@@ -351,6 +428,10 @@ pub fn read_patch_slot(file: &File, block_no: u64) -> Result<(SlotKind, u8, Vec<
 
 /// Write a PATCH slot (payload must fit in one slot).
 pub fn write_patch_slot(file: &File, block_no: u64, payload: &[u8]) -> Result<()> {
+    write_encoded_slot(file, block_no, SlotKind::Patch, payload)
+}
+
+fn write_encoded_slot(file: &File, block_no: u64, kind: SlotKind, payload: &[u8]) -> Result<()> {
     if payload.len() > PATCH_PAYLOAD_MAX {
         return Err(Error::PatchTooLarge {
             len: payload.len(),
@@ -360,9 +441,19 @@ pub fn write_patch_slot(file: &File, block_no: u64, payload: &[u8]) -> Result<()
     }
     let off = patch_offset(block_no);
     let mut buf = vec![0u8; PATCH_SLOT_SIZE];
-    buf[0] = SlotKind::Patch as u8;
-    buf[1] = SLOT_FLAG_V2;
+    buf[0] = kind as u8;
+    buf[1] = match kind {
+        SlotKind::Patch => SLOT_FLAG_V2,
+        SlotKind::PatchLz4 => SLOT_FLAG_LZ4,
+        _ => {
+            return Err(Error::InvalidPatchFile {
+                reason: "expected encoded patch".into(),
+            }
+            .into())
+        }
+    };
     buf[2..4].copy_from_slice(&(payload.len() as u16).to_le_bytes());
+    validate_lz4_header(&buf, block_no)?;
     buf[8..8 + payload.len()].copy_from_slice(payload);
     file.write_all_at(&buf, off)?;
     Ok(())
@@ -521,9 +612,25 @@ pub fn punch_full_hole(file: &File, block_no: u64) -> io::Result<()> {
 #[derive(Debug, Default)]
 pub struct BlockBitmap {
     bits: RwLock<Vec<u8>>,
+    // Shared by writers to different blocks of this segment.
+    lz4_ready: Mutex<bool>,
 }
 
 impl BlockBitmap {
+    pub(super) fn write_lz4_slot(&self, file: &File, block: u64, payload: &[u8]) -> Result<()> {
+        // Persist the header before any writer can publish a kind-3 slot.
+        // An interrupted upgrade can leave a valid v3 file with only v2 slots.
+        {
+            let mut ready = self.lz4_ready.lock();
+            if !*ready {
+                file.write_all_at(&PATCH_VERSION_LZ4.to_le_bytes(), PATCH_VERSION_OFFSET)?;
+                file.sync_data()?;
+                *ready = true;
+            }
+        }
+        write_encoded_slot(file, block, SlotKind::PatchLz4, payload)
+    }
+
     fn ensure(&self, block: u64) {
         let mut guard = self.bits.write();
         let idx = (block as usize) >> 2; // 4 entries per byte (2 bits each)
@@ -647,7 +754,7 @@ pub fn load_bitmap_from_patch(path: &Path) -> Result<BlockBitmap> {
         return Ok(BlockBitmap::default());
     }
 
-    let file = open_patch(path)?;
+    let (file, version) = open_versioned_patch(path)?;
     let patch_bytes = file
         .metadata()?
         .len()
@@ -661,7 +768,10 @@ pub fn load_bitmap_from_patch(path: &Path) -> Result<BlockBitmap> {
         }
         .into());
     }
-    let bm = BlockBitmap::default();
+    let bm = BlockBitmap {
+        lz4_ready: Mutex::new(version == PATCH_VERSION_LZ4),
+        ..BlockBitmap::default()
+    };
     const BATCH: usize = 256 * 1024;
     let mut buf = vec![0; patch_bytes.min(BATCH as u64) as usize];
     let mut offset = 0u64;
@@ -671,9 +781,14 @@ pub fn load_bitmap_from_patch(path: &Path) -> Result<BlockBitmap> {
         let start = offset / PATCH_SLOT_SIZE as u64;
         for (i, slot) in buf[..n].chunks_exact(PATCH_SLOT_SIZE).enumerate() {
             let block = start + i as u64;
+            validate_lz4_header(slot, block)?;
             match slot[0] {
                 0 => {}
                 1 => bm.set(block, 0b10),
+                3 => {
+                    require_lz4_version(version, block)?;
+                    bm.set(block, 0b10);
+                }
                 2 if has_full => bm.set(block, 0b01),
                 2 => {
                     return Err(Error::InvalidPatchFile {
