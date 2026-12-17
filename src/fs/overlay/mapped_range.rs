@@ -215,7 +215,7 @@ impl Overlay {
         let last = &run[run.len() - 1];
         let end = last.offset + last.compressed_size as u64;
         let mut buf = vec![0; (end - start) as usize];
-        self.inner.backup_files.read_at(path, &mut buf, start)?;
+        self.inner.open_files.read_at(path, &mut buf, start)?;
         for entry in run {
             let pos = (entry.offset - start) as usize;
             let record =

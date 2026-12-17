@@ -61,6 +61,53 @@ fn read_during_first_full_header_creation() -> crate::Result<()> {
 }
 
 #[test]
+fn first_writers_share_a_complete_pair() -> crate::Result<()> {
+    let base = tempdir()?;
+    let diff = tempdir()?;
+    let rel = Path::new("base/1/16402.293");
+    let file = base.path().join(rel);
+    fs::create_dir_all(file.parent().unwrap())?;
+    fs::write(file, vec![7; 2 * PAGE_SIZE])?;
+    let overlay = Overlay::new(base.path(), diff.path())?;
+    let (created, ready) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+    let (finished, wait) = mpsc::channel();
+    thread::scope(|scope| -> crate::Result<()> {
+        let view = &overlay;
+        let first = scope.spawn(move || {
+            BEFORE_HEADER.with(|hook| {
+                hook.set(Some(Box::new(move || {
+                    created.send(()).unwrap();
+                    paused.recv_timeout(Duration::from_secs(10)).unwrap();
+                })))
+            });
+            view.write_at(rel, 0, b"one")
+        });
+        ready.recv_timeout(Duration::from_secs(5))?;
+        let second = scope.spawn(move || {
+            let result = view.write_at(rel, PAGE_SIZE as u64, b"two");
+            finished.send(()).unwrap();
+            result
+        });
+        // Give the other writer a chance to encounter the incomplete header.
+        let _ = wait.recv_timeout(Duration::from_millis(100));
+        resume.send(())?;
+        first.join().unwrap()?;
+        second.join().unwrap()?;
+        Ok(())
+    })?;
+    overlay.fsync_path(rel, false)?;
+    drop(overlay);
+    let remount = Overlay::new(base.path(), diff.path())?;
+    assert_eq!(remount.read_range(rel, 0, 3)?.unwrap(), b"one");
+    assert_eq!(
+        remount.read_range(rel, PAGE_SIZE as u64, 3)?.unwrap(),
+        b"two"
+    );
+    Ok(())
+}
+
+#[test]
 fn loading_one_bitmap_does_not_block_another() -> crate::Result<()> {
     let dir = tempdir()?;
     let index = super::DeltaIndex::new();
