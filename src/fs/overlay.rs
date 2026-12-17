@@ -31,7 +31,7 @@ use crate::{
         apply_patch_v2, compute_delta, hash_path, open_full, open_patch, punch_full_hole,
         read_full_page, read_patch_slot, shrink_full_tail, write_empty_slot, write_full_page,
         write_full_ref_slot, write_patch_slot, DeltaDiff, DeltaIndex, SlotKind, FULL_HEADER_SIZE,
-        PAGE_SIZE,
+        PAGE_SIZE, PATCH_SLOT_SIZE,
     },
     Error, Result,
 };
@@ -740,7 +740,7 @@ impl Overlay {
                 // A relation created after the backup has no catalog entry.
                 // Do not expose a dropped relation from an older layer.
                 if self.inner.diff.join(rel).try_exists()? && self.matching_layers(rel).is_empty() {
-                    return Ok(Some(self.diff_datafile_len(rel)?));
+                    return Ok(Some(self.diff_datafile_len(rel, None)?));
                 }
                 return Ok(None);
             };
@@ -789,7 +789,15 @@ impl Overlay {
         }
     }
 
-    fn diff_datafile_len(&self, rel: &Path) -> Result<u64> {
+    fn diff_datafile_len(&self, rel: &Path, backup_blocks: Option<u64>) -> Result<u64> {
+        fn delta_len(path: &Path) -> io::Result<Option<u64>> {
+            match fs::metadata(path) {
+                Ok(meta) => Ok(Some(meta.len())),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(err) => Err(err),
+            }
+        }
+
         // Always derive logical length from all writable surfaces (diff copy,
         // delta patch/full) plus backup layers. Never rely on cached sizes:
         // PostgreSQL may extend relations via writes, and stale cached lengths
@@ -797,16 +805,30 @@ impl Overlay {
         let diff_path = self.inner.diff.join(rel);
         let diff_len = fs::metadata(&diff_path).map(|m| m.len()).ok();
         let (patch_path, full_path) = self.delta_paths(rel);
-        let patch_exists = patch_path.exists();
-        let full_exists = full_path.exists();
+        let patch_len = delta_len(&patch_path)?;
+        let full_len = delta_len(&full_path)?;
 
         // Start with any plain diff copy length.
         let mut best = diff_len.unwrap_or(0u64);
         debug!(path = %rel.display(), diff_len = best, "logical_len_diff");
 
-        // Delta patch/full lengths: use bitmap to find highest slot, and full
-        // file payload size as a fallback.
-        if patch_exists {
+        // A sparse patch can have empty trailing slots. Its length is only an
+        // upper bound: use it to rule out an extension, never to infer one.
+        // First data access still loads and validates the complete bitmap.
+        let covered = match (backup_blocks, patch_len, full_len) {
+            (Some(blocks), Some(patch), Some(full)) => {
+                let slot = PATCH_SLOT_SIZE as u64;
+                let page = self.inner.block_size.get() as u64;
+                patch >= slot
+                    && patch % slot == 0
+                    && patch / slot - 1 <= blocks
+                    && full >= FULL_HEADER_SIZE
+                    && (full - FULL_HEADER_SIZE) % page == 0
+                    && (full - FULL_HEADER_SIZE) / page <= blocks
+            }
+            _ => false,
+        };
+        if patch_len.is_some() && !covered {
             let cached = self.inner.delta_index.is_cached(&patch_path);
             let bitmap = self.inner.delta_index.get_or_load_bitmap(&patch_path)?;
             if !cached {
@@ -831,23 +853,12 @@ impl Overlay {
             }
         }
 
-        if full_exists {
-            if let Ok(meta) = fs::metadata(&full_path) {
-                if meta.len() >= FULL_HEADER_SIZE {
-                    let payload_bytes = meta.len() - FULL_HEADER_SIZE;
-                    if payload_bytes > 0 {
-                        let blocks = (payload_bytes + self.inner.block_size.get() as u64 - 1)
-                            / self.inner.block_size.get() as u64;
-                        best = best.max(self.block_offset(blocks));
-                        debug!(
-                            path = %rel.display(),
-                            payload_bytes,
-                            blocks,
-                            best,
-                            "logical_len_full_file"
-                        );
-                    }
-                }
+        if let Some(len) = full_len {
+            let payload_bytes = len.saturating_sub(FULL_HEADER_SIZE);
+            if payload_bytes > 0 {
+                let blocks = payload_bytes.div_ceil(self.inner.block_size.get() as u64);
+                best = best.max(self.block_offset(blocks));
+                debug!(path = %rel.display(), payload_bytes, blocks, best, "logical_len_full_file");
             }
         }
 
@@ -883,7 +894,7 @@ impl Overlay {
 
     /// Combine the backup's logical length with any extensions in the diff.
     fn datafile_logical_len(&self, rel: &Path, meta: FileMeta) -> Result<Option<u64>> {
-        let mut best = self.diff_datafile_len(rel)?;
+        let mut best = self.diff_datafile_len(rel, meta.n_blocks)?;
         // The target's block count includes inherited pages and reflects truncation.
         // Building a page index here would read every relation during readdirplus.
         if let Some(blocks) = meta.n_blocks {
