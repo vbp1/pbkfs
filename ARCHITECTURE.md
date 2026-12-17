@@ -272,6 +272,8 @@ The v2 payload encodes byte-level modifications relative to the 8 KiB base page 
   - if `== 255`: followed by `u16 LE` delta value (allows sparse jumps)
 - The payload is never empty for `PATCH` slots; “no changes” is represented by an `EMPTY` slot.
 
+On x86-64, PBKFS uses the CPU's CRC32C instructions only when runtime detection reports SSE4.2. All other CPUs use the software implementation. Both paths compute the same Castagnoli checksum for page header maps and compressed patches.
+
 **PATCH_LZ4 payload**
 If v2 exceeds 504 bytes, PBKFS compresses the entire new page as a raw LZ4 block using the original 8 KiB base page as its external dictionary. The payload is the reconstructed page's CRC32C (u32 LE), followed by 1–500 compressed bytes without a size prefix. Larger results use `FULL_REF`. Both patch types share the same bitmap value. Reads and partial rewrites require an exact 8192-byte decode and matching checksum; a bad slot is an error, never a request for the base page.
 
