@@ -99,7 +99,8 @@ Other files may be served through an already-open host file descriptor for perfo
 
 1) **Non-materializing mode** (used for datafiles, and for `pg_wal/*` under `--no-wal`)  
    - Does *not* create/extend a diff copy just because of reads.
-   - For each touched 8 KiB block, it calls `read_block_data()`:
+   - For unmodified relations with `page_header_map`, `read_mapped_range()` reads up to 128 adjacent stream records at once. It fills requested blocks newest-first, skipping shadowed pages and validating each selected header. These reads use the shared index directly, bypassing the per-block source cache and its hit/miss counters.
+   - Relations with local changes, truncation markers, explicit `.pagemap` filters or unmapped streams use `read_block_data()` for each touched block:
      - If a datafile delta exists in `pbk_diff` (`.patch`/`.full`), it is applied first.
      - Otherwise it locates a base block in the backup layers and reconstructs it.
      - Missing blocks for datafiles are treated as **zero pages** (important for WAL replay extending relations).
@@ -114,7 +115,7 @@ For block-level reads, the overlay walks layers from newest → oldest:
 - If a layer is **incremental** and has a `.pagemap`, the pagemap acts as an existence filter:
   - if the bit is not set, the block is skipped in that layer.
 - Datafile page streams are stored in a pg_probackup format (`BackupPageHeader {block, compressed_size} + page_bytes`):
-  - Readers share an immutable block-to-offset index per physical file, so different layers of the same relation never share offsets.
+  - Readers share an immutable block-to-offset index per physical file. The first reader builds it under a per-stream lock; other streams remain independent. Failed builds are not cached.
   - When `backup_content.control` declares a `page_header_map` slice, pbkfs reads only that slice. It validates zlib framing, CRC32C, block order, offsets, and the end-of-stream sentinel. Each requested page must match its on-disk header. The supported layout is the 24-byte little-endian `BackupPageHeader2` record.
   - Without map metadata, pbkfs indexes the page stream directly. A declared but missing or invalid map is a read error, not a reason to use plain bytes or an older layer.
   - Per-page compression is handled via the layer’s compression algorithm.

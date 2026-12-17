@@ -1,9 +1,11 @@
 //! Copy-on-write overlay helpers used by tests and FUSE adapter.
 
 mod header_map;
+mod mapped_range;
 
 use header_map::HeaderMap;
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     ffi::OsString,
     fs, io,
@@ -202,7 +204,7 @@ struct BlockCacheEntry {
     sources: HashMap<u64, BlockSource>,
     // Block indexes per physical path (layer or diff file) to avoid mixing
     // incremental/full variants of the same relation.
-    pg_block_index: HashMap<PathBuf, Arc<BlockIndex>>,
+    pg_block_index: HashMap<PathBuf, Arc<IndexSlot>>,
     // Highest byte offset written via FUSE, used to extend logical length for
     // datafiles even when deltas are empty (no bitmap/full growth).
     max_written_end: Option<u64>,
@@ -224,6 +226,10 @@ struct BlockIndex {
     entries: Vec<BlockIndexEntry>,
     mapped: bool,
 }
+
+// Only readers of the same physical stream wait for its first index build.
+#[derive(Debug, Default)]
+struct IndexSlot(parking_lot::Mutex<Option<Arc<BlockIndex>>>);
 
 // Map failures must never be interpreted as plain files or inherited pages.
 #[derive(Debug, thiserror::Error)]
@@ -570,10 +576,6 @@ impl Overlay {
             );
         }
 
-        if let Some(parent) = diff_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-
         let block_size = self.inner.block_size.get() as u64;
 
         if size == 0 {
@@ -585,9 +587,17 @@ impl Overlay {
         let should_materialize = !(is_datafile || (is_wal && self.inner.no_wal));
 
         if !should_materialize {
-            return self.read_range_nonmaterializing(rel, offset, end_offset, size, &layers);
+            if is_datafile && !has_truncate_marker && end_offset > offset {
+                if let Some(bytes) = self.read_mapped_range(rel, offset, end_offset, &layers)? {
+                    return Ok(Some(bytes));
+                }
+            }
+            return self.read_range_nonmaterializing(rel, offset, end_offset, size);
         }
 
+        if let Some(parent) = diff_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
         let start_block = offset / block_size;
         let end_block = end_offset.saturating_sub(1) / block_size;
 
@@ -644,7 +654,6 @@ impl Overlay {
         offset: u64,
         end_offset: u64,
         size: usize,
-        _layers: &[(usize, PathBuf)],
     ) -> Result<Option<Vec<u8>>> {
         let diff_path = self.inner.diff.join(rel);
         let diff_preexisting = diff_path.exists();
@@ -1672,17 +1681,30 @@ impl Overlay {
         };
         let mut buf = vec![0u8; prefix + target.compressed_size as usize];
         file.read_exact_at(&mut buf, target.offset - prefix as u64)?;
-        if mapped {
+        self.decode_indexed_page(rel, target, compression, mapped, &buf)
+            .map(|page| Some(page.into_owned()))
+    }
+
+    fn decode_indexed_page<'a>(
+        &self,
+        rel: &Path,
+        target: &BlockIndexEntry,
+        compression: Option<CompressionAlgorithm>,
+        mapped: bool,
+        buf: &'a [u8],
+    ) -> Result<Cow<'a, [u8]>> {
+        let payload = if mapped {
             anyhow::ensure!(
                 buf[..4] == target.block.to_le_bytes()
                     && buf[4..8] == target.compressed_size.to_le_bytes(),
                 "page header mismatch for block {}",
                 target.block
             );
-            buf.drain(..prefix);
-        }
-
-        let page = self.decompress_page_if_needed(compression, target.compressed_size, buf)?;
+            &buf[std::mem::size_of::<BackupPageHeader>()..]
+        } else {
+            buf
+        };
+        let page = self.decompress_page_if_needed(compression, target.compressed_size, payload)?;
         if page.len() != self.inner.block_size.get() {
             return Err(Error::InvalidIncrementalPageSize {
                 path: rel.display().to_string(),
@@ -1692,7 +1714,7 @@ impl Overlay {
             }
             .into());
         }
-        Ok(Some(page))
+        Ok(page)
     }
 
     fn read_plain_block(&self, path: &Path, block_idx: u64) -> Result<Option<Vec<u8>>> {
@@ -3204,7 +3226,7 @@ impl Overlay {
             let mut buf = vec![0u8; compressed_size as usize];
             reader.read_exact(&mut buf)?;
 
-            let page = self.decompress_page_if_needed(layer.compression, compressed_size, buf)?;
+            let page = self.decompress_page_if_needed(layer.compression, compressed_size, &buf)?;
 
             if page.len() != self.inner.block_size.get() {
                 return Err(Error::InvalidIncrementalPageSize {
@@ -3239,16 +3261,16 @@ impl Overlay {
         Ok(Box::new(BufReader::new(file)))
     }
 
-    fn decompress_page_if_needed(
+    fn decompress_page_if_needed<'a>(
         &self,
         compression: Option<CompressionAlgorithm>,
         compressed_size: i32,
-        buf: Vec<u8>,
-    ) -> Result<Vec<u8>> {
+        buf: &'a [u8],
+    ) -> Result<Cow<'a, [u8]>> {
         if compressed_size as usize != self.inner.block_size.get() {
             if let Some(algo) = compression {
                 let start = Instant::now();
-                let out = self.decompress_page(algo, &buf)?;
+                let out = self.decompress_page(algo, buf)?;
                 debug!(
                     algo = ?algo,
                     compressed_size,
@@ -3256,10 +3278,10 @@ impl Overlay {
                     elapsed_us = start.elapsed().as_micros() as u64,
                     "decompress_page"
                 );
-                return Ok(out);
+                return Ok(Cow::Owned(out));
             }
         }
-        Ok(buf)
+        Ok(Cow::Borrowed(buf))
     }
 
     fn decompress_page(&self, algo: CompressionAlgorithm, data: &[u8]) -> Result<Vec<u8>> {
@@ -3284,13 +3306,27 @@ impl Overlay {
     /// calculation and page reads so that we scan the on-disk page stream at
     /// most once per file.
     fn pg_block_index(&self, rel: &Path, src: &Path) -> Result<Arc<BlockIndex>> {
-        let mut cache = self.inner.cache.lock().unwrap();
-        let entry = cache.entry(rel.to_path_buf()).or_default();
-        if let Some(idx) = entry.pg_block_index.get(src) {
-            return Ok(Arc::clone(idx));
-        }
-        drop(cache);
+        self.index_for_read(rel, src, false)?
+            .ok_or_else(|| anyhow::anyhow!("missing page index for {}", src.display()))
+    }
 
+    // A range probe must not scan a legacy stream: the per-block reader
+    // determines whether an unmapped FULL is a plain file or a page stream.
+    fn index_for_read(
+        &self,
+        rel: &Path,
+        src: &Path,
+        mapped_only: bool,
+    ) -> Result<Option<Arc<BlockIndex>>> {
+        let slot = {
+            let mut cache = self.inner.cache.lock().unwrap();
+            let entry = cache.entry(rel.to_path_buf()).or_default();
+            Arc::clone(entry.pg_block_index.entry(src.to_path_buf()).or_default())
+        };
+        let mut index = slot.0.lock();
+        if let Some(idx) = &*index {
+            return Ok((!mapped_only || idx.mapped).then(|| Arc::clone(idx)));
+        }
         let built = match self.mapped_index(rel, src).map_err(|source| MapError {
             path: src.to_owned(),
             source,
@@ -3299,18 +3335,15 @@ impl Overlay {
                 entries,
                 mapped: true,
             },
+            None if mapped_only => return Ok(None),
             None => BlockIndex {
                 entries: self.build_pg_block_index(rel, src)?,
                 mapped: false,
             },
         };
-        let mut cache = self.inner.cache.lock().unwrap();
-        let entry = cache.entry(rel.to_path_buf()).or_default();
-        let index = entry
-            .pg_block_index
-            .entry(src.to_path_buf())
-            .or_insert_with(|| Arc::new(built));
-        Ok(Arc::clone(index))
+        let built = Arc::new(built);
+        *index = Some(Arc::clone(&built));
+        Ok(Some(built))
     }
 
     fn mapped_index(&self, rel: &Path, src: &Path) -> Result<Option<Vec<BlockIndexEntry>>> {
@@ -3610,7 +3643,7 @@ impl Overlay {
             let mut buf = vec![0u8; compressed_size as usize];
             reader.read_exact(&mut buf)?;
 
-            let page = self.decompress_page_if_needed(compression, compressed_size, buf)?;
+            let page = self.decompress_page_if_needed(compression, compressed_size, &buf)?;
 
             if page.len() != self.inner.block_size.get() {
                 return Err(Error::InvalidIncrementalPageSize {
