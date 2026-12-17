@@ -2518,3 +2518,161 @@ mod deferred_delta_index {
         Ok(())
     }
 }
+
+mod partial_truncate {
+    use super::*;
+
+    const REL: &str = "base/1/2662.293";
+    const B: u64 = BLCKSZ as u64;
+
+    fn fixture() -> pbkfs::Result<(tempfile::TempDir, tempfile::TempDir)> {
+        let base = tempdir()?;
+        let diff = tempdir()?;
+        let root = base.path().join("database");
+        fs::create_dir_all(root.join("base/1"))?;
+        let mut file = fs::File::create(root.join(REL))?;
+        for block in 0..4 {
+            write_incremental_entry(&mut file, block, &[42 + block as u8; BLCKSZ])?;
+        }
+        fs::write(
+            base.path().join("backup_content.control"),
+            format!(r#"{{"path":"{REL}","is_datafile":"1","n_blocks":"4"}}"#),
+        )?;
+        Ok((base, diff))
+    }
+
+    #[test]
+    fn shrink_keeps_backup_prefix_and_never_restores_removed_blocks() -> pbkfs::Result<()> {
+        let (base, diff) = fixture()?;
+        let open = || Overlay::new(base.path().join("database"), diff.path());
+        let view = open()?;
+        let rel = Path::new(REL);
+        view.truncate_pg_datafile(rel, 2 * B)?;
+        assert_eq!(view.logical_len_for(rel)?, Some(2 * B));
+        assert_eq!(view.read_range(rel, B, BLCKSZ)?.unwrap(), [43; BLCKSZ]);
+        view.fsync_path(rel, false)?;
+        drop(view);
+        let view = open()?;
+        assert_eq!(view.logical_len_for(rel)?, Some(2 * B));
+        view.truncate_pg_datafile(rel, 4 * B)?;
+        view.truncate_pg_datafile(rel, 3 * B)?;
+        view.truncate_pg_datafile(rel, 4 * B)?;
+        let (patch, full) = view.delta_paths(rel);
+        assert!(!patch.exists() && !full.exists());
+        let view = open()?;
+        assert_eq!(
+            view.read_range(rel, 2 * B, 2 * BLCKSZ)?.unwrap(),
+            vec![0; 2 * BLCKSZ]
+        );
+        view.write_at(rel, B + 2, b"a")?;
+        view.write_at(rel, 3 * B + 2, b"b")?;
+        let view = open()?;
+        assert_eq!(view.read_range(rel, B, 4)?.unwrap(), [43, 43, b'a', 43]);
+        assert_eq!(view.read_range(rel, 3 * B, 4)?.unwrap(), [0, 0, b'b', 0]);
+        Ok(())
+    }
+
+    #[test]
+    fn reverting_a_retained_page_to_backup_bytes_keeps_it_visible() -> pbkfs::Result<()> {
+        let (base, diff) = fixture()?;
+        let open = || Overlay::new(base.path().join("database"), diff.path());
+        let rel = Path::new(REL);
+        let view = open()?;
+        view.truncate_pg_datafile(rel, 2 * B)?;
+        view.write_at(rel, B, b"abc")?;
+        view.write_at(rel, B, &[43; 3])?;
+        for reader in [view, open()?] {
+            assert_eq!(reader.read_range(rel, B, 4)?.unwrap(), [43; 4]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn keep_full_and_patch_but_discard_later_slots_across_remount() -> pbkfs::Result<()> {
+        let (base, diff) = fixture()?;
+        let open = || Overlay::new(base.path().join("database"), diff.path());
+        let rel = Path::new(REL);
+        let view = open()?;
+        view.write_at(rel, 0, b"abc")?;
+        view.write_at(rel, B, &[71; BLCKSZ])?;
+        view.write_at(rel, 2 * B, b"old")?;
+        view.write_at(rel, 3 * B, &[72; BLCKSZ])?;
+        drop(view);
+        open()?.truncate_pg_datafile(rel, 2 * B)?;
+        let view = open()?;
+        view.write_at(rel, 3 * B + 3, b"z")?;
+        let view = open()?;
+        assert_eq!(view.logical_len_for(rel)?, Some(3 * B + 4));
+        assert_eq!(view.read_range(rel, 0, 4)?.unwrap(), [97, 98, 99, 42]);
+        assert_eq!(view.read_range(rel, B, BLCKSZ)?.unwrap(), [71; BLCKSZ]);
+        assert_eq!(view.read_range(rel, 2 * B, BLCKSZ)?.unwrap(), [0; BLCKSZ]);
+        assert_eq!(view.read_range(rel, 3 * B, 4)?.unwrap(), b"\0\0\0z");
+        Ok(())
+    }
+
+    #[test]
+    fn shrink_inside_backup_patch_and_full_pages() -> pbkfs::Result<()> {
+        for changed in [0, 1, 2] {
+            let (base, diff) = fixture()?;
+            let open = || Overlay::new(base.path().join("database"), diff.path());
+            let rel = Path::new(REL);
+            let view = open()?;
+            let mut expected = [43; BLCKSZ];
+            if changed == 1 {
+                view.write_at(rel, B + 8, b"abcdef")?;
+                expected[8..14].copy_from_slice(b"abcdef");
+            } else if changed == 2 {
+                expected.fill(93);
+                view.write_at(rel, B, &expected)?;
+            }
+            drop(view);
+            open()?.truncate_pg_datafile(rel, B + 10)?;
+            open()?.truncate_pg_datafile(rel, 3 * B)?;
+            expected[10..].fill(0);
+            let view = open()?;
+            assert_eq!(view.read_range(rel, B, BLCKSZ)?.unwrap(), expected);
+            view.write_at(rel, B + 17, b"z")?;
+            expected[17] = b'z';
+            let view = open()?;
+            assert_eq!(view.read_range(rel, B, BLCKSZ)?.unwrap(), expected);
+            assert_eq!(view.read_range(rel, 2 * B, BLCKSZ)?.unwrap(), [0; BLCKSZ]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn old_numeric_marker_still_hides_all_backup_pages() -> pbkfs::Result<()> {
+        let (base, diff) = fixture()?;
+        let root = base.path().join("database");
+        fs::create_dir_all(diff.path().join("data/base/1"))?;
+        let path = diff.path().join(format!("data/{REL}.pbkfs-truncate0"));
+        fs::write(&path, "16384")?;
+        let view = Overlay::new(&root, diff.path())?;
+        let rel = Path::new(REL);
+        assert_eq!(view.logical_len_for(rel)?, Some(2 * B));
+        view.truncate_pg_datafile(rel, B)?;
+        view.write_at(rel, B + 3, b"!")?;
+        let view = Overlay::new(root, diff.path())?;
+        assert_eq!(view.logical_len_for(rel)?, Some(B + 4));
+        assert_eq!(view.read_range(rel, 0, BLCKSZ)?.unwrap(), [0; BLCKSZ]);
+        assert_eq!(view.read_range(rel, B, 4)?.unwrap(), b"\0\0\0!");
+        Ok(())
+    }
+
+    #[test]
+    fn damaged_marker_is_not_an_empty_relation() -> pbkfs::Result<()> {
+        let (base, diff) = fixture()?;
+        let view = Overlay::new(base.path().join("database"), diff.path())?;
+        fs::create_dir_all(diff.path().join("data/base/1"))?;
+        let path = diff.path().join(format!("data/{REL}.pbkfs-truncate0"));
+        for invalid in ["", "oops", "8192:16384", "8192:"] {
+            fs::write(&path, invalid)?;
+            assert!(view.logical_len_for(REL).is_err());
+            assert!(view.read_range(REL, 0, 1).is_err());
+            assert!(view.write_at(REL, 0, b"!").is_err());
+            let (patch, full) = view.delta_paths(Path::new(REL));
+            assert!(!patch.exists() && !full.exists());
+        }
+        Ok(())
+    }
+}
