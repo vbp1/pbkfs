@@ -60,6 +60,13 @@ fn parse_bool_env(var: &str, default: bool) -> bool {
     }
 }
 
+/// Only the surviving whole-page prefix can still inherit backup data.
+#[derive(Clone, Copy)]
+struct TruncateMarker {
+    len: u64,
+    base_end: u64,
+}
+
 #[repr(C)]
 struct BackupPageHeader {
     block: u32,
@@ -504,7 +511,15 @@ impl Overlay {
         // Only ordinary files can bypass delta reconstruction here.
         let layers = self.matching_layers(rel);
         let is_datafile = self.is_pg_datafile(rel);
-        let has_truncate_marker = is_datafile && self.truncate_marker_len(rel).is_some();
+        // Keep the backing pages, marker and delta slots consistent across a range.
+        let lock = is_datafile.then(|| self.file_lock(rel));
+        let _guard = lock.as_ref().map(|lock| lock.read());
+        let marker = if is_datafile {
+            self.truncate_marker(rel)?
+        } else {
+            None
+        };
+        let has_truncate_marker = marker.is_some();
         let diff_only = layers.is_empty() && diff_path.try_exists()?;
         if diff_only && !is_datafile {
             let meta_len = fs::metadata(&diff_path)?.len();
@@ -541,7 +556,10 @@ impl Overlay {
 
         // Always compute fresh logical length to avoid stale cached sizes
         // that can cause "unexpected data beyond EOF" or short-read errors.
-        let logical_len = self.logical_len(rel)?;
+        let logical_len = match marker {
+            Some(marker) => Some(marker.len),
+            None => self.logical_len(rel)?,
+        };
 
         if let Some(len) = logical_len {
             if offset >= len {
@@ -594,7 +612,7 @@ impl Overlay {
                     return Ok(Some(bytes));
                 }
             }
-            return self.read_range_nonmaterializing(rel, offset, end_offset, size);
+            return self.read_range_nonmaterializing(rel, offset, end_offset, size, marker);
         }
 
         if let Some(parent) = diff_path.parent() {
@@ -656,6 +674,7 @@ impl Overlay {
         offset: u64,
         end_offset: u64,
         size: usize,
+        marker: Option<TruncateMarker>,
     ) -> Result<Option<Vec<u8>>> {
         let diff_path = self.inner.diff.join(rel);
         let diff_preexisting = diff_path.exists();
@@ -671,7 +690,7 @@ impl Overlay {
         let mut out = vec![0u8; (end_offset - offset) as usize];
 
         for block in start_block..=end_block {
-            let data = self.read_block_data(rel, block)?;
+            let data = self.read_block_data(rel, block, marker)?;
             let block_start = self.block_offset(block);
             let copy_start = offset.max(block_start);
             let copy_end = (block_start + self.inner.block_size.get() as u64).min(end_offset);
@@ -690,7 +709,7 @@ impl Overlay {
         // Guarantee no diff file is left behind purely due to reads when
         // materialize_on_read is disabled. If a file existed beforehand (e.g.,
         // due to writes), we leave it untouched.
-        if !diff_preexisting && diff_path.exists() {
+        if !diff_preexisting && diff_path.exists() && !self.is_pg_datafile(rel) {
             // Best-effort cleanup: remove file if it was created during a
             // non-materializing read. If the path somehow ended up as a
             // directory, remove_dir will clean it up as well.
@@ -729,8 +748,8 @@ impl Overlay {
         // (with per-page headers/compression) is not the logical size. Cache
         // the logical length per relation, invalidating it on writes/truncates.
         if is_datafile {
-            if let Some(len) = self.truncate_marker_len(rel) {
-                return Ok(Some(len));
+            if let Some(marker) = self.truncate_marker(rel)? {
+                return Ok(Some(marker.len));
             }
 
             // If the top (target) backup does not list this relation as a
@@ -1140,13 +1159,18 @@ impl Overlay {
         }
     }
 
-    fn read_block_data(&self, rel: &Path, block_idx: u64) -> Result<Vec<u8>> {
+    fn read_block_data(
+        &self,
+        rel: &Path,
+        block_idx: u64,
+        marker: Option<TruncateMarker>,
+    ) -> Result<Vec<u8>> {
         // Delta-based diff for PostgreSQL datafiles.
         if self.is_pg_datafile(rel) {
-            if let Some(delta) = self.read_datafile_delta(rel, block_idx)? {
+            if let Some(delta) = self.read_datafile_delta(rel, block_idx, marker)? {
                 return Ok(delta);
             }
-            if self.truncate_marker_path(rel).exists() {
+            if marker.is_some_and(|m| self.block_offset(block_idx) >= m.base_end) {
                 return Ok(vec![0u8; self.inner.block_size.get()]);
             }
         }
@@ -1190,6 +1214,12 @@ impl Overlay {
                 buf[read..].fill(0);
                 return Ok(buf);
             }
+        }
+
+        // A reverted delta can still be listed as materialized in the write
+        // cache. A hole in the retained prefix must come from the backup.
+        if marker.is_some() {
+            return Ok(self.read_base_block(rel, block_idx, marker)?.to_vec());
         }
 
         // Cache lookup for known sources.
@@ -1810,17 +1840,26 @@ impl Overlay {
 
         let block_size = self.inner.block_size.get() as u64;
         let file_lock = self.file_lock(rel);
-        let _file_guard = file_lock.read();
+        let shared = file_lock.read();
+        let mut marker = self.truncate_marker(rel)?;
+        let end = offset.saturating_add(data.len() as u64);
+        let new_relation = marker.is_none()
+            && self.top_layer_datafile_meta(rel).is_none()
+            && self.matching_layers(rel).is_empty();
+        // Acquire exclusive access before changing any slots if this write must
+        // also publish a length. A truncate may win the lock in between.
+        let _exclusive;
+        if new_relation || marker.is_some_and(|m| end > m.len) {
+            drop(shared);
+            _exclusive = file_lock.write();
+            marker = self.truncate_marker(rel)?;
+        }
         // A write can be the first access after a remount. Load existing slots
         // before opening (and potentially creating) either delta file.
         let bitmap = self.inner.delta_index.get_or_load_bitmap(&patch_path)?;
         let patch_file = open_patch(&patch_path)?;
         let full_file = open_full(&full_path)?;
 
-        let truncated_to_zero = self.truncate_marker_path(rel).try_exists()?;
-        let new_relation = !truncated_to_zero
-            && self.top_layer_datafile_meta(rel).is_none()
-            && self.matching_layers(rel).is_empty();
         let mut written = 0usize;
         while written < data.len() {
             let absolute = offset + written as u64;
@@ -1832,11 +1871,7 @@ impl Overlay {
             {
                 let _guard = block_lock.write();
 
-                let base = if truncated_to_zero {
-                    [0u8; PAGE_SIZE]
-                } else {
-                    self.read_base_block(rel, block_no)?
-                };
+                let base = self.read_base_block(rel, block_no, marker)?;
                 let old_kind = bitmap.get(block_no);
                 let mut new_page = match old_kind {
                     0b00 => base,
@@ -1961,25 +1996,19 @@ impl Overlay {
             written += chunk_len;
         }
 
-        if truncated_to_zero || new_relation {
-            // Extending a relation with zero pages produces no delta slots.
-            // Serialize length updates so a shorter write cannot undo an extension.
-            drop(_file_guard);
-            let _guard = file_lock.write();
-            let end = offset.saturating_add(data.len() as u64);
-            if truncated_to_zero {
-                if self.truncate_marker_len(rel).is_some_and(|len| end > len) {
-                    self.write_truncate_marker_len(rel, end)?;
-                }
-            } else {
-                let file = fs::OpenOptions::new()
-                    .create(true)
-                    .truncate(false)
-                    .write(true)
-                    .open(self.inner.diff.join(rel))?;
-                if end > file.metadata()?.len() {
-                    file.set_len(end)?;
-                }
+        // A zero-filled extension can have no slots at all.
+        if let Some(marker) = marker {
+            if end > marker.len {
+                self.write_truncate_marker(rel, TruncateMarker { len: end, ..marker })?;
+            }
+        } else if new_relation {
+            let file = fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(self.inner.diff.join(rel))?;
+            if end > file.metadata()?.len() {
+                file.set_len(end)?;
             }
         }
 
@@ -2068,6 +2097,7 @@ impl Overlay {
     fn clear_dirty_for_rel(&self, rel: &Path) {
         if let Ok(mut guard) = self.inner.dirty_paths.lock() {
             guard.remove(&self.inner.diff.join(rel));
+            guard.remove(&self.truncate_marker_path(rel));
             let (patch, full) = self.delta_paths(rel);
             guard.remove(&patch);
             guard.remove(&full);
@@ -2080,6 +2110,9 @@ impl Overlay {
             let dst_diff = self.inner.diff.join(dst);
             if guard.remove(&src_diff) {
                 guard.insert(dst_diff);
+            }
+            if guard.remove(&self.truncate_marker_path(src)) {
+                guard.insert(self.truncate_marker_path(dst));
             }
 
             let (src_patch, src_full) = self.delta_paths(src);
@@ -2147,7 +2180,8 @@ impl Overlay {
         }
 
         let diff_path = self.inner.diff.join(rel);
-        for path in [diff_path, self.truncate_marker_path(rel)] {
+        let marker = self.truncate_marker_path(rel);
+        for path in [&diff_path, &marker] {
             if !path.try_exists()? {
                 continue;
             }
@@ -2159,6 +2193,12 @@ impl Overlay {
             }
         }
 
+        // The marker is replaced by rename. Persist its directory entry too.
+        if marker.try_exists()? {
+            if let Some(parent) = marker.parent() {
+                fs::File::open(parent)?.sync_all()?;
+            }
+        }
         Ok(())
     }
 
@@ -2194,99 +2234,88 @@ impl Overlay {
     }
 
     /// Truncate PostgreSQL datafile delta artifacts to `size` bytes.
-    /// - size == 0: removes `.patch`/`.full` and diff copy, clears bitmap cache.
-    /// - shrink: clears slots >= new length and punches corresponding full pages.
-    /// - extend: leaves delta sparse; future reads will serve zeros/base pages.
+    /// Keep the logical EOF separate from the part inherited from the backup.
+    /// Growth never exposes pages discarded by a previous shrink.
     pub fn truncate_pg_datafile(&self, rel: &Path, size: u64) -> Result<()> {
-        let block_size = self.inner.block_size.get() as u64;
+        let file_lock = self.file_lock(rel);
+        let _guard = file_lock.write();
         let (patch_path, full_path) = self.delta_paths(rel);
         let diff_path = self.inner.diff.join(rel);
-        let truncate_marker = self.truncate_marker_path(rel);
+        let previous = self.truncate_marker(rel)?;
+        let block_size = self.inner.block_size.get() as u64;
+        let blocks = size / block_size;
+        let tail = (size % block_size) as usize;
+        let base_end = previous
+            .map_or(size, |m| m.base_end)
+            .min(blocks * block_size);
 
-        let file_lock = self.file_lock(rel);
-        let _file_guard = file_lock.write();
-        self.mark_dirty_for_rel(rel);
-
+        // A boundary page can be a patch relative to the old backup page. Read
+        // it before changing the base and keep just this one page as FULL.
+        let partial = if tail != 0 && previous.map_or(true, |m| size < m.len) {
+            let mut page = self.read_block_data(rel, blocks, previous)?;
+            page[tail..].fill(0);
+            Some(page)
+        } else {
+            None
+        };
         if let Some(parent) = diff_path.parent() {
             fs::create_dir_all(parent)?;
         }
+        self.inner.delta_index.invalidate(&patch_path);
+        self.invalidate_cache(rel);
+        self.mark_dirty_for_rel(rel);
         if size == 0 {
-            // Truncate is not unlink: FUSE must still resolve the inode for
-            // getattr, reopen and fsync, even without an underlying backup file.
-            fs::File::create(&diff_path)?;
-            self.write_truncate_marker_len(rel, 0)?;
             for path in [&patch_path, &full_path] {
                 match fs::remove_file(path) {
                     Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err.into()),
                     _ => {}
                 }
             }
-            self.inner.delta_index.invalidate(&patch_path);
             self.clear_block_locks_for(rel);
-            self.clear_dirty_for_rel(rel);
-            self.cleanup_file_lock(rel, &file_lock);
-            return Ok(());
+        } else {
+            // Drop trailing slots without creating holes or extending either file.
+            let keep = size.div_ceil(block_size);
+            let patch = patch_path
+                .try_exists()?
+                .then(|| open_patch(&patch_path))
+                .transpose()?;
+            let full = full_path
+                .try_exists()?
+                .then(|| open_full(&full_path))
+                .transpose()?;
+            if let Some(file) = patch {
+                let limit = (keep + 1) * PATCH_SLOT_SIZE as u64;
+                if file.metadata()?.len() > limit {
+                    file.set_len(limit)?;
+                }
+            }
+            if let Some(file) = full {
+                let limit = FULL_HEADER_SIZE + keep * PAGE_SIZE as u64;
+                if file.metadata()?.len() > limit {
+                    file.set_len(limit)?;
+                }
+            }
+            if let Some(page) = partial {
+                let patch = open_patch(&patch_path)?;
+                let full = open_full(&full_path)?;
+                write_full_page(&full, blocks, &page)?;
+                write_full_ref_slot(&patch, blocks)?;
+            }
         }
-
-        if truncate_marker.exists() {
-            self.write_truncate_marker_len(rel, size)?;
-        }
-
-        let diff_file = fs::OpenOptions::new()
+        // Truncate is not unlink: keep the backing inode available for fsync.
+        fs::OpenOptions::new()
             .create(true)
-            .truncate(true)
-            .read(true)
+            .truncate(false)
             .write(true)
-            .open(&diff_path)?;
-        diff_file.set_len(size)?;
-
-        let new_blocks = (size + block_size - 1) / block_size;
-        const FULL_HDR: u64 = 4096;
-
-        let bitmap = self.inner.delta_index.get_or_create_empty(&patch_path);
-
-        if patch_path.exists() {
-            let patch_file = open_patch(&patch_path)?;
-            let meta = patch_file.metadata()?;
-            let total_slots = meta
-                .len()
-                .saturating_sub(crate::fs::delta::PATCH_SLOT_SIZE as u64)
-                / crate::fs::delta::PATCH_SLOT_SIZE as u64;
-            for blk in new_blocks..=total_slots {
-                let _ = write_empty_slot(&patch_file, blk);
-                bitmap.set(blk, 0);
-            }
-        }
-
-        if full_path.exists() {
-            let full_file = open_full(&full_path)?;
-            let meta = full_file.metadata()?;
-            let total_blocks = meta.len().saturating_sub(FULL_HDR) / PAGE_SIZE as u64;
-            for blk in new_blocks..=total_blocks {
-                let _ = punch_full_hole(&full_file, blk);
-                bitmap.set(blk, 0);
-            }
-            let expected_len = FULL_HDR + new_blocks * PAGE_SIZE as u64;
-            let _ = full_file.set_len(expected_len);
-        }
-
-        if let Some(parent) = patch_path.parent() {
-            if !patch_path.exists() && !full_path.exists() {
-                // Ensure directory exists when we had no prior delta; extension path.
-                fs::create_dir_all(parent)?;
-            }
-        }
-
-        self.inner.delta_index.invalidate(&patch_path);
-        // Truncation changes logical length; drop any cached value so it will
-        // be recomputed on next access.
-        if let Ok(mut cache) = self.inner.cache.lock() {
-            if let Some(entry) = cache.get_mut(rel) {
-                entry.logical_len = None;
-            }
-        }
-        self.clear_block_locks_for(rel);
-        self.cleanup_file_lock(rel, &file_lock);
+            .open(diff_path)?
+            .set_len(size)?;
+        self.write_truncate_marker(
+            rel,
+            TruncateMarker {
+                len: size,
+                base_end,
+            },
+        )?;
         Ok(())
     }
 
@@ -2396,17 +2425,20 @@ impl Overlay {
         self.inner.layers.iter().find_map(|l| l.compression)
     }
 
-    /// Read datafile block using delta storage if present.
-    fn read_datafile_delta(&self, rel: &Path, block_idx: u64) -> Result<Option<Vec<u8>>> {
+    /// The caller holds the relation lock for the read or truncate.
+    fn read_datafile_delta(
+        &self,
+        rel: &Path,
+        block_idx: u64,
+        marker: Option<TruncateMarker>,
+    ) -> Result<Option<Vec<u8>>> {
         let (patch_path, full_path) = self.delta_paths(rel);
         if !patch_path.exists() && !full_path.exists() {
             return Ok(None);
         }
-        let file_lock = self.file_lock(rel);
         let block_lock = self.block_lock(rel, block_idx);
 
         let outcome = {
-            let _file_guard = file_lock.read();
             let _block_guard = block_lock.read();
 
             let cached = self.inner.delta_index.is_cached(&patch_path);
@@ -2444,7 +2476,7 @@ impl Overlay {
                 let (kind, _flags, payload) = read_patch_slot(&patch_file, block_idx)?;
                 match kind {
                     SlotKind::Patch => {
-                        let base = self.read_base_block(rel, block_idx)?;
+                        let base = self.read_base_block(rel, block_idx, marker)?;
                         let patched = apply_patch_v2(&base, &payload)?;
                         Ok(Some(patched.to_vec()))
                     }
@@ -2458,7 +2490,6 @@ impl Overlay {
         }?;
 
         self.cleanup_block_lock(rel, block_idx, &block_lock);
-        self.cleanup_file_lock(rel, &file_lock);
 
         Ok(outcome)
     }
@@ -2466,8 +2497,13 @@ impl Overlay {
     /// Read a base page from pbk_store layers ignoring any diff or delta
     /// materialization. Used by delta writes to compute deltas relative to the
     /// original backup contents.
-    fn read_base_block(&self, rel: &Path, block_idx: u64) -> Result<[u8; PAGE_SIZE]> {
-        if self.is_pg_datafile(rel) && self.truncate_marker_path(rel).exists() {
+    fn read_base_block(
+        &self,
+        rel: &Path,
+        block_idx: u64,
+        marker: Option<TruncateMarker>,
+    ) -> Result<[u8; PAGE_SIZE]> {
+        if marker.is_some_and(|m| self.block_offset(block_idx) >= m.base_end) {
             return Ok([0u8; PAGE_SIZE]);
         }
 
@@ -2553,23 +2589,44 @@ impl Overlay {
         path
     }
 
-    fn truncate_marker_len(&self, rel: &Path) -> Option<u64> {
+    fn truncate_marker(&self, rel: &Path) -> Result<Option<TruncateMarker>> {
         let path = self.truncate_marker_path(rel);
-        if !path.exists() {
-            return None;
+        let raw = match fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        let value = raw.trim();
+        // Legacy numeric markers always describe a relation truncated to zero
+        // and possibly extended later. None of its backup pages survive.
+        let (len, base_end) = value.split_once(':').unwrap_or((value, "0"));
+        let invalid = || {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid truncate marker: {}", path.display()),
+            )
+        };
+        let len = len.parse().map_err(|_| invalid())?;
+        let base_end = base_end.parse().map_err(|_| invalid())?;
+        if base_end > len || base_end % self.inner.block_size.get() as u64 != 0 {
+            return Err(invalid().into());
         }
-        fs::read_to_string(path)
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .or(Some(0))
+        Ok(Some(TruncateMarker { len, base_end }))
     }
 
-    fn write_truncate_marker_len(&self, rel: &Path, len: u64) -> Result<()> {
+    fn write_truncate_marker(&self, rel: &Path, marker: TruncateMarker) -> Result<()> {
         let path = self.truncate_marker_path(rel);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+        let value = if marker.base_end == 0 {
+            marker.len.to_string()
+        } else {
+            format!("{}:{}", marker.len, marker.base_end)
+        };
+        // Concurrent stat calls must never observe a partially written marker.
+        let temp = path.with_file_name(format!(".pbkfs-truncate-{}", uuid::Uuid::new_v4()));
+        if let Err(err) = fs::write(&temp, value).and_then(|_| fs::rename(&temp, &path)) {
+            let _ = fs::remove_file(temp);
+            return Err(err.into());
         }
-        fs::write(&path, len.to_string())?;
         self.mark_dirty_path(path);
         Ok(())
     }

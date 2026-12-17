@@ -14,7 +14,7 @@ use std::{
     path::Path,
 };
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 
 use crate::{env_lock, Error, Result};
 
@@ -573,57 +573,55 @@ impl BlockBitmap {
     }
 }
 
-/// Thread-safe bitmap cache keyed by hashed file path.
+// Hold the per-file lock, not the map lock, during validation. A failed load
+// leaves an empty entry that the next caller can retry.
+type BitmapEntry = Arc<Mutex<Option<Arc<BlockBitmap>>>>;
+
 #[derive(Default, Debug)]
 pub struct DeltaIndex {
-    bitmaps: RwLock<HashMap<u64, Arc<BlockBitmap>>>,
+    bitmaps: RwLock<HashMap<u64, BitmapEntry>>,
 }
 
 impl DeltaIndex {
     pub fn new() -> Self {
-        Self {
-            bitmaps: RwLock::new(HashMap::new()),
-        }
+        Self::default()
     }
 
     pub fn invalidate(&self, path: &Path) {
-        let key = hash_path(path);
-        self.bitmaps.write().remove(&key);
+        self.bitmaps.write().remove(&hash_path(path));
     }
 
-    /// Return cached bitmap if present; otherwise load from `.patch` and cache it.
-    pub fn get_or_load_bitmap(&self, patch_path: &Path) -> Result<Arc<BlockBitmap>> {
-        let key = hash_path(patch_path);
-        if let Some(bm) = self.bitmaps.read().get(&key) {
-            return Ok(Arc::clone(bm));
+    fn entry(&self, path: &Path) -> BitmapEntry {
+        let key = hash_path(path);
+        if let Some(entry) = self.bitmaps.read().get(&key) {
+            return Arc::clone(entry);
         }
-        let mut write = self.bitmaps.write();
-        if let Some(bm) = write.get(&key) {
+        Arc::clone(self.bitmaps.write().entry(key).or_default())
+    }
+
+    pub fn get_or_load_bitmap(&self, patch_path: &Path) -> Result<Arc<BlockBitmap>> {
+        let entry = self.entry(patch_path);
+        let mut cached = entry.lock();
+        if let Some(bm) = cached.as_ref() {
             return Ok(Arc::clone(bm));
         }
         let loaded = Arc::new(load_bitmap_from_patch(patch_path)?);
-        write.insert(key, Arc::clone(&loaded));
+        *cached = Some(Arc::clone(&loaded));
         Ok(loaded)
     }
 
     pub fn is_cached(&self, patch_path: &Path) -> bool {
-        let key = hash_path(patch_path);
-        self.bitmaps.read().contains_key(&key)
+        let entry = self.bitmaps.read().get(&hash_path(patch_path)).cloned();
+        entry.is_some_and(|entry| entry.lock().is_some())
     }
 
     /// Return a cached bitmap if present, otherwise create and cache an empty one.
     pub fn get_or_create_empty(&self, patch_path: &Path) -> Arc<BlockBitmap> {
-        let key = hash_path(patch_path);
-        if let Some(bm) = self.bitmaps.read().get(&key) {
-            return Arc::clone(bm);
-        }
-        let mut write = self.bitmaps.write();
-        if let Some(bm) = write.get(&key) {
-            return Arc::clone(bm);
-        }
-        let bm = Arc::new(BlockBitmap::default());
-        write.insert(key, Arc::clone(&bm));
-        bm
+        Arc::clone(
+            self.entry(patch_path)
+                .lock()
+                .get_or_insert_with(Arc::default),
+        )
     }
 }
 
@@ -635,9 +633,12 @@ pub fn hash_path(path: &Path) -> u64 {
 
 /// Build bitmap by scanning all slots in `.patch`.
 pub fn load_bitmap_from_patch(path: &Path) -> Result<BlockBitmap> {
-    if !path.exists() {
-        let full_path = path.with_extension("full");
-        if full_path.exists() {
+    #[cfg(test)]
+    creation_tests::before_bitmap();
+    let full_path = path.with_extension("full");
+    let has_full = full_path.try_exists()?;
+    if !path.try_exists()? {
+        if has_full {
             return Err(Error::InvalidPatchFile {
                 reason: "found .full without .patch".into(),
             }
@@ -647,81 +648,81 @@ pub fn load_bitmap_from_patch(path: &Path) -> Result<BlockBitmap> {
     }
 
     let file = open_patch(path)?;
-    let meta = file.metadata()?;
-    if meta.len() < PATCH_SLOT_SIZE as u64 {
-        return Err(Error::InvalidPatchFile {
+    let patch_bytes = file
+        .metadata()?
+        .len()
+        .checked_sub(PATCH_SLOT_SIZE as u64)
+        .ok_or_else(|| Error::InvalidPatchFile {
             reason: "patch file shorter than header".into(),
+        })?;
+    if patch_bytes % PATCH_SLOT_SIZE as u64 != 0 {
+        return Err(Error::InvalidPatchFile {
+            reason: "short slot".into(),
         }
         .into());
     }
-
     let bm = BlockBitmap::default();
-    let mut block: u64 = 0;
-    let mut buf = [0u8; std::mem::size_of::<SlotHeader>()];
-    loop {
-        let off = patch_offset(block);
-        if off >= meta.len() {
-            break;
-        }
-        let read = file.read_at(&mut buf, off)?;
-        if read == 0 {
-            break; // sparse hole means remaining slots are empty
-        }
-        let kind = match buf[0] {
-            0 => SlotKind::Empty,
-            1 => SlotKind::Patch,
-            2 => SlotKind::FullRef,
-            other => {
-                return Err(Error::InvalidPatchFile {
-                    reason: format!("unknown slot kind {other} at block {block}"),
-                }
-                .into())
-            }
-        };
-        match kind {
-            SlotKind::Empty => {}
-            SlotKind::Patch => bm.set(block, 0b10),
-            SlotKind::FullRef => {
-                let full_path = path.with_extension("full");
-                if !full_path.exists() {
+    const BATCH: usize = 256 * 1024;
+    let mut buf = vec![0; patch_bytes.min(BATCH as u64) as usize];
+    let mut offset = 0u64;
+    while offset < patch_bytes {
+        let n = (patch_bytes - offset).min(BATCH as u64) as usize;
+        file.read_exact_at(&mut buf[..n], PATCH_SLOT_SIZE as u64 + offset)?;
+        let start = offset / PATCH_SLOT_SIZE as u64;
+        for (i, slot) in buf[..n].chunks_exact(PATCH_SLOT_SIZE).enumerate() {
+            let block = start + i as u64;
+            match slot[0] {
+                0 => {}
+                1 => bm.set(block, 0b10),
+                2 if has_full => bm.set(block, 0b01),
+                2 => {
                     return Err(Error::InvalidPatchFile {
                         reason: format!("full file missing for block {block}"),
                     }
-                    .into());
+                    .into())
                 }
-                bm.set(block, 0b01)
+                other => {
+                    return Err(Error::InvalidPatchFile {
+                        reason: format!("unknown slot kind {other} at block {block}"),
+                    }
+                    .into())
+                }
             }
         }
-        block += 1;
+        offset += n as u64;
     }
 
-    let full_path = path.with_extension("full");
-    if full_path.exists() {
-        let meta = full_path.metadata()?;
-        if meta.len() < FULL_HEADER_SIZE {
-            return Err(Error::InvalidFullFile {
+    if has_full {
+        let full = open_full(&full_path)?;
+        let bytes = full
+            .metadata()?
+            .len()
+            .checked_sub(FULL_HEADER_SIZE)
+            .ok_or_else(|| Error::InvalidFullFile {
                 reason: "full file shorter than header".into(),
+            })?;
+        if bytes % PAGE_SIZE as u64 != 0 {
+            return Err(Error::InvalidFullFile {
+                reason: "short page".into(),
             }
             .into());
         }
-
-        let payload_bytes = meta.len().saturating_sub(FULL_HEADER_SIZE);
-        if payload_bytes > 0 {
-            let max_block = (payload_bytes - 1) / PAGE_SIZE as u64;
-            let full = open_full(&full_path)?;
-            for blk in 0..=max_block {
-                let page = read_full_page(&full, blk)?;
-                let is_zero = page.iter().all(|b| *b == 0);
-                if is_zero {
-                    continue;
-                }
-                if bm.get(blk) != 0b01 {
+        buf.resize(bytes.min(BATCH as u64) as usize, 0);
+        let mut offset = 0u64;
+        while offset < bytes {
+            let n = (bytes - offset).min(BATCH as u64) as usize;
+            full.read_exact_at(&mut buf[..n], FULL_HEADER_SIZE + offset)?;
+            let start = offset / PAGE_SIZE as u64;
+            for (i, page) in buf[..n].chunks_exact(PAGE_SIZE).enumerate() {
+                let blk = start + i as u64;
+                if bm.get(blk) != 0b01 && page != [0u8; PAGE_SIZE] {
                     return Err(Error::InvalidPatchFile {
                         reason: format!("full file has block {blk} without FULL_REF slot"),
                     }
                     .into());
                 }
             }
+            offset += n as u64;
         }
     }
 

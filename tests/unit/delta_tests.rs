@@ -872,3 +872,45 @@ fn datafile_unlink_removes_delta_files() -> PbResult<()> {
 
     Ok(())
 }
+
+#[test]
+fn bitmap_scans_sparse_slots_and_validates_the_last_batch() -> PbResult<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("rel.patch");
+    let patch = open_patch(&path)?;
+    let full = open_full(&path.with_extension("full"))?;
+    for b in [0, 127, 128, 2047, 2048] {
+        write_patch_slot(&patch, b, &[7])?;
+    }
+    write_full_ref_slot(&patch, 129)?;
+    write_full_page(&full, 129, &[7; PAGE_SIZE])?;
+    let mut last = [0; PAGE_SIZE];
+    last[PAGE_SIZE - 1] = 7;
+    write_full_page(&full, 2050, &last)?;
+    let index = DeltaIndex::new();
+    let err = index.get_or_load_bitmap(&path).unwrap_err();
+    assert!(err.to_string().contains("block 2050 without FULL_REF"));
+    assert!(!index.is_cached(&path));
+    write_full_ref_slot(&patch, 2050)?;
+    let map = index.get_or_load_bitmap(&path)?;
+    for block in 0..2052 {
+        let expected = match block {
+            0 | 127 | 128 | 2047 | 2048 => 0b10,
+            129 | 2050 => 0b01,
+            _ => 0,
+        };
+        assert_eq!(map.get(block), expected, "block {block}");
+    }
+    index.invalidate(&path);
+    patch.write_all_at(&[7], (2048 + 1) * PATCH_SLOT_SIZE as u64)?;
+    let err = index.get_or_load_bitmap(&path).unwrap_err();
+    assert!(err
+        .to_string()
+        .contains("unknown slot kind 7 at block 2048"));
+    write_patch_slot(&patch, 2048, &[7])?;
+    full.set_len(full.metadata()?.len() - 1)?;
+    let err = index.get_or_load_bitmap(&path).unwrap_err();
+    assert!(err.to_string().contains("short page"));
+    assert!(!index.is_cached(&path));
+    Ok(())
+}

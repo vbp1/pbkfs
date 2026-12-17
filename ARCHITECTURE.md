@@ -156,7 +156,7 @@ On disk:
 - `<rel>.patch`: sparse file with a fixed 512-byte slot per block number (plus a header).
   - Contains `SlotHeader { kind, flags, payload_len }` and optional payload.
 - `<rel>.full`: sparse file with a 4096-byte header and 8 KiB pages at fixed offsets.
-- The first read or write after remount loads the block bitmap from `.patch` so a write preserves previously stored pages.
+- The first read or write after remount loads the block bitmap from `.patch` so a write preserves previously stored pages. A per-file lock serializes first access without blocking other files. The loader reads fixed-size slots and full pages in batches of up to 256 KiB. It checks every slot and rejects nonzero full pages without a `FULL_REF`. Failed loads do not publish a bitmap.
 - Relations created after the backup have a sparse backing file in the diff. It preserves the filename and zero-filled extensions; reads reconstruct pages from `.patch` and `.full` even when there is no backup layer for the relation.
 
 #### Patch file format (`*.patch`)
@@ -200,10 +200,10 @@ If the computed patch does not fit into `504` bytes (`512 - 8`), pbkfs stores th
 For a partial page write, PBKFS applies any existing delta before changing the requested bytes, then computes the new delta against the original base page.
 
 ### Truncate and unlink for datafiles
-- Truncate of datafiles is implemented as a combination of:
-  - setting the diff file length,
-  - clearing delta slots beyond the new end and punching holes in `.full` where applicable,
-  - for size `0`, removing delta artifacts and keeping an empty backing file so the relation can be reopened and synced. The `.pbkfs-truncate0` marker records the length and prevents reads from resurrecting old pages.
+- The `.pbkfs-truncate0` marker records a relation's logical EOF and the surviving backup prefix. Both are byte counts. A numeric marker (`length`, including legacy markers) has no surviving prefix. A marker of the form `length:base_end` preserves full backup pages below the block-aligned `base_end`. Older binaries do not understand this two-field form; do not reopen such diffs with them.
+- Shrinking clips trailing `.patch` slots and `.full` pages. If EOF falls inside a page, the retained bytes of that page and a zero-filled tail are stored together as a full page. Truncating to zero removes both delta files and leaves an empty backing file for reopen and fsync.
+- Extending a truncated relation increases its logical EOF without moving the backup boundary. A missing delta above that boundary reads as zeros. Patches there are relative to a zero page, not the discarded backup page.
+- The marker is replaced by rename under the relation lock; normal fsync also syncs its parent directory. A malformed marker is an error in the overlay, not a zero-length relation.
 - Unlink removes the diff copy plus `.patch`/`.full`, clears cached bitmaps and per-block locks.
 
 ### fsync and `--perf-unsafe`
