@@ -415,6 +415,60 @@ fn delta_truncate_to_zero_clears_patch_and_full() {
 }
 
 #[test]
+fn delta_writers_revalidate_both_headers_after_reuse() -> pbkfs::Result<()> {
+    let base = tempdir()?;
+    let diff = tempdir()?;
+    let rel = Path::new("base/1/16402");
+    fs::create_dir_all(base.path().join("base/1"))?;
+    fs::write(base.path().join(rel), [0; BLCKSZ])?;
+    let overlay = Overlay::new(base.path(), diff.path())?;
+    overlay.write_at(rel, 0, b"old")?;
+    let (patch, full) = overlay.delta_paths(rel);
+    for path in [patch, full] {
+        let original = fs::read(&path)?;
+        let file = fs::OpenOptions::new().write(true).open(&path)?;
+        file.write_all_at(b"?", 0)?;
+        let error = overlay.write_at(rel, 0, b"bad").unwrap_err();
+        assert!(error.to_string().contains("bad magic"), "{error}");
+        file.write_all_at(&original[..1], 0)?;
+        assert_eq!(overlay.read_range(rel, 0, 3)?.unwrap(), b"old");
+        overlay.write_at(rel, 0, b"old")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn delta_writers_follow_rename_unlink_and_truncate() -> pbkfs::Result<()> {
+    let base = tempdir()?;
+    let diff = tempdir()?;
+    let src = Path::new("base/1/16402");
+    let dst = Path::new("base/1/16403");
+    fs::create_dir_all(base.path().join("base/1"))?;
+    for rel in [src, dst] {
+        fs::write(base.path().join(rel), [0; BLCKSZ])?;
+    }
+    let overlay = Overlay::new(base.path(), diff.path())?;
+    overlay.write_at(src, 0, b"src")?;
+    overlay.write_at(dst, 0, b"dst")?;
+    overlay.rename_pg_datafile(src, dst)?;
+    overlay.write_at(dst, 1, b"!")?;
+    overlay.write_at(src, 0, b"new")?;
+    assert_eq!(overlay.read_range(dst, 0, 3)?.unwrap(), b"s!c");
+    overlay.unlink_pg_datafile(src)?;
+    overlay.write_at(src, 0, b"two")?;
+    overlay.truncate_pg_datafile(dst, 0)?;
+    overlay.write_at(dst, 0, b"end")?;
+    for rel in [src, dst] {
+        overlay.fsync_path(rel, false)?;
+    }
+    drop(overlay);
+    let remount = Overlay::new(base.path(), diff.path())?;
+    assert_eq!(remount.read_range(src, 0, 3)?.unwrap(), b"two");
+    assert_eq!(remount.read_range(dst, 0, 3)?.unwrap(), b"end");
+    Ok(())
+}
+
+#[test]
 fn datafile_partial_write_preserves_unwritten_bytes() -> pbkfs::Result<()> {
     let base = tempdir()?;
     let diff = tempdir()?;
@@ -2666,6 +2720,61 @@ mod partial_truncate {
             format!(r#"{{"path":"{REL}","is_datafile":"1","n_blocks":"4"}}"#),
         )?;
         Ok((base, diff))
+    }
+
+    #[test]
+    fn cached_lengths_follow_rename_unlink_and_reuse() -> pbkfs::Result<()> {
+        let (base, diff) = fixture()?;
+        let root = base.path().join("database");
+        let view = Overlay::new(&root, diff.path())?;
+        let rel = Path::new(REL);
+        let replacement = Path::new("base/1/2663");
+        assert_eq!(view.logical_len_for(rel)?, Some(4 * B));
+        view.write_at(rel, 6 * B, b"grow")?;
+        assert_eq!(view.logical_len_for(rel)?, Some(7 * B));
+        view.unlink_pg_datafile(rel)?;
+        assert_eq!(view.logical_len_for(rel)?, Some(4 * B));
+        view.truncate_pg_datafile(replacement, 0)?;
+        view.write_at(replacement, 1, b"abc")?;
+        view.rename_pg_datafile(replacement, rel)?;
+        assert_eq!(view.logical_len_for(replacement)?, None);
+        assert_eq!(view.logical_len_for(rel)?, Some(4));
+        assert_eq!(view.read_range(rel, 0, 5)?.unwrap(), b"\0abc");
+        view.truncate_pg_datafile(rel, 2)?;
+        view.write_at(rel, 5, b"z")?;
+        for v in [view, Overlay::new(&root, diff.path())?] {
+            assert_eq!(v.logical_len_for(rel)?, Some(6));
+            assert_eq!(v.read_range(rel, 0, 7)?.unwrap(), b"\0a\0\0\0z");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cached_eof_tracks_concurrent_overwrites_and_extensions() -> pbkfs::Result<()> {
+        let (base, diff) = fixture()?;
+        let root = base.path().join("database");
+        let view = Overlay::new(&root, diff.path())?;
+        assert_eq!(view.logical_len_for(REL)?, Some(4 * B));
+        std::thread::scope(|scope| -> pbkfs::Result<()> {
+            let mut writers = Vec::new();
+            for block in [1, 2, 4, 6, 8, 10] {
+                let view = &view;
+                writers.push(scope.spawn(move || -> pbkfs::Result<()> {
+                    view.write_at(REL, block * B, b"x")?;
+                    assert!(view.logical_len_for(REL)?.unwrap() >= (block + 1) * B);
+                    Ok(())
+                }));
+            }
+            for writer in writers {
+                writer.join().unwrap()?;
+            }
+            Ok(())
+        })?;
+        for v in [view, Overlay::new(&root, diff.path())?] {
+            assert_eq!(v.logical_len_for(REL)?, Some(11 * B));
+            assert_eq!(v.read_range(REL, 10 * B, 1)?.unwrap(), b"x");
+        }
+        Ok(())
     }
 
     #[test]

@@ -161,13 +161,19 @@ filters for each relation, not the mutable contents or length of the diff.
 Failed filesystem probes do not publish a partial layer list. The backup must
 remain immutable for the lifetime of the mount.
 
-Page-stream reads share a mount-local LRU cache keyed by physical path.
-At mount time, its capacity is set to one quarter of the process's soft
-`RLIMIT_NOFILE`, rounded down and capped at 8192 descriptors. A soft limit
-below four disables retention. Reads use positional I/O. Eviction does not
-interrupt in-flight reads. I/O errors remove the failing descriptor and
-propagate to the caller. This cache is separate from FUSE open handles. It
-never stores writable diff files or WAL files.
+Backup page streams and delta writers share one mount-local LRU cache keyed
+by physical path. Its capacity is one quarter of the process's soft
+`RLIMIT_NOFILE` at mount time, rounded down and capped at 8192 descriptors.
+A soft limit below four disables retention. Positional I/O keeps in-flight
+operations valid across eviction. The cache is separate from FUSE open
+handles and never stores WAL files or ordinary diff copies.
+
+Writers open `.patch` and `.full` under a per-segment initialization lock
+once the bitmap is loaded. Reuse checks the device, inode and both headers
+before writing. Truncate, unlink and rename evict the affected descriptors
+before changing the files, including both sides of a rename. A failed write
+evicts the pair and propagates the error. Reads of mutable deltas and fsync
+still open their own descriptors. No on-disk format changes are required.
 
 For block-level reads, the overlay walks layers from newest → oldest:
 - If a layer is **incremental** and has a `.pagemap`, the pagemap acts as an existence filter:
@@ -180,8 +186,18 @@ For block-level reads, the overlay walks layers from newest → oldest:
 - For unmapped FULL files with a page-stream format mismatch, pbkfs falls back to a plain block read.
 
 ### Logical length rules
-pbkfs reports a **logical size** (what PostgreSQL expects), not raw on-disk sizes in pg_probackup files:
-- For datafiles, length is derived from backup metadata (`n_blocks`/`full_size`) and from diff/delta artifacts.
+
+PBKFS reports the **logical size** PostgreSQL expects, not the physical
+size of a file in a pg_probackup backup.
+
+- For datafiles, length is derived from backup metadata (`n_blocks`/`full_size`)
+  and from diff/delta artifacts. For a backup-backed relation without a truncate
+  marker, a page overwrite preserves the cached length. An extension raises it
+  to the end of the last written block, even for an empty delta.
+- Only a missing truncate marker is cached. Existing markers are read and
+  validated on every access. Truncate, unlink and rename invalidate the cached
+  state under the relation lock before changing files, on both paths for a
+  rename. Do not modify the diff outside PBKFS while it is mounted.
 - If both delta files have aligned payloads that fit within the target's `n_blocks`, size queries defer loading and validating the bitmap until the first data read or write. A sparse `.patch` length is an upper bound, not proof of an extension: if slots could extend the relation, the bitmap determines the highest populated slot. Plain diff files, truncation markers and in-memory extensions still contribute as before.
 - For PostgreSQL “status” files (`pg_xact`, `pg_multixact`, `pg_subtrans`, `pg_commit_ts`), pbkfs does **not** combine sizes across older backups to avoid extending them beyond what exists in the target backup.
 

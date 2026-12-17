@@ -291,6 +291,11 @@ fn open_versioned_patch(path: &Path) -> Result<(File, u16)> {
         return Err(e.into());
     }
 
+    let version = validate_patch_header(&buf)?;
+    Ok((file, version))
+}
+
+pub(super) fn validate_patch_header(buf: &[u8; PATCH_SLOT_SIZE]) -> Result<u16> {
     if &buf[..PATCH_MAGIC.len()] != PATCH_MAGIC {
         return Err(Error::InvalidPatchFile {
             reason: "bad magic".into(),
@@ -318,7 +323,7 @@ fn open_versioned_patch(path: &Path) -> Result<(File, u16)> {
         }
         .into());
     }
-    Ok((file, version))
+    Ok(version)
 }
 
 /// Create a new patch file with header.
@@ -507,6 +512,11 @@ pub fn open_full(path: &Path) -> Result<File> {
         }
         return Err(e.into());
     }
+    validate_full_header(&hdr)?;
+    Ok(file)
+}
+
+pub(super) fn validate_full_header(hdr: &[u8; FULL_HEADER_SIZE as usize]) -> Result<()> {
     if &hdr[..FULL_MAGIC.len()] != FULL_MAGIC {
         return Err(Error::InvalidFullFile {
             reason: "bad magic".into(),
@@ -527,7 +537,7 @@ pub fn open_full(path: &Path) -> Result<File> {
         }
         .into());
     }
-    Ok(file)
+    Ok(())
 }
 
 /// Create a new `.full` file with header.
@@ -629,6 +639,8 @@ pub struct BlockBitmap {
     bits: RwLock<Vec<u8>>,
     // Shared by writers to different blocks of this segment.
     lz4_ready: Mutex<bool>,
+    // Serialize creation of both headers, even when descriptors are not retained.
+    pub(super) open_writers: Mutex<()>,
 }
 
 impl BlockBitmap {

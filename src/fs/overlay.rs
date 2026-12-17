@@ -1,8 +1,8 @@
 //! Copy-on-write overlay helpers used by tests and FUSE adapter.
 
-mod backup_files;
 mod header_map;
 mod mapped_range;
+mod open_files;
 
 use header_map::HeaderMap;
 use std::{
@@ -218,9 +218,9 @@ struct BlockCacheEntry {
     // Highest byte offset written via FUSE, used to extend logical length for
     // datafiles even when deltas are empty (no bitmap/full growth).
     max_written_end: Option<u64>,
-    // Cached logical length for datafiles, derived from backup layers and
-    // delta artifacts. Kept separate from max_written_end so that writes can
-    // invalidate it without dropping other cache state.
+    // Only cache absence: an existing marker must still be parsed and validated.
+    marker_absent: bool,
+    // Backup-backed EOF, including extensions. Reset by destructive operations.
     logical_len: Option<u64>,
 }
 
@@ -264,7 +264,7 @@ struct OverlayInner {
     base: PathBuf,
     /// Root for diff contents (`<diff_dir>/data`).
     diff: PathBuf,
-    backup_files: backup_files::BackupFiles,
+    open_files: open_files::OpenFiles,
     layers: Vec<Layer>, // newest -> oldest
     block_size: NonZeroUsize,
     inflight: Mutex<HashSet<PathBuf>>, // tracks in-progress copy-ups per path
@@ -349,7 +349,7 @@ impl Overlay {
     ) -> Result<Self> {
         let block_size = NonZeroUsize::new(block_size)
             .ok_or_else(|| Error::Cli("block size cannot be zero".into()))?;
-        let backup_files = backup_files::BackupFiles::new()?;
+        let open_files = open_files::OpenFiles::new()?;
         let base_path = base.as_ref().to_path_buf();
         let diff_root = diff.as_ref().to_path_buf();
         let data_path = diff_root.join("data");
@@ -361,7 +361,7 @@ impl Overlay {
             inner: Arc::new(OverlayInner {
                 base: base_path,
                 diff: data_path,
-                backup_files,
+                open_files,
                 layers,
                 block_size,
                 inflight: Mutex::new(HashSet::new()),
@@ -571,10 +571,10 @@ impl Overlay {
         let mut end_offset = offset.saturating_add(size as u64);
         let original_end = end_offset;
 
-        // Always compute fresh logical length to avoid stale cached sizes
-        // that can cause "unexpected data beyond EOF" or short-read errors.
+        // A datafile read already holds the relation lock and has checked the marker.
         let logical_len = match marker {
             Some(marker) => Some(marker.len),
+            None if is_datafile => self.unmarked_datafile_len(rel)?,
             None => self.logical_len(rel)?,
         };
 
@@ -740,8 +740,8 @@ impl Overlay {
         // A newly created sparse copy is not authoritative until the first
         // block and the file's full logical length are both in place.
         let is_datafile = self.is_pg_datafile(rel);
-        let lock = (!is_datafile).then(|| self.file_lock(rel));
-        let _guard = lock.as_ref().map(|lock| lock.read());
+        let lock = self.file_lock(rel);
+        let _guard = lock.read();
 
         // For PostgreSQL transaction/status files we should not combine lengths
         // from multiple backups: use the diff file if present, otherwise the
@@ -761,44 +761,11 @@ impl Overlay {
             return Ok(None);
         }
 
-        // For heap/index files stored in page-mode format, physical file size
-        // (with per-page headers/compression) is not the logical size. Cache
-        // the logical length per relation, invalidating it on writes/truncates.
         if is_datafile {
             if let Some(marker) = self.truncate_marker(rel)? {
                 return Ok(Some(marker.len));
             }
-
-            // If the top (target) backup does not list this relation as a
-            // datafile in backup_content.control, treat it as absent (e.g.,
-            // dropped relation) even if older backups still have the file.
-            let Some(meta) = self.top_layer_datafile_meta(rel) else {
-                // A relation created after the backup has no catalog entry.
-                // Do not expose a dropped relation from an older layer.
-                if self.inner.diff.join(rel).try_exists()? && self.matching_layers(rel).is_empty() {
-                    return Ok(Some(self.diff_datafile_len(rel, None)?));
-                }
-                return Ok(None);
-            };
-
-            // Fast path: reuse cached logical length when available. Writes and
-            // truncates clear this field to avoid stale sizes.
-            if let Ok(cache) = self.inner.cache.lock() {
-                if let Some(entry) = cache.get(rel) {
-                    if let Some(len) = entry.logical_len {
-                        return Ok(Some(len));
-                    }
-                }
-            }
-
-            let len = self.datafile_logical_len(rel, meta)?;
-            if let Some(v) = len {
-                if let Ok(mut cache) = self.inner.cache.lock() {
-                    let entry = cache.entry(rel.to_path_buf()).or_default();
-                    entry.logical_len = Some(v);
-                }
-            }
-            return Ok(len);
+            return self.unmarked_datafile_len(rel);
         }
 
         // An ordinary diff file owns its length, even after truncation to zero.
@@ -825,6 +792,40 @@ impl Overlay {
         }
     }
 
+    // Caller holds the relation lock. Concurrent page writes may grow, but
+    // cannot truncate, replace or remove this relation under a shared lock.
+    fn unmarked_datafile_len(&self, rel: &Path) -> Result<Option<u64>> {
+        if let Some(len) = self
+            .inner
+            .cache
+            .lock()
+            .unwrap()
+            .get(rel)
+            .and_then(|e| e.logical_len)
+        {
+            return Ok(Some(len));
+        }
+        // Never expose a dropped relation from an older layer. Newly created
+        // relations have no backup entry and keep using the on-disk length.
+        let Some(meta) = self.top_layer_datafile_meta(rel) else {
+            if self.inner.diff.join(rel).try_exists()? && self.matching_layers(rel).is_empty() {
+                return Ok(Some(self.diff_datafile_len(rel, None)?));
+            }
+            return Ok(None);
+        };
+        let Some(len) = self.datafile_logical_len(rel, meta)? else {
+            return Ok(None);
+        };
+        // An extension may have completed while the metadata was being read.
+        let mut cache = self.inner.cache.lock().unwrap();
+        let entry = cache.entry(rel.to_path_buf()).or_default();
+        let block = self.inner.block_size.get() as u64;
+        let written = entry.max_written_end.unwrap_or(0).div_ceil(block) * block;
+        let len = len.max(written);
+        entry.logical_len = Some(len);
+        Ok(Some(len))
+    }
+
     fn diff_datafile_len(&self, rel: &Path, backup_blocks: Option<u64>) -> Result<u64> {
         fn delta_len(path: &Path) -> io::Result<Option<u64>> {
             match fs::metadata(path) {
@@ -834,12 +835,9 @@ impl Overlay {
             }
         }
 
-        // Always derive logical length from all writable surfaces (diff copy,
-        // delta patch/full) plus backup layers. Never rely on cached sizes:
-        // PostgreSQL may extend relations via writes, and stale cached lengths
-        // lead to "unexpected data beyond EOF".
+        // Combine writable surfaces on first access or after invalidation.
         let diff_path = self.inner.diff.join(rel);
-        let diff_len = fs::metadata(&diff_path).map(|m| m.len()).ok();
+        let diff_len = delta_len(&diff_path)?;
         let (patch_path, full_path) = self.delta_paths(rel);
         let patch_len = delta_len(&patch_path)?;
         let full_len = delta_len(&full_path)?;
@@ -1737,7 +1735,7 @@ impl Overlay {
         };
         let mut buf = vec![0u8; prefix + target.compressed_size as usize];
         self.inner
-            .backup_files
+            .open_files
             .read_at(src, &mut buf, target.offset - prefix as u64)?;
         self.decode_indexed_page(rel, target, compression, mapped, &buf)
             .map(|page| Some(page.into_owned()))
@@ -1811,7 +1809,12 @@ impl Overlay {
         }
 
         if self.is_pg_datafile(rel) {
-            return self.write_datafile_delta(rel, offset, data);
+            let result = self.write_datafile_delta(rel, offset, data);
+            if result.is_err() {
+                let (patch, full) = self.delta_paths(rel);
+                self.inner.open_files.forget_pair(&patch, &full);
+            }
+            return result;
         }
 
         self.ensure_copy_up(rel)?;
@@ -1838,10 +1841,6 @@ impl Overlay {
 
     fn write_datafile_delta(&self, rel: &Path, offset: u64, data: &[u8]) -> Result<()> {
         let (patch_path, full_path) = self.delta_paths(rel);
-        if let Some(parent) = patch_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        // The .full and .patch files always share the same parent.
         let block_size = self.inner.block_size.get() as u64;
         let file_lock = self.file_lock(rel);
         let shared = file_lock.read();
@@ -1861,8 +1860,10 @@ impl Overlay {
         // A write can be the first access after a remount. Load existing slots
         // before opening (and potentially creating) either delta file.
         let bitmap = self.inner.delta_index.get_or_load_bitmap(&patch_path)?;
-        let patch_file = open_patch(&patch_path)?;
-        let full_file = open_full(&full_path)?;
+        let (patch_file, full_file) =
+            self.inner
+                .open_files
+                .writers(&bitmap, &patch_path, &full_path)?;
 
         let mut written = 0usize;
         while written < data.len() {
@@ -2256,6 +2257,7 @@ impl Overlay {
         if let Some(parent) = diff_path.parent() {
             fs::create_dir_all(parent)?;
         }
+        self.inner.open_files.forget_pair(&patch_path, &full_path);
         self.inner.delta_index.invalidate(&patch_path);
         self.invalidate_cache(rel);
         self.mark_dirty_for_rel(rel);
@@ -2340,6 +2342,10 @@ impl Overlay {
             fs::create_dir_all(parent)?;
         }
 
+        self.invalidate_cache(src);
+        self.invalidate_cache(dst);
+        self.inner.open_files.forget_pair(&src_patch, &src_full);
+        self.inner.open_files.forget_pair(&dst_patch, &dst_full);
         // Remove existing destination artifacts to allow regular-file overwrite.
         let _ = fs::remove_file(&dst_patch);
         let _ = fs::remove_file(&dst_full);
@@ -2386,6 +2392,8 @@ impl Overlay {
 
         let file_lock = self.file_lock(rel);
         let _guard = file_lock.write();
+        self.invalidate_cache(rel);
+        self.inner.open_files.forget_pair(&patch_path, &full_path);
 
         if diff_path.exists() {
             fs::remove_file(&diff_path)?;
@@ -2569,11 +2577,32 @@ impl Overlay {
         path
     }
 
+    // Only Overlay mutates the mounted diff. All callers hold the relation
+    // lock; truncate, rename and unlink invalidate before changing the marker.
     fn truncate_marker(&self, rel: &Path) -> Result<Option<TruncateMarker>> {
+        if self
+            .inner
+            .cache
+            .lock()
+            .unwrap()
+            .get(rel)
+            .is_some_and(|e| e.marker_absent)
+        {
+            return Ok(None);
+        }
         let path = self.truncate_marker_path(rel);
         let raw = match fs::read_to_string(&path) {
             Ok(raw) => raw,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                self.inner
+                    .cache
+                    .lock()
+                    .unwrap()
+                    .entry(rel.to_path_buf())
+                    .or_default()
+                    .marker_absent = true;
+                return Ok(None);
+            }
             Err(err) => return Err(err.into()),
         };
         let value = raw.trim();
@@ -2626,10 +2655,7 @@ impl Overlay {
     /// and `pg_probackup restore` see, rather than raw on-disk sizes of backup
     /// files (e.g. pg_probackup page streams with per-page headers).
     pub fn logical_len_for(&self, relative: impl AsRef<Path>) -> Result<Option<u64>> {
-        // Always compute fresh logical length to avoid stale cached sizes.
-        // Caching file sizes is risky: writes can extend files, and the async
-        // worker pool makes cache invalidation difficult. The overhead of
-        // fs::metadata() per getattr is minimal (~1-5μs) compared to correctness.
+        // Serialize length queries with changes to the backup boundary.
         self.logical_len(relative.as_ref())
     }
 
@@ -2904,7 +2930,11 @@ impl Overlay {
                     entry.materialized.insert(blk);
                 }
                 entry.max_written_end = Some(entry.max_written_end.unwrap_or(0).max(end_offset));
-                entry.logical_len = None;
+                // A page write never shrinks a backup-backed relation. Include
+                // the entire last materialized block, even for an empty delta.
+                if let Some(eof) = &mut entry.logical_len {
+                    *eof = (*eof).max(self.block_offset(end_block + 1));
+                }
                 debug!(
                     path = %rel.display(),
                     start_block,
