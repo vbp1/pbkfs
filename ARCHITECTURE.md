@@ -44,12 +44,44 @@ pbkfs operates with three paths:
 - `pbk_diff` (read-write): writable directory that stores all changes and pbkfs metadata.
 
 Key metadata files:
-- `pbk_diff/.pbkfs-binding.json`: binding record that “pins” a diff directory to `(pbk_store, instance, backup_id, pbk_target)` and tracks the last owner PID/host/version.
+
+- `pbk_diff/.pbkfs-binding.json`: binds the diff to the store, instance,
+  backup and mount path. It also records the owner PID and host.
 - `pbk_diff/.pbkfs-lock`: lock marker used to prevent concurrent mounts and to recover stale mounts.
 - `pbk_diff/.pbkfs-dirty`: created when mounting with `--perf-unsafe`; indicates deferred fsync state.
 - `<pbk_target>/.pbkfs/worker.pid`: PID record of the background worker (stored in diff layer and visible through the mounted FS).
 - `<pbk_target>/.pbkfs/stat`: worker-produced stat snapshot (stored in diff layer and visible through the mounted FS).
 - `<pbk_target>/.pbkfs/pbkfs.log`: default background log file (when `--log-sink file`).
+
+### On-disk format versions
+
+`diff_format_version` in `.pbkfs-binding.json` describes the directory format.
+`pbkfs_version` identifies the binary that created the binding. It does not
+control compatibility. Each delta file has its own version in its header.
+
+| Object | Accepted versions | When the version changes |
+| --- | --- | --- |
+| Diff binding | 1 (also if absent), 2 | Mount writes 2 before FUSE starts. |
+| `.patch` | 2, 3 | The first `PATCH_LZ4` write upgrades that file to 3. |
+| `.full` | 1 | No change when a patch file upgrades. |
+
+**Mount validation.** A missing version field in an existing binding means
+format 1. A missing binding requires an initial mount. Both CLI modes reject
+unknown directory versions before creating worker files, recovering locks or
+removing a dirty marker, even with `--force`. A format 2 diff can contain
+both patch versions and both forms of the truncate marker. Mounting does not
+scan or rewrite all files: PBKFS validates each file header on open.
+
+**Per-file upgrade.** New patch files start at v2. Writers share a segment
+lock while updating and syncing the v3 header before the first compressed
+slot becomes visible. Existing slots stay intact. A v3 file containing only
+legacy slots is valid, including after an interrupted upgrade. Removing the
+last compressed slot does not downgrade the header. A `PATCH_LZ4` slot under
+a v2 header is invalid, even if the directory format is 2.
+
+Older binaries may ignore the directory version. A successful mount alone
+does not prove they can read every file. See the
+[rollback guidance](README.md#diff-format-compatibility).
 
 ## Mount lifecycle (console vs background)
 ### Console mode (`pbkfs mount --console`)
@@ -201,7 +233,7 @@ The v2 payload encodes byte-level modifications relative to the 8 KiB base page 
 **PATCH_LZ4 payload**
 If v2 exceeds 504 bytes, PBKFS compresses the entire new page as a raw LZ4 block using the original 8 KiB base page as its external dictionary. The payload is the reconstructed page's CRC32C (u32 LE), followed by 1–500 compressed bytes without a size prefix. Larger results use `FULL_REF`. Both patch types share the same bitmap value. Reads and partial rewrites require an exact 8192-byte decode and matching checksum; a bad slot is an error, never a request for the base page.
 
-Before the first PATCH_LZ4 slot, PBKFS writes and syncs the v3 file header.
+See [on-disk format versions](#on-disk-format-versions) for the upgrade order.
 
 For a partial page write, PBKFS applies any existing delta before changing the requested bytes, then computes the new delta against the original base page.
 

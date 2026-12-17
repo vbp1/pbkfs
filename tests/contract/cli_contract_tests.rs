@@ -703,6 +703,12 @@ fn mount_reuses_binding_with_diff_only_arguments() -> pbkfs::Result<()> {
     binding.write_to_diff(&diff_dir)?;
 
     // Prior diff content should be visible after remount.
+    let mut legacy = serde_json::to_value(&binding)?;
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("diff_format_version");
+    std::fs::write(diff_dir.binding_path(), serde_json::to_vec(&legacy)?)?;
     let diff_data = diff.path().join("data").join("data/base.txt");
     std::fs::create_dir_all(diff_data.parent().unwrap())?;
     std::fs::write(&diff_data, b"from-diff")?;
@@ -731,6 +737,9 @@ fn mount_reuses_binding_with_diff_only_arguments() -> pbkfs::Result<()> {
     };
 
     assert_eq!(binding.binding_id, ctx.binding.binding_id);
+    let persisted: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(diff_dir.binding_path())?)?;
+    assert_eq!(persisted["diff_format_version"], 2);
     assert_eq!("main", ctx.binding.instance_name);
     assert_eq!("FULL1", ctx.chain.target_backup_id);
 
@@ -1086,5 +1095,63 @@ fn mount_allows_corrupt_chain_with_force() -> pbkfs::Result<()> {
     }
     let _ = std::fs::remove_file(diff.path().join(pbkfs::binding::LOCK_FILE));
 
+    Ok(())
+}
+
+#[test]
+fn diff_format_rejected_before_side_effects_even_with_force() -> pbkfs::Result<()> {
+    use std::{fs, process::Command};
+    let store = tempdir()?;
+    let target = tempdir()?;
+    let diff = tempdir()?;
+    let binding = BindingRecord::new(
+        "main",
+        "FULL1",
+        store.path(),
+        target.path(),
+        42,
+        "host",
+        "0.1.0",
+    );
+    let binding_path = diff.path().join(pbkfs::binding::BINDING_FILE);
+    let dirty = diff.path().join(pbkfs::fs::overlay::DIRTY_MARKER);
+    fs::write(&dirty, b"preserve")?;
+    for version in [0, 3, 999] {
+        let mut record = serde_json::to_value(&binding)?;
+        record["diff_format_version"] = version.into();
+        let bytes = serde_json::to_vec(&record)?;
+        fs::write(&binding_path, &bytes)?;
+        for mode in ["--console", "--wait"] {
+            let result = Command::new(env!("CARGO_BIN_EXE_pbkfs"))
+                .arg("mount")
+                .arg("-B")
+                .arg(store.path())
+                .arg("-D")
+                .arg(target.path())
+                .arg("-d")
+                .arg(diff.path())
+                .args(["--force", mode])
+                .output()?;
+            assert!(!result.status.success());
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(
+                stderr.contains(&format!("unsupported diff format version {version}")),
+                "{stderr}"
+            );
+            assert_eq!(fs::read(&binding_path)?, bytes);
+            assert_eq!(fs::read(&dirty)?, b"preserve");
+            assert_eq!(fs::read_dir(diff.path())?.count(), 2);
+        }
+        let err = mount_guarded(MountArgs {
+            pbk_store: Some(store.path().into()),
+            mnt_path: Some(target.path().into()),
+            diff_dir: Some(diff.path().into()),
+            force: true,
+            ..Default::default()
+        })
+        .expect_err("rejected version");
+        assert!(err.to_string().contains("unsupported diff format version"));
+        assert_eq!(fs::read(&dirty)?, b"preserve");
+    }
     Ok(())
 }
