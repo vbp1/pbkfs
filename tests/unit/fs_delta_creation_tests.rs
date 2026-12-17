@@ -6,6 +6,7 @@ use tempfile::tempdir;
 // Pause only the writer in this test, not other threads creating delta files.
 thread_local! {
     static BEFORE_HEADER: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+    static BEFORE_BITMAP: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
 }
 
 pub(super) fn before_full_header() {
@@ -57,4 +58,40 @@ fn read_during_first_full_header_creation() -> crate::Result<()> {
         assert_eq!(after, expected);
     }
     Ok(())
+}
+
+#[test]
+fn loading_one_bitmap_does_not_block_another() -> crate::Result<()> {
+    let dir = tempdir()?;
+    let index = super::DeltaIndex::new();
+    let first = dir.path().join("first.patch");
+    let second = dir.path().join("second.patch");
+    let (started, wait) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+    let (loaded, result) = mpsc::channel();
+    thread::scope(|scope| -> crate::Result<()> {
+        let cache = &index;
+        let slow = scope.spawn(move || {
+            BEFORE_BITMAP.with(|hook| {
+                hook.set(Some(Box::new(move || {
+                    started.send(()).unwrap();
+                    paused.recv_timeout(Duration::from_secs(10)).unwrap();
+                })))
+            });
+            cache.get_or_load_bitmap(&first)
+        });
+        wait.recv_timeout(Duration::from_secs(5))?;
+        scope.spawn(move || loaded.send(cache.get_or_load_bitmap(&second)).unwrap());
+        let unrelated = result.recv_timeout(Duration::from_secs(3));
+        resume.send(())?;
+        slow.join().unwrap()?;
+        unrelated??;
+        Ok(())
+    })
+}
+
+pub(super) fn before_bitmap() {
+    if let Some(hook) = BEFORE_BITMAP.with(Cell::take) {
+        hook();
+    }
 }

@@ -156,7 +156,7 @@ On disk:
 - `<rel>.patch`: sparse file with a fixed 512-byte slot per block number (plus a header).
   - Contains `SlotHeader { kind, flags, payload_len }` and optional payload.
 - `<rel>.full`: sparse file with a 4096-byte header and 8 KiB pages at fixed offsets.
-- The first read or write after remount loads the block bitmap from `.patch` so a write preserves previously stored pages.
+- The first read or write after remount loads the block bitmap from `.patch` so a write preserves previously stored pages. A per-file lock serializes first access without blocking other files. The loader reads fixed-size slots and full pages in batches of up to 256 KiB. It checks every slot and rejects nonzero full pages without a `FULL_REF`. Failed loads do not publish a bitmap.
 - Relations created after the backup have a sparse backing file in the diff. It preserves the filename and zero-filled extensions; reads reconstruct pages from `.patch` and `.full` even when there is no backup layer for the relation.
 
 #### Patch file format (`*.patch`)
