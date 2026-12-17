@@ -2404,3 +2404,117 @@ fn new_relation_write_first_after_remount_preserves_other_pages() -> pbkfs::Resu
     assert_eq!(view.read_range(rel, 0, 3)?.unwrap(), [7; 3]);
     Ok(())
 }
+
+mod deferred_delta_index {
+    use super::*;
+
+    const REL: &str = "base/1/2662.293";
+
+    fn fixture() -> pbkfs::Result<(tempfile::TempDir, tempfile::TempDir)> {
+        let base = tempdir()?;
+        let diff = tempdir()?;
+        let root = base.path().join("database");
+        fs::create_dir_all(root.join("base/1"))?;
+        let mut file = fs::File::create(root.join(REL))?;
+        write_incremental_entry(&mut file, 0, &[42; BLCKSZ])?;
+        write_incremental_entry(&mut file, 1, &[43; BLCKSZ])?;
+        fs::write(
+            base.path().join("backup_content.control"),
+            format!(r#"{{"path":"{REL}","is_datafile":"1","n_blocks":"2"}}"#),
+        )?;
+        let writer = Overlay::new(&root, diff.path())?;
+        writer.write_at(REL, 0, b"abc")?;
+        writer.write_at(REL, BLCKSZ as u64, &[77; BLCKSZ])?;
+        Ok((base, diff))
+    }
+
+    #[test]
+    fn stat_does_not_load_a_covered_delta_before_concurrent_reads() -> pbkfs::Result<()> {
+        let (base, diff) = fixture()?;
+        let view = Overlay::new(base.path().join("database"), diff.path())?;
+        assert_eq!(view.logical_len_for(REL)?, Some(2 * BLCKSZ as u64));
+        assert_eq!(view.metrics().delta_bitmaps_loaded, 0);
+        let mut expected = [42; BLCKSZ * 2];
+        expected[..3].copy_from_slice(b"abc");
+        expected[BLCKSZ..].fill(77);
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    start.wait();
+                    assert_eq!(
+                        view.read_range(REL, 0, expected.len()).unwrap().unwrap(),
+                        expected
+                    );
+                });
+            }
+        });
+        assert!(view.metrics().delta_bitmaps_loaded > 0);
+        Ok(())
+    }
+
+    #[test]
+    fn first_write_preserves_deferred_delta_after_remount() -> pbkfs::Result<()> {
+        let (base, diff) = fixture()?;
+        let root = base.path().join("database");
+        let view = Overlay::new(&root, diff.path())?;
+        assert_eq!(view.logical_len_for(REL)?, Some(2 * BLCKSZ as u64));
+        assert_eq!(view.metrics().delta_bitmaps_loaded, 0);
+        view.write_at(REL, 1, b"Z")?;
+        let reopened = Overlay::new(root, diff.path())?;
+        assert_eq!(reopened.read_range(REL, 0, 3)?.unwrap(), b"aZc");
+        assert_eq!(reopened.read_range(REL, BLCKSZ as u64, 1)?.unwrap(), [77]);
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_deferred_delta_fails_first_read_and_write() -> pbkfs::Result<()> {
+        let (base, diff) = fixture()?;
+        let view = Overlay::new(base.path().join("database"), diff.path())?;
+        let (patch, _) = view.delta_paths(Path::new(REL));
+        // Leave a nonzero FULL page without its FULL_REF in the last slot.
+        pbkfs::fs::delta::write_empty_slot(&open_patch(&patch)?, 1)?;
+        assert_eq!(view.logical_len_for(REL)?, Some(2 * BLCKSZ as u64));
+        assert_eq!(view.metrics().delta_bitmaps_loaded, 0);
+        for error in [
+            view.read_range(REL, 0, 1).unwrap_err(),
+            view.write_at(REL, 0, b"x").unwrap_err(),
+        ] {
+            assert!(matches!(
+                error.downcast_ref::<pbkfs::Error>(),
+                Some(pbkfs::Error::InvalidPatchFile { reason }) if reason.contains("without FULL_REF")
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn patch_extension_uses_last_populated_slot_not_sparse_file_length() -> pbkfs::Result<()> {
+        let (base, diff) = fixture()?;
+        let root = base.path().join("database");
+        let writer = Overlay::new(&root, diff.path())?;
+        writer.write_at(REL, (4 * BLCKSZ) as u64, b"x")?;
+        let (patch, _) = writer.delta_paths(Path::new(REL));
+        pbkfs::fs::delta::write_empty_slot(&open_patch(&patch)?, 7)?;
+        let view = Overlay::new(root, diff.path())?;
+        assert_eq!(view.logical_len_for(REL)?, Some(5 * BLCKSZ as u64));
+        assert_eq!(view.metrics().delta_bitmaps_loaded, 1);
+        assert_eq!(view.read_range(REL, (4 * BLCKSZ) as u64, 1)?.unwrap(), b"x");
+        Ok(())
+    }
+
+    #[test]
+    fn zero_truncate_discards_deferred_pages() -> pbkfs::Result<()> {
+        let (base, diff) = fixture()?;
+        let root = base.path().join("database");
+        let view = Overlay::new(&root, diff.path())?;
+        assert_eq!(view.logical_len_for(REL)?, Some(2 * BLCKSZ as u64));
+        assert_eq!(view.metrics().delta_bitmaps_loaded, 0);
+        view.truncate_pg_datafile(Path::new(REL), 0)?;
+        let reopened = Overlay::new(root, diff.path())?;
+        assert_eq!(reopened.logical_len_for(REL)?, Some(0));
+        reopened.write_at(REL, 3, b"x")?;
+        assert_eq!(reopened.read_range(REL, 0, 4)?.unwrap(), b"\0\0\0x");
+        Ok(())
+    }
+}

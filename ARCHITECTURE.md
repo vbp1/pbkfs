@@ -124,6 +124,7 @@ For block-level reads, the overlay walks layers from newest → oldest:
 ### Logical length rules
 pbkfs reports a **logical size** (what PostgreSQL expects), not raw on-disk sizes in pg_probackup files:
 - For datafiles, length is derived from backup metadata (`n_blocks`/`full_size`) and from diff/delta artifacts.
+- If both delta files have aligned payloads that fit within the target's `n_blocks`, size queries defer loading and validating the bitmap until the first data read or write. A sparse `.patch` length is an upper bound, not proof of an extension: if slots could extend the relation, the bitmap determines the highest populated slot. Plain diff files, truncation markers and in-memory extensions still contribute as before.
 - For PostgreSQL “status” files (`pg_xact`, `pg_multixact`, `pg_subtrans`, `pg_commit_ts`), pbkfs does **not** combine sizes across older backups to avoid extending them beyond what exists in the target backup.
 
 ## Write path (how writes work)
