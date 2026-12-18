@@ -9,16 +9,23 @@ use std::{
 };
 use tempfile::tempdir;
 
-fn exercise(rel: &str, replacement: &str, rename: bool, backed: bool) -> pbkfs::Result<()> {
+fn fuse_available() -> io::Result<bool> {
     if let Err(e) = OpenOptions::new().read(true).write(true).open("/dev/fuse") {
         if matches!(
             e.kind(),
             io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
         ) {
             eprintln!("skipping: /dev/fuse: {e}");
-            return Ok(());
+            return Ok(false);
         }
-        return Err(e.into());
+        return Err(e);
+    }
+    Ok(true)
+}
+
+fn exercise(rel: &str, replacement: &str, rename: bool, backed: bool) -> pbkfs::Result<()> {
+    if !fuse_available()? {
+        return Ok(());
     }
     let base = tempdir()?;
     let diff = tempdir()?;
@@ -208,4 +215,151 @@ fn unlink_backup_relation() -> pbkfs::Result<()> {
 #[test]
 fn replace_backup_relation() -> pbkfs::Result<()> {
     exercise("base/1/123", "base/1/456", true, true)
+}
+
+#[test]
+fn delta_files_are_private_across_remounts() -> pbkfs::Result<()> {
+    if !fuse_available()? {
+        return Ok(());
+    }
+    let base = tempdir()?;
+    let diff = tempdir()?;
+    let target = tempdir()?;
+    let root = target.path();
+    let dir = root.join("base/1");
+    let rel = Path::new("base/1/33159.1");
+    let database = base.path().join("database");
+    fs::create_dir_all(database.join("base/1"))?;
+    fs::write(database.join("base/1/deleted"), b"hidden")?;
+    fs::write(database.join("base/1/33160_fsm"), b"ordinary")?;
+    fs::write(
+        base.path().join("backup_content.control"),
+        r#"{"path":"base/1/33160_fsm","is_datafile":"0","external_dir_num":"0"}"#,
+    )?;
+    let overlay = Overlay::new(&database, diff.path())?;
+    let data = overlay.diff_root();
+    fs::create_dir_all(data.join("base/1"))?;
+    overlay.write_at(rel, 0, &[42; 8192])?;
+    overlay.truncate_pg_datafile(rel, 4096)?;
+    let private = [
+        "base/1/33159.1.patch",
+        "base/1/33159.1.full",
+        "base/1/33159.1.pbkfs-truncate0",
+        "base/1/.wh.deleted",
+        "base/1/.pbkfs-truncate-cc82ef19-801d-4333-901a-96815b287729",
+        ".pbkfs-unlinked-cc82ef19-801d-4333-901a-96815b287729",
+    ];
+    for name in &private[3..] {
+        fs::write(data.join(name), b"private")?;
+    }
+    let original = private.map(|name| fs::read(data.join(name)).unwrap());
+    fs::create_dir(data.join(".pbkfs"))?;
+    fs::write(data.join(".pbkfs/stat"), b"stats")?;
+    fs::create_dir(data.join("docs"))?;
+    for pass in 0..2 {
+        let mount = match spawn_overlay(Overlay::new(&database, diff.path())?, root) {
+            Ok(m) => m,
+            Err(e)
+                if pass == 0
+                    && e.downcast_ref::<io::Error>()
+                        .is_some_and(|e| e.kind() == io::ErrorKind::PermissionDenied) =>
+            {
+                eprintln!("skipping FUSE mount: {e}");
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        let source = dir.join("notes.patch");
+        if pass == 0 {
+            fs::write(&source, b"ordinary")?;
+            fs::write(dir.join("33160_fsm.patch"), b"ordinary")?;
+            fs::write(root.join("docs/123.full"), b"ordinary")?;
+        }
+        let entries = fs::read_dir(root)?
+            .chain(fs::read_dir(&dir)?)
+            .map(|e| e.map(|entry| entry.path()))
+            .collect::<io::Result<Vec<_>>>()?;
+        assert!(entries.contains(&source) && entries.contains(&root.join(rel)));
+        assert!(!entries.contains(&dir.join("deleted")));
+        for name in private {
+            let p = root.join(name);
+            assert!(!entries.contains(&p), "listed {name}");
+            assert_eq!(
+                File::open(&p).unwrap_err().kind(),
+                io::ErrorKind::NotFound,
+                "{name}"
+            );
+            assert!(File::create(&p).is_err(), "created {name}");
+            assert!(fs::remove_file(&p).is_err(), "removed {name}");
+            assert!(fs::rename(&p, dir.join("leak")).is_err(), "moved {name}");
+            assert!(fs::rename(&source, &p).is_err(), "replaced {name}");
+        }
+        assert!(fs::create_dir(dir.join("123.patch")).is_err());
+        assert_eq!(fs::read(&source)?, b"ordinary");
+        assert_eq!(fs::read(dir.join("33160_fsm.patch"))?, b"ordinary");
+        assert_eq!(fs::read(root.join("docs/123.full"))?, b"ordinary");
+        assert_eq!(fs::read(root.join(".pbkfs/stat"))?, b"stats");
+        assert_eq!(fs::read(root.join(rel))?, [42; 4096]);
+        mount.unmount();
+        for (name, bytes) in private.iter().zip(&original) {
+            assert_eq!(&fs::read(data.join(name))?, bytes, "{name}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn rename_cannot_change_relation_storage_kind() -> pbkfs::Result<()> {
+    if !fuse_available()? {
+        return Ok(());
+    }
+    let base = tempdir()?;
+    let diff = tempdir()?;
+    let target = tempdir()?;
+    fs::create_dir_all(base.path().join("base/1"))?;
+    let dir = target.path().join("base/1");
+    let rel = dir.join("33159");
+    let ordinary = dir.join("notes");
+    let sibling = dir.join("notes.patch");
+    let mount = || spawn_overlay(Overlay::new(base.path(), diff.path())?, target.path());
+    let mounted = match mount() {
+        Ok(m) => m,
+        Err(e)
+            if e.downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::PermissionDenied) =>
+        {
+            eprintln!("skipping FUSE mount: {e}");
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
+    fs::write(&rel, [42; 8192])?;
+    fs::write(&sibling, b"user data")?;
+    let reject = |from: &Path, to: &Path| {
+        assert_eq!(
+            fs::rename(from, to).unwrap_err().raw_os_error(),
+            Some(libc::EINVAL)
+        );
+    };
+    reject(&rel, &ordinary);
+    assert!(!ordinary.try_exists()?);
+    fs::write(&ordinary, [7; 8192])?;
+    let files = [File::open(&rel)?, File::open(&ordinary)?];
+    reject(&ordinary, &rel);
+    reject(&rel, &ordinary);
+    reject(&ordinary, &dir.join("33160"));
+    for (file, expected) in files.into_iter().zip([42, 7]) {
+        let mut page = [0; 8192];
+        file.read_exact_at(&mut page, 0)?;
+        assert!(page.iter().all(|&b| b == expected));
+    }
+    mounted.unmount();
+    let remounted = mount()?;
+    assert_eq!(fs::read(&rel)?, [42; 8192]);
+    assert_eq!(fs::read(&ordinary)?, [7; 8192]);
+    assert_eq!(fs::read(&sibling)?, b"user data");
+    assert!(!dir.join("notes.full").try_exists()?);
+    assert!(!dir.join("33160").try_exists()?);
+    remounted.unmount();
+    Ok(())
 }

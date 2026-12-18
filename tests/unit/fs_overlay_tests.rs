@@ -2939,3 +2939,27 @@ mod partial_truncate {
         Ok(())
     }
 }
+
+#[test]
+fn datafile_rename_rejects_ordinary_paths_before_touching_siblings() -> pbkfs::Result<()> {
+    let base = tempdir()?;
+    let diff = tempdir()?;
+    let overlay = Overlay::new(base.path(), diff.path())?;
+    let rel = Path::new("base/1/33159");
+    let ordinary = Path::new("base/1/notes");
+    fs::create_dir_all(overlay.diff_root().join("base/1"))?;
+    overlay.write_at(rel, 0, &[42; BLCKSZ])?;
+    let sibling = overlay.diff_root().join("base/1/notes.patch");
+    fs::write(&sibling, b"user data")?;
+    for (src, dst) in [(rel, ordinary), (ordinary, rel)] {
+        let err = overlay.rename_pg_datafile(src, dst).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().unwrap().raw_os_error(),
+            Some(libc::EINVAL)
+        );
+    }
+    assert_eq!(fs::read(sibling)?, b"user data");
+    assert!(!overlay.diff_root().join(ordinary).try_exists()?);
+    assert!(overlay.delta_paths(rel).0.is_file());
+    Ok(())
+}

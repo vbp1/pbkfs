@@ -726,13 +726,35 @@ impl OverlayFs {
         crate::logging::log_overlay_io_metrics(snapshot);
     }
 
+    // Reserve sidecars even before the first write, so a client cannot
+    // pre-create a file that the overlay would later use as delta storage.
+    fn is_private_name(&self, parent: &Path, name: &OsStr) -> bool {
+        if name.as_encoded_bytes().starts_with(b".wh.") {
+            return true;
+        }
+        let Some(name) = name.to_str() else {
+            return false;
+        };
+        let temporary = |prefix| {
+            name.strip_prefix(prefix)
+                .is_some_and(|id| id.len() == 36 && uuid::Uuid::parse_str(id).is_ok())
+        };
+        if temporary(".pbkfs-truncate-")
+            || (parent.as_os_str().is_empty() && temporary(".pbkfs-unlinked-"))
+        {
+            return true;
+        }
+        match name.rsplit_once('.') {
+            Some((stem, "patch" | "full" | "pbkfs-truncate0")) => {
+                !stem.is_empty() && self.overlay.is_pg_datafile(&parent.join(stem))
+            }
+            _ => false,
+        }
+    }
+
     fn child_rel(&self, parent: u64, name: &OsStr) -> Option<PathBuf> {
-        let parent_path = self.rel_for(parent)?;
-        Some(if parent_path.as_os_str().is_empty() {
-            PathBuf::from(name)
-        } else {
-            parent_path.join(name)
-        })
+        let parent = self.rel_for(parent)?;
+        (!self.is_private_name(&parent, name)).then(|| parent.join(name))
     }
 
     fn whiteout_rel(&self, rel: &Path) -> Option<PathBuf> {
@@ -983,12 +1005,7 @@ impl OverlayFs {
         let diff_dir = self.overlay.diff_root().join(rel);
         if let Ok(read_dir) = fs::read_dir(&diff_dir) {
             for entry in read_dir.flatten() {
-                let name = entry.file_name();
-                let name_str = name.to_string_lossy();
-                if name_str.starts_with(".wh.") {
-                    continue;
-                }
-                names.insert(name_str.to_string());
+                names.insert(entry.file_name().to_string_lossy().into_owned());
             }
         }
 
@@ -1070,7 +1087,10 @@ impl OverlayFs {
             }
         }
 
-        let mut sorted: Vec<String> = names.into_iter().collect();
+        let mut sorted: Vec<String> = names
+            .into_iter()
+            .filter(|name| !self.is_private_name(rel, OsStr::new(name)))
+            .collect();
         sorted.sort();
         Ok(sorted)
     }
@@ -1245,7 +1265,7 @@ impl Filesystem for OverlayFs {
                 return;
             }
         };
-        if self.is_whiteouted(&rel) || self.stat_path(&rel).is_none() {
+        if self.stat_path(&rel).is_none() {
             reply.error(Errno::ENOENT);
             return;
         }
@@ -1285,23 +1305,18 @@ impl Filesystem for OverlayFs {
                     }
                 }
             }
-        } else {
-            // For pg_datafile, always use overlay.read_range() to correctly handle
-            // sparse diff files and block-level materialization from backup layers.
-            // Direct file handle reads on sparse diff files return 0 bytes for
-            // unmaterialized regions, causing PostgreSQL "read only 0 of 8192 bytes" errors.
-            let is_datafile = self.overlay.is_pg_datafile(&rel);
+        } else if !self.overlay.is_pg_datafile(&rel) {
+            // Only ordinary files use a direct read handle. Relations always
+            // read through the overlay, including sparse and inherited pages.
             let diff_path = self.overlay.diff_root().join(&rel);
-            if diff_path.exists() && !is_datafile {
+            if diff_path.exists() {
                 if let Ok(f) = File::open(&diff_path) {
                     file = Some(Arc::new(f));
                     from_diff = true;
                 }
             } else if let Some((base_path, _, _)) = self.overlay.find_layer_path(&rel) {
-                if !is_datafile {
-                    if let Ok(f) = File::open(&base_path) {
-                        file = Some(Arc::new(f));
-                    }
+                if let Ok(f) = File::open(&base_path) {
+                    file = Some(Arc::new(f));
                 }
             }
         }
@@ -1577,17 +1592,6 @@ impl Filesystem for OverlayFs {
             }
         };
 
-        let mut entries = Vec::new();
-        entries.push((ino, FileType::Directory, ".".to_string(), rel.clone()));
-        let parent_rel = rel.parent().unwrap_or(Path::new("")).to_path_buf();
-        let parent_ino = self.get_or_insert_ino(&parent_rel);
-        entries.push((
-            parent_ino,
-            FileType::Directory,
-            "..".to_string(),
-            parent_rel,
-        ));
-
         let names = match self.visible_dir_entries(&rel) {
             Ok(n) => n,
             Err(err) => {
@@ -1596,24 +1600,24 @@ impl Filesystem for OverlayFs {
             }
         };
 
-        for name in names {
-            let child_rel = if rel.as_os_str().is_empty() {
-                PathBuf::from(&name)
-            } else {
-                rel.join(&name)
-            };
-            if let Some((attr, _)) = self.stat_path(&child_rel) {
-                entries.push((attr.ino.0, attr.kind, name, child_rel));
+        // Keep the two dot offsets reserved, even if a parent disappears.
+        let parent = rel.parent().unwrap_or(Path::new(""));
+        let dots = [(".", rel.as_path()), ("..", parent)];
+        for (i, (name, path)) in dots.into_iter().enumerate().skip(offset as usize) {
+            if let Some((attr, _)) = self.stat_path(path) {
+                if reply.add(attr.ino, (i + 1) as u64, name, &TTL, &attr, GENERATION) {
+                    reply.ok();
+                    return;
+                }
             }
         }
-
-        for (i, (ino, _kind, name, child_rel)) in
-            entries.into_iter().enumerate().skip(offset as usize)
-        {
-            if let Some((attr, _)) = self.stat_path(&child_rel) {
-                if reply.add(INodeNo(ino), (i + 1) as u64, name, &TTL, &attr, GENERATION) {
-                    break;
-                }
+        let children = names.into_iter().filter_map(|name| {
+            let (attr, _) = self.stat_path(&rel.join(&name))?;
+            Some((name, attr))
+        });
+        for (i, (name, attr)) in children.enumerate().skip(offset.saturating_sub(2) as usize) {
+            if reply.add(attr.ino, (i + 3) as u64, name, &TTL, &attr, GENERATION) {
+                break;
             }
         }
         reply.ok();
@@ -1971,6 +1975,14 @@ impl Filesystem for OverlayFs {
             return;
         }
 
+        // Reject before copy-up, detaching open handles, or clearing a whiteout.
+        // Moving just the backing inode would leave stale deltas at the target.
+        let is_relation = self.overlay.is_pg_datafile(&src_rel);
+        if is_relation != self.overlay.is_pg_datafile(&dst_rel) {
+            reply.error(Errno::EINVAL);
+            return;
+        }
+
         let is_src_wal = self.no_wal && Self::is_pg_wal_child(&src_rel);
         let is_dst_wal = self.no_wal && Self::is_pg_wal_child(&dst_rel);
 
@@ -2052,7 +2064,7 @@ impl Filesystem for OverlayFs {
             return;
         }
 
-        if self.overlay.is_pg_datafile(&src_rel) {
+        if is_relation {
             if let Err(err) = self.overlay.rename_pg_datafile(&src_rel, &dst_rel) {
                 reply.error(Self::err_from_anyhow(err));
                 return;

@@ -84,6 +84,18 @@ pbkfs cleanup --diff-dir /var/lib/pbkfs/diff-main          # safe cleanup
 pbkfs cleanup --diff-dir /var/lib/pbkfs/diff-main --force  # force wipe even if the diff looks in-use (dangerous)
 ```
 
+## Private diff files
+
+PBKFS reserves `.patch`, `.full` and `.pbkfs-truncate0` names appended to
+PostgreSQL relation paths, including segments, even before the first write.
+These files, `.wh.*` deletion markers and internal temporary files are not
+accessible through the mount. Use the relation path itself. Ordinary files
+such as `notes.patch` and `docs/123.full` remain visible, as does `.pbkfs/stat`.
+
+Renaming a relation to an ordinary file name or an ordinary file to a relation
+name fails with `EINVAL`. This prevents overwriting unrelated files or reusing
+stale deltas. Renames within the same storage kind are unaffected.
+
 ## Diff format compatibility
 
 Before upgrading, stop PostgreSQL, unmount PBKFS and keep a copy of the entire

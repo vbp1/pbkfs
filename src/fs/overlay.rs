@@ -2248,6 +2248,20 @@ impl Overlay {
         let src_diff = self.inner.diff.join(src);
         let dst_diff = self.inner.diff.join(dst);
 
+        // Validate both paths before deleting any destination sidecars. For
+        // ordinary names those siblings may be unrelated user files.
+        let dst_exists = match fs::symlink_metadata(&dst_diff) {
+            Ok(meta) if meta.is_dir() => {
+                return Err(io::Error::from_raw_os_error(libc::EISDIR).into())
+            }
+            Ok(_) => true,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+            Err(err) => return Err(err.into()),
+        };
+        if !self.is_pg_datafile(src) || !self.is_pg_datafile(dst) {
+            return Err(io::Error::from_raw_os_error(libc::EINVAL).into());
+        }
+
         if let Some(parent) = dst_diff.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -2273,13 +2287,8 @@ impl Overlay {
         let _ = fs::remove_file(&dst_patch);
         let _ = fs::remove_file(&dst_full);
         let _ = fs::remove_file(&dst_truncate_marker);
-        if dst_diff.exists() {
-            let meta = fs::symlink_metadata(&dst_diff)?;
-            if meta.is_dir() {
-                return Err(io::Error::from_raw_os_error(libc::EISDIR).into());
-            } else {
-                fs::remove_file(&dst_diff)?;
-            }
+        if dst_exists {
+            fs::remove_file(&dst_diff)?;
         }
 
         if src_diff.exists() {
