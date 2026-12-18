@@ -37,10 +37,10 @@ use crate::{
     backup::metadata::{BackupMode, CompressionAlgorithm},
     env_lock,
     fs::delta::{
-        compute_delta, hash_path, open_full, open_patch, punch_full_hole, read_full_page,
+        encode_delta_into, hash_path, open_full, open_patch, punch_full_hole, read_full_page,
         read_patched_page, shrink_full_tail, write_empty_slot, write_full_page,
-        write_full_ref_slot, write_patch_slot, DeltaDiff, DeltaIndex, FULL_HEADER_SIZE, PAGE_SIZE,
-        PATCH_SLOT_SIZE,
+        write_full_ref_slot, write_patch_slot, DeltaIndex, EncodedDelta, ENCODE_CAPACITY,
+        FULL_HEADER_SIZE, PAGE_SIZE, PATCH_SLOT_SIZE,
     },
     Error, Result,
 };
@@ -1781,6 +1781,7 @@ impl Overlay {
                 .open_files
                 .writers(&bitmap, &patch_path, &full_path)?;
 
+        let mut scratch = [0; ENCODE_CAPACITY];
         let mut written = 0usize;
         while written < data.len() {
             let absolute = offset + written as u64;
@@ -1807,9 +1808,9 @@ impl Overlay {
                 };
                 new_page[within..within + chunk_len].copy_from_slice(chunk);
 
-                let delta = compute_delta(&base, &new_page);
+                let delta = encode_delta_into(&base, &new_page, &mut scratch)?;
                 match delta {
-                    DeltaDiff::Empty => {
+                    EncodedDelta::Empty => {
                         if old_kind != 0 {
                             write_empty_slot(&patch_file, block_no)?;
                             self.mark_dirty_path(patch_path.clone());
@@ -1835,8 +1836,8 @@ impl Overlay {
                             bitmap.set(block_no, 0);
                         }
                     }
-                    DeltaDiff::PatchV2 { ref payload } | DeltaDiff::PatchLz4 { ref payload } => {
-                        if matches!(delta, DeltaDiff::PatchLz4 { .. }) {
+                    EncodedDelta::PatchV2(payload) | EncodedDelta::PatchLz4(payload) => {
+                        if matches!(delta, EncodedDelta::PatchLz4(_)) {
                             bitmap.write_lz4_slot(&patch_file, block_no, payload)?;
                         } else {
                             write_patch_slot(&patch_file, block_no, payload)?;
@@ -1887,8 +1888,8 @@ impl Overlay {
                             .delta_patch_max_size
                             .fetch_max(payload.len() as u64, Ordering::Relaxed);
                     }
-                    DeltaDiff::Full(page) => {
-                        write_full_page(&full_file, block_no, page.as_ref())?;
+                    EncodedDelta::Full => {
+                        write_full_page(&full_file, block_no, &new_page)?;
                         write_full_ref_slot(&patch_file, block_no)?;
                         self.mark_dirty_path(full_path.clone());
                         self.mark_dirty_path(patch_path.clone());
@@ -2565,13 +2566,20 @@ impl Overlay {
         self.is_pg_datafile(rel) && self.top_layer_datafile_meta(rel).is_some()
     }
 
-    fn top_layer_datafile_meta(&self, rel: &Path) -> Option<FileMeta> {
+    fn top_layer_meta(&self, rel: &Path) -> Option<FileMeta> {
         let root = &self.inner.layers.first()?.root;
         let mut cache = self.inner.file_meta.lock().ok()?;
-        let layer_map = cache
+        if let Some(map) = cache.get(root) {
+            return Self::lookup_file_meta(map, rel);
+        }
+        let map = cache
             .entry(root.clone())
             .or_insert_with(|| Self::load_backup_content_for_root(root));
-        Self::lookup_file_meta(layer_map, rel)
+        Self::lookup_file_meta(map, rel)
+    }
+
+    fn top_layer_datafile_meta(&self, rel: &Path) -> Option<FileMeta> {
+        self.top_layer_meta(rel)
             .filter(|meta| meta.is_datafile && meta.external_dir_num == 0)
     }
 
@@ -3446,43 +3454,35 @@ impl Overlay {
     ///   - pg_tblspc/<spcoid>/PG_*/<dboid>/<relfilenode>[...]
     ///     Rejects `_ptrack` and any non-digit/unsupported fork names.
     pub fn is_pg_datafile(&self, rel: &Path) -> bool {
-        // Validate directory layout.
-        let comps_owned: Vec<String> = rel
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy().into_owned())
-            .collect();
-        let mut comps: Vec<&str> = comps_owned.iter().map(|s| s.as_str()).collect();
-        if comps.is_empty() {
+        let mut dir = rel.components().map(|part| part.as_os_str());
+        let Some(fname) = dir.next_back().and_then(|name| name.to_str()) else {
             return false;
-        }
-        let fname = comps.pop().unwrap();
-        let ok_dir = match comps.as_slice() {
-            [] => true, // Allow bare relfilenode paths used in tests/fixtures.
-            ["base", _db] => true,
-            ["base", ..] => true,
-            ["global"] | ["global", ..] => true,
-            ["pg_tblspc", _tbl, ver, _db] | ["pg_tblspc", _tbl, ver, _db, ..]
-                if ver.starts_with("PG_") =>
-            {
-                true
-            }
-            _ => false,
         };
-        if !ok_dir {
-            return false;
+        // Keep accepting bare relfilenodes and nested database paths.
+        if let Some(root) = dir.next() {
+            if root == "pg_tblspc" {
+                let Some(version) = dir.nth(1) else {
+                    return false;
+                };
+                if !version.as_encoded_bytes().starts_with(b"PG_") || dir.next().is_none() {
+                    return false;
+                }
+            } else if root != "base" && root != "global" {
+                return false;
+            }
         }
 
-        // Optional segment suffix ".<segno>"
-        let (stem, seg) = if let Some((left, right)) = fname.rsplit_once('.') {
-            if right.is_empty() || right.starts_with('0') || right.len() > MAX_SEGMENT_DIGITS {
+        let stem = if let Some((left, right)) = fname.rsplit_once('.') {
+            if right.is_empty()
+                || right.starts_with('0')
+                || right.len() > MAX_SEGMENT_DIGITS
+                || !right.bytes().all(|c| c.is_ascii_digit())
+            {
                 return false;
             }
-            if !right.chars().all(|c| c.is_ascii_digit()) {
-                return false;
-            }
-            (left, Some(right))
+            left
         } else {
-            (fname, None)
+            fname
         };
 
         // Optional fork suffix "_vm"/"_fsm"/"_init"
@@ -3507,28 +3507,12 @@ impl Overlay {
             }
         }
 
-        if let Some(segno) = seg {
-            if !segno.chars().all(|c| c.is_ascii_digit()) {
-                return false;
-            }
-        }
-
         // If we have metadata for the newest layer, prefer that over the
         // heuristic. This fixes cases where pg_probackup marks forks like
         // *_fsm/_vm as regular files (is_datafile = 0) while the pathname alone
         // would otherwise be treated as a relation fork.
-        if let Some(top_layer) = self.inner.layers.first() {
-            if let Ok(mut cache) = self.inner.file_meta.lock() {
-                let layer_map = cache
-                    .entry(top_layer.root.clone())
-                    .or_insert_with(|| Self::load_backup_content_for_root(&top_layer.root));
-                if let Some(meta) = Self::lookup_file_meta(layer_map, rel) {
-                    return meta.is_datafile && meta.external_dir_num == 0;
-                }
-            }
-        }
-
-        true
+        self.top_layer_meta(rel)
+            .map_or(true, |meta| meta.is_datafile && meta.external_dir_num == 0)
     }
 
     /// Materialize a pg_probackup-style FULL data file into a plain PostgreSQL

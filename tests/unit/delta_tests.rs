@@ -1040,3 +1040,63 @@ fn patch_format_upgrades_only_for_dictionary_slots() -> PbResult<()> {
     }
     Ok(())
 }
+
+#[test]
+fn multiblock_write_reuses_scratch_without_leaking_payloads() -> PbResult<()> {
+    let root = tempdir()?;
+    let diff = tempdir()?;
+    let rel = Path::new("base/42/16540");
+    fs::create_dir_all(root.path().join("base/42"))?;
+    let base = [0; PAGE_SIZE];
+    let mut exact = base;
+    exact[..250].fill(1);
+    exact[600] = 2;
+    let mut overflow = exact;
+    overflow[601] = 3;
+    let mut short = base;
+    short[0] = 4;
+    let pages = [exact, overflow, delta_fixture::dense_page(5), short, base];
+    let expected = pages.concat();
+    // The public V2 encoder must not truncate streams that exceed a slot.
+    let unbounded = encode_delta_v2(&base, &overflow)?;
+    assert_eq!(unbounded.len(), PATCH_PAYLOAD_MAX + 2);
+    assert_eq!(apply_patch_v2(&base, &unbounded)?, overflow);
+
+    let open = || Overlay::new(root.path(), diff.path());
+    let ov = open()?;
+    ov.write_at(rel, 0, &expected)?;
+    ov.fsync_path(rel, false)?;
+    let (patch, _) = ov.delta_paths(rel);
+    let file = fs::File::open(patch)?;
+    for (i, kind) in [
+        SlotKind::Patch,
+        SlotKind::PatchLz4,
+        SlotKind::FullRef,
+        SlotKind::Patch,
+        SlotKind::Empty,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (actual, _, payload) = read_patch_slot(&file, i as u64)?;
+        assert_eq!(actual, kind);
+        if kind == SlotKind::Patch {
+            assert_eq!(payload, encode_delta_v2(&base, &pages[i])?);
+        } else if kind == SlotKind::PatchLz4 {
+            assert_eq!(
+                &payload[4..],
+                lz4_flex::block::compress_with_dict(&pages[i], &base)
+            );
+        }
+    }
+    let mut slot = [0; PATCH_SLOT_SIZE];
+    file.read_exact_at(&mut slot, 4 * PATCH_SLOT_SIZE as u64)?;
+    assert_eq!(&slot[..10], &[1, 1, 2, 0, 0, 0, 0, 0, 0, 4]);
+    assert!(slot[10..].iter().all(|&byte| byte == 0));
+    drop(ov);
+    assert_eq!(
+        open()?.read_range(rel, 0, expected.len())?.unwrap(),
+        expected
+    );
+    Ok(())
+}

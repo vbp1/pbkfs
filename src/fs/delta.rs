@@ -83,71 +83,97 @@ impl DeltaDiff {
 
 /// Encode differences between `base` and `new_page` using the v2 byte-stream format.
 pub fn encode_delta_v2(base: &[u8; PAGE_SIZE], new_page: &[u8; PAGE_SIZE]) -> Result<Vec<u8>> {
-    if base == new_page {
-        return Ok(Vec::new());
-    }
-
     let mut payload = Vec::new();
-    let mut prev: isize = -1;
+    encode_v2(base, new_page, |bytes| {
+        payload.extend_from_slice(bytes);
+        true
+    });
+    Ok(payload)
+}
 
-    for (idx, (&before, &after)) in base.iter().zip(new_page.iter()).enumerate() {
+// Stop as soon as the destination rejects a complete change. Public callers
+// can still request the entire V2 stream, even if it exceeds a patch slot.
+fn encode_v2(
+    base: &[u8; PAGE_SIZE],
+    new_page: &[u8; PAGE_SIZE],
+    mut emit: impl FnMut(&[u8]) -> bool,
+) -> bool {
+    const _: () = assert!(PAGE_SIZE - 1 <= u16::MAX as usize);
+    let mut next = 0;
+    for (idx, (&before, &after)) in base.iter().zip(new_page).enumerate() {
         if before == after {
             continue;
         }
-        let delta = idx as isize - prev - 1;
-        if delta < 0 {
-            return Err(Error::CorruptedPatch {
-                reason: "negative delta encountered during encoding".into(),
-            }
-            .into());
-        }
-        let delta_u16: u16 = delta.try_into().map_err(|_| Error::CorruptedPatch {
-            reason: "delta exceeds u16 during encoding".into(),
-        })?;
-
-        if delta_u16 < 255 {
-            payload.push(delta_u16 as u8);
+        // Ordered traversal bounds the gap to 0..PAGE_SIZE.
+        let gap = (idx - next) as u16;
+        let accepted = if gap < 255 {
+            emit(&[gap as u8, after])
         } else {
-            payload.push(255);
-            payload.extend_from_slice(&delta_u16.to_le_bytes());
+            let [lo, hi] = gap.to_le_bytes();
+            emit(&[255, lo, hi, after])
+        };
+        if !accepted {
+            return false;
         }
-        payload.push(after);
-        prev = idx as isize;
+        next = idx + 1;
     }
+    true
+}
 
-    Ok(payload)
+pub(super) enum EncodedDelta<'a> {
+    Empty,
+    PatchV2(&'a [u8]),
+    PatchLz4(&'a [u8]),
+    Full,
+}
+
+// V2 and LZ4 never need to coexist. Reserve space for the checksum before
+// the compressed stream; a FULL result uses the caller's original page.
+pub(super) const ENCODE_CAPACITY: usize =
+    CRC_LEN + lz4_flex::block::get_maximum_output_size(PAGE_SIZE);
+
+pub(super) fn encode_delta_into<'a>(
+    base: &[u8; PAGE_SIZE],
+    new_page: &[u8; PAGE_SIZE],
+    scratch: &'a mut [u8; ENCODE_CAPACITY],
+) -> Result<EncodedDelta<'a>> {
+    if base == new_page {
+        return Ok(EncodedDelta::Empty);
+    }
+    let mut len = 0;
+    if encode_v2(base, new_page, |bytes| {
+        let end = len + bytes.len();
+        if end > PATCH_PAYLOAD_MAX {
+            return false;
+        }
+        scratch[len..end].copy_from_slice(bytes);
+        len = end;
+        true
+    }) {
+        return Ok(EncodedDelta::PatchV2(&scratch[..len]));
+    }
+    let n = lz4_flex::block::compress_into_with_dict(new_page, &mut scratch[CRC_LEN..], base)?;
+    if CRC_LEN + n > PATCH_PAYLOAD_MAX {
+        return Ok(EncodedDelta::Full);
+    }
+    scratch[..CRC_LEN].copy_from_slice(&super::crc32c(new_page).to_le_bytes());
+    Ok(EncodedDelta::PatchLz4(&scratch[..CRC_LEN + n]))
 }
 
 /// Prefer v2, then try a dictionary-compressed page before using FULL.
 pub fn compute_delta(base: &[u8; PAGE_SIZE], new_page: &[u8; PAGE_SIZE]) -> DeltaDiff {
-    if base == new_page {
-        return DeltaDiff::Empty;
-    }
-
-    let payload = match encode_delta_v2(base, new_page) {
-        Ok(p) => p,
-        Err(_) => {
-            let mut full = [0u8; PAGE_SIZE];
-            full.copy_from_slice(new_page);
-            return DeltaDiff::Full(Box::new(full));
-        }
-    };
-
-    if payload.is_empty() {
-        return DeltaDiff::Empty;
-    }
-
-    if payload.len() <= PATCH_PAYLOAD_MAX {
-        DeltaDiff::PatchV2 { payload }
-    } else {
-        let compressed = lz4_flex::block::compress_with_dict(new_page, base);
-        if compressed.len() > PATCH_PAYLOAD_MAX - CRC_LEN {
-            return DeltaDiff::Full(Box::new(*new_page));
-        }
-        let mut payload = Vec::with_capacity(CRC_LEN + compressed.len());
-        payload.extend_from_slice(&super::crc32c(new_page).to_le_bytes());
-        payload.extend_from_slice(&compressed);
-        DeltaDiff::PatchLz4 { payload }
+    let mut scratch = [0; ENCODE_CAPACITY];
+    match encode_delta_into(base, new_page, &mut scratch)
+        .expect("LZ4 output buffer is sized for the maximum compressed page")
+    {
+        EncodedDelta::Empty => DeltaDiff::Empty,
+        EncodedDelta::PatchV2(bytes) => DeltaDiff::PatchV2 {
+            payload: bytes.to_vec(),
+        },
+        EncodedDelta::PatchLz4(bytes) => DeltaDiff::PatchLz4 {
+            payload: bytes.to_vec(),
+        },
+        EncodedDelta::Full => DeltaDiff::Full(Box::new(*new_page)),
     }
 }
 
@@ -460,7 +486,7 @@ fn write_encoded_slot(file: &File, block_no: u64, kind: SlotKind, payload: &[u8]
         .into());
     }
     let off = patch_offset(block_no);
-    let mut buf = vec![0u8; PATCH_SLOT_SIZE];
+    let mut buf = [0u8; PATCH_SLOT_SIZE];
     buf[0] = kind as u8;
     buf[1] = match kind {
         SlotKind::Patch => SLOT_FLAG_V2,

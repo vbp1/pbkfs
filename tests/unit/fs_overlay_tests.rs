@@ -132,6 +132,9 @@ fn is_pg_datafile_recognizes_segments_and_forks() -> pbkfs::Result<()> {
     let overlay = Overlay::new(base.path(), diff.path())?;
 
     let positive = [
+        "12345",
+        "base/16389/nested/16402_init.7",
+        "pg_tblspc/42/PG_16_202307071/16389/nested/16402.9",
         "base/16389/16402",
         "base/16389/16402.1",
         "base/16389/16402_vm",
@@ -147,6 +150,12 @@ fn is_pg_datafile_recognizes_segments_and_forks() -> pbkfs::Result<()> {
     }
 
     let negative = [
+        "",
+        "/base/16389/16402",
+        "base/16389/16402.0",
+        "base/16389/16402.2a",
+        "pg_tblspc/42/PG_16_202307071/16402",
+        "pg_tblspc/PG_16_202307071/16389/16402",
         "base/16389/016402",
         "base/16389/abc",
         "base/16389/16402_ptrack",
