@@ -2,10 +2,15 @@
 
 pub(super) mod detached;
 mod header_map;
+#[cfg(test)]
+#[path = "../../tests/unit/overlay_lock_tests.rs"]
+mod lock_tests;
+mod locks;
 mod mapped_range;
 mod open_files;
 
 use header_map::HeaderMap;
+use locks::{LockLease, LockTable};
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
@@ -37,7 +42,6 @@ use crate::{
     },
     Error, Result,
 };
-use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, warn};
 use walkdir::WalkDir;
@@ -257,9 +261,6 @@ struct MapError {
     source: anyhow::Error,
 }
 
-type DeltaFileLockMap = HashMap<u64, Arc<RwLock<()>>>;
-type DeltaBlockLockMap = HashMap<(u64, u64), Arc<RwLock<()>>>;
-
 #[derive(Debug)]
 struct OverlayInner {
     base: PathBuf,
@@ -278,8 +279,8 @@ struct OverlayInner {
     dirty_paths: Mutex<HashSet<PathBuf>>,
     dirty_marker: PathBuf,
     delta_index: DeltaIndex,
-    delta_file_locks: RwLock<DeltaFileLockMap>,
-    delta_block_locks: RwLock<DeltaBlockLockMap>,
+    delta_file_locks: LockTable<u64>,
+    delta_block_locks: LockTable<(u64, u64)>,
     no_wal: bool,
 }
 
@@ -373,8 +374,8 @@ impl Overlay {
                 dirty_paths: Mutex::new(HashSet::new()),
                 dirty_marker: diff_root.join(DIRTY_MARKER),
                 delta_index: DeltaIndex::new(),
-                delta_file_locks: RwLock::new(HashMap::new()),
-                delta_block_locks: RwLock::new(HashMap::new()),
+                delta_file_locks: LockTable::new(),
+                delta_block_locks: LockTable::new(),
                 no_wal: parse_bool_env("PBKFS_NO_WAL", false),
             }),
         };
@@ -387,84 +388,12 @@ impl Overlay {
         Ok(overlay)
     }
 
-    fn file_lock(&self, rel: &Path) -> Arc<RwLock<()>> {
-        let key = hash_path(rel);
-        if let Some(lock) = self.inner.delta_file_locks.read().get(&key) {
-            return Arc::clone(lock);
-        }
-        let mut write = self.inner.delta_file_locks.write();
-        write
-            .entry(key)
-            .or_insert_with(|| Arc::new(RwLock::new(())))
-            .clone()
+    fn file_lock(&self, rel: &Path) -> LockLease<'_, u64> {
+        LockLease::new(&self.inner.delta_file_locks, hash_path(rel))
     }
 
-    fn block_lock(&self, rel: &Path, block: u64) -> Arc<RwLock<()>> {
-        let key = (hash_path(rel), block);
-        if let Some(lock) = self.inner.delta_block_locks.read().get(&key) {
-            return Arc::clone(lock);
-        }
-        let mut write = self.inner.delta_block_locks.write();
-        write
-            .entry(key)
-            .or_insert_with(|| Arc::new(RwLock::new(())))
-            .clone()
-    }
-
-    fn cleanup_block_lock(&self, rel: &Path, block: u64, lock: &Arc<RwLock<()>>) {
-        if Arc::strong_count(lock) > 1 {
-            return;
-        }
-        let key = (hash_path(rel), block);
-        let mut map = self.inner.delta_block_locks.write();
-        if let Some(existing) = map.get(&key) {
-            if Arc::strong_count(existing) == 1 {
-                map.remove(&key);
-            }
-        }
-    }
-
-    fn cleanup_file_lock(&self, rel: &Path, lock: &Arc<RwLock<()>>) {
-        if Arc::strong_count(lock) > 1 {
-            return;
-        }
-        let key = hash_path(rel);
-        let mut map = self.inner.delta_file_locks.write();
-        if let Some(existing) = map.get(&key) {
-            if Arc::strong_count(existing) == 1 {
-                map.remove(&key);
-            }
-        }
-    }
-
-    fn clear_block_locks_for(&self, rel: &Path) {
-        let key = hash_path(rel);
-        let mut map = self.inner.delta_block_locks.write();
-        map.retain(|(k, _), _| *k != key);
-    }
-
-    fn move_block_locks(&self, src: &Path, dst: &Path) {
-        let src_key = hash_path(src);
-        let dst_key = hash_path(dst);
-        let mut map = self.inner.delta_block_locks.write();
-        let entries: Vec<_> = map
-            .iter()
-            .filter(|((k, _), _)| *k == src_key)
-            .map(|(k, v)| (*k, Arc::clone(v)))
-            .collect();
-        for ((_, block), lock) in entries {
-            map.insert((dst_key, block), lock);
-        }
-        map.retain(|(k, _), _| *k != src_key);
-    }
-
-    fn move_file_lock(&self, src: &Path, dst: &Path) {
-        let src_key = hash_path(src);
-        let dst_key = hash_path(dst);
-        let mut map = self.inner.delta_file_locks.write();
-        if let Some(lock) = map.remove(&src_key) {
-            map.insert(dst_key, lock);
-        }
+    fn block_lock(&self, rel: &Path, block: u64) -> LockLease<'_, (u64, u64)> {
+        LockLease::new(&self.inner.delta_block_locks, (hash_path(rel), block))
     }
 
     pub fn read(&self, relative: impl AsRef<Path>) -> Result<Option<Vec<u8>>> {
@@ -1873,8 +1802,8 @@ impl Overlay {
             let within = (absolute % block_size) as usize;
             let chunk_len = (self.inner.block_size.get() - within).min(data.len() - written);
             let chunk = &data[written..written + chunk_len];
-            let block_lock = self.block_lock(rel, block_no);
             {
+                let block_lock = self.block_lock(rel, block_no);
                 let _guard = block_lock.write();
 
                 let base = self.read_base_block(rel, block_no, marker)?;
@@ -1986,8 +1915,6 @@ impl Overlay {
                 }
             }
 
-            self.cleanup_block_lock(rel, block_no, &block_lock);
-
             // Avoid treating datafile blocks as fully materialized diff entries.
             self.record_write(rel, absolute, chunk_len);
             written += chunk_len;
@@ -2008,8 +1935,6 @@ impl Overlay {
                 file.set_len(end)?;
             }
         }
-
-        self.cleanup_file_lock(rel, &file_lock);
 
         Ok(())
     }
@@ -2269,7 +2194,6 @@ impl Overlay {
                     _ => {}
                 }
             }
-            self.clear_block_locks_for(rel);
         } else {
             // Drop trailing slots without creating holes or extending either file.
             let keep = size.div_ceil(block_size);
@@ -2317,7 +2241,8 @@ impl Overlay {
         Ok(())
     }
 
-    /// Rename PostgreSQL datafile, moving associated delta artifacts and locks.
+    /// Move the datafile and delta artifacts. Locks stay with their paths so
+    /// callers already waiting on either name still synchronize with new ones.
     pub fn rename_pg_datafile(&self, src: &Path, dst: &Path) -> Result<()> {
         if src == dst {
             return Ok(());
@@ -2385,12 +2310,7 @@ impl Overlay {
 
         self.inner.delta_index.invalidate(&src_patch);
         self.inner.delta_index.invalidate(&dst_patch);
-        self.clear_block_locks_for(dst);
-        self.move_block_locks(src, dst);
-        self.move_file_lock(src, dst);
         self.rename_dirty_entries(src, dst);
-        self.cleanup_file_lock(src, &lock_first);
-        self.cleanup_file_lock(dst, &lock_second);
 
         Ok(())
     }
@@ -2420,9 +2340,7 @@ impl Overlay {
         }
 
         self.inner.delta_index.invalidate(&patch_path);
-        self.clear_block_locks_for(rel);
         self.clear_dirty_for_rel(rel);
-        self.cleanup_file_lock(rel, &file_lock);
         Ok(())
     }
 
@@ -2468,40 +2386,26 @@ impl Overlay {
         }
         let block_lock = self.block_lock(rel, block_idx);
 
-        let outcome = {
-            let _block_guard = block_lock.read();
-
-            let bitmap = self.delta_bitmap(&patch_path)?;
-
-            let direct: Option<Result<Option<Vec<u8>>>> = match bitmap.get(block_idx) {
-                0b00 => Some(Ok(None)),
-                0b11 => Some(Err(Error::InvalidPatchFile {
-                    reason: "reserved bitmap bits 11 encountered".into(),
-                }
-                .into())),
-                0b01 => {
-                    let full = open_full(&full_path)?;
-                    let page = read_full_page(&full, block_idx)?;
-                    Some(Ok(Some(page.to_vec())))
-                }
-                0b10 => None,
-                _ => None,
-            };
-
-            if let Some(result) = direct {
-                result
-            } else {
+        let _block_guard = block_lock.read();
+        let bitmap = self.delta_bitmap(&patch_path)?;
+        match bitmap.get(block_idx) {
+            0b01 => {
+                let full = open_full(&full_path)?;
+                Ok(Some(read_full_page(&full, block_idx)?.to_vec()))
+            }
+            0b10 => {
                 let patch_file = open_patch(&patch_path)?;
                 let base = self.read_base_block(rel, block_idx, marker)?;
                 Ok(Some(
                     read_patched_page(&patch_file, block_idx, &base)?.to_vec(),
                 ))
             }
-        }?;
-
-        self.cleanup_block_lock(rel, block_idx, &block_lock);
-
-        Ok(outcome)
+            0b11 => Err(Error::InvalidPatchFile {
+                reason: "reserved bitmap bits 11 encountered".into(),
+            }
+            .into()),
+            _ => Ok(None),
+        }
     }
 
     /// Read a base page from pbk_store layers ignoring any diff or delta

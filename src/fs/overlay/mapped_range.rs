@@ -106,7 +106,7 @@ impl Overlay {
                 continue;
             }
             let lock = self.block_lock(rel, block);
-            let guard = lock.read();
+            let _guard = lock.read();
             // A writer may have changed the slot while we acquired the lock.
             match bitmap.get(block) {
                 0 => {}
@@ -137,8 +137,6 @@ impl Overlay {
                     .into())
                 }
             }
-            drop(guard);
-            self.cleanup_block_lock(rel, block, &lock);
         }
         Ok(patches)
     }

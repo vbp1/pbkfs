@@ -306,7 +306,11 @@ For a partial page write, PBKFS applies any existing delta before changing the r
 - Shrinking clips trailing `.patch` slots and `.full` pages. If EOF falls inside a page, the retained bytes of that page and a zero-filled tail are stored together as a full page. Truncating to zero removes both delta files and leaves an empty backing file for reopen and fsync.
 - Extending a truncated relation increases its logical EOF without moving the backup boundary. A missing delta above that boundary reads as zeros. Patches there are relative to a zero page, not the discarded backup page.
 - The marker is replaced by rename under the relation lock; normal fsync also syncs its parent directory. A malformed marker is an error in the overlay, not a zero-length relation.
-- Unlink removes the diff copy plus `.patch`/`.full`, clears cached bitmaps and per-block locks.
+- Unlink removes the diff copy plus `.patch`/`.full` and clears cached bitmaps.
+- File and block locks are keyed by path and by (path, block) respectively.
+  Rename locks both paths without transferring lock entries between them.
+  Each entry survives until the last holder or waiter releases its reference,
+  including when an operation returns an error.
 
 ### fsync and `--perf-unsafe`
 - Normal mode: `fsync` on a datafile syncs any touched `.patch`/`.full`/diff pieces; on regular files it syncs the diff copy (or the base file if untouched).
