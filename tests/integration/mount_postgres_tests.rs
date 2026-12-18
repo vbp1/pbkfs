@@ -1103,22 +1103,27 @@ fn stat_command_dumps_and_resets_counters_when_fuse_available() -> pbkfs::Result
         anyhow::ensure!(
             text.contains("overlay=") && fs::read_to_string(&path)?.trim() == text.trim()
         );
-        // Two concurrent clients must receive different, post-signal snapshots.
-        let mut totals = thread::scope(|scope| {
-            let other = scope.spawn(|| json(false));
-            [json(false), other.join().unwrap()]
-        })
-        .into_iter()
-        .map(|result| {
-            result?["fuse"]["tasks_total"]
-                .as_u64()
-                .ok_or_else(|| anyhow::anyhow!("missing tasks_total"))
-        })
-        .collect::<pbkfs::Result<Vec<_>>>()?;
-        totals.sort_unstable();
-        anyhow::ensure!(totals[0] < totals[1], "reused snapshot: {totals:?}");
+        // A reply can arrive before its FUSE task is counted. Instead, seed
+        // one patch: only the first serialized reset may observe it.
+        fs::write(mnt.path().join("12345"), b"x")?;
+        let [a, b] = thread::scope(|scope| {
+            let other = scope.spawn(|| json(true));
+            [json(true), other.join().unwrap()]
+        });
+        let mut snapshots = [a?, b?];
+        for snapshot in &snapshots {
+            anyhow::ensure!(snapshot["fuse"]["tasks_total"].is_u64());
+        }
+        snapshots.sort_by_key(|s| s["overlay"]["delta_patch_count"].as_u64());
+        let counts = snapshots
+            .each_ref()
+            .map(|s| s["overlay"]["delta_patch_count"].as_u64());
+        anyhow::ensure!(
+            counts == [Some(0), Some(1)],
+            "expected one reset: {counts:?}"
+        );
         let last: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
-        anyhow::ensure!(last["fuse"]["tasks_total"] == totals[1]);
+        anyhow::ensure!(last == snapshots[0], "stat file is not the final snapshot");
         Ok(())
     })();
 
