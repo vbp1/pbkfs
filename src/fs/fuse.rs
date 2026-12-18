@@ -21,11 +21,12 @@ use std::{
 use anyhow::Error as AnyhowError;
 use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
 use fuser::{
-    BackgroundSession, FileAttr, FileType, Filesystem, MountOption, ReplyAttr, ReplyCreate,
-    ReplyData, ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyWrite,
-    Request,
+    BackgroundSession, BsdFileFlags, Config, Errno, FileAttr, FileHandle, FileType, Filesystem,
+    FopenFlags, Generation, INodeNo, LockOwner, MountOption, OpenFlags, RenameFlags, ReplyAttr,
+    ReplyCreate, ReplyData, ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyOpen,
+    ReplyWrite, Request, WriteFlags,
 };
-use libc::{EACCES, EEXIST, EIO, EISDIR, ENOENT, ENOTEMPTY};
+use libc::{EIO, ENOENT};
 use serde::Serialize;
 use tracing::{debug, error};
 
@@ -43,7 +44,7 @@ fn attr_ttl(rel: &Path) -> Duration {
         TTL
     }
 }
-const GENERATION: u64 = 0;
+const GENERATION: Generation = Generation(0);
 // PostgreSQL OID is u32: up to 10 decimal digits (4_294_967_295).
 const MAX_OID_DIGITS: usize = 10;
 // pg_probackup segment numbers are bounded (pgFileSize): up to 5 digits.
@@ -267,7 +268,7 @@ enum FsTask {
         seq: u64,
         overlay: Overlay,
         rel: PathBuf,
-        offset: i64,
+        offset: u64,
         data: Vec<u8>,
         reply: ReplyWrite,
         _handle: Option<Arc<File>>, // reserved for future direct-diff writes
@@ -331,7 +332,7 @@ impl FsTask {
                             if !state.present {
                                 error!(operation="read", path=%rel.display(), offset, size, errno=ENOENT, reason="missing WAL state", "fs_worker_task_failed");
                                 ok = false;
-                                reply.error(ENOENT);
+                                reply.error(Errno::ENOENT);
                                 // handled
                                 metrics.record_task(ok, start.elapsed().as_micros() as u64);
                                 return;
@@ -381,12 +382,12 @@ impl FsTask {
                         Ok(None) => {
                             error!(operation="read", path=%rel.display(), offset, size, errno=ENOENT, reason="path absent from overlay", "fs_worker_task_failed");
                             ok = false;
-                            reply.error(ENOENT);
+                            reply.error(Errno::ENOENT);
                         }
                         Err(err) => {
                             error!(operation="read", path=%rel.display(), offset, size, errno=EIO, error=%format_args!("{err:#}"), "fs_worker_task_failed");
                             ok = false;
-                            reply.error(EIO);
+                            reply.error(Errno::EIO);
                         }
                     }
                 } else if let Some(file) = handle {
@@ -399,7 +400,7 @@ impl FsTask {
                         Err(err) => {
                             error!(operation="read_handle", path=%rel.display(), offset, size, errno=err.raw_os_error().unwrap_or(EIO), error=%err, "fs_worker_task_failed");
                             ok = false;
-                            reply.error(err.raw_os_error().unwrap_or(EIO));
+                            reply.error(err.into());
                         }
                     }
                 } else {
@@ -408,12 +409,12 @@ impl FsTask {
                         Ok(None) => {
                             error!(operation="read", path=%rel.display(), offset, size, errno=ENOENT, reason="path absent from overlay", "fs_worker_task_failed");
                             ok = false;
-                            reply.error(ENOENT);
+                            reply.error(Errno::ENOENT);
                         }
                         Err(err) => {
                             error!(operation="read", path=%rel.display(), offset, size, errno=EIO, error=%format_args!("{err:#}"), "fs_worker_task_failed");
                             ok = false;
-                            reply.error(EIO);
+                            reply.error(Errno::EIO);
                         }
                     }
                 }
@@ -431,7 +432,7 @@ impl FsTask {
                 // Wait for all preceding writes to complete (FIFO order)
                 pending_ops.wait_for_preceding(ino, seq);
 
-                let start_off = offset.max(0) as u64;
+                let start_off = offset;
                 if let Err(err) = overlay.write_at(&rel, start_off, &data) {
                     error!(
                         operation = "write",
@@ -592,8 +593,8 @@ pub struct OverlayFs {
     next_ino: Mutex<u64>,
     handles: Mutex<HashMap<u64, OpenHandle>>, // fh -> handle
     next_fh: AtomicU64,
-    open_counts: HashMap<u64, usize>,
-    detached: HashMap<u64, Detached>,
+    open_counts: Mutex<HashMap<u64, usize>>,
+    detached: Mutex<HashMap<u64, Detached>>,
     reads: Arc<PendingOps>,
     stats: MountStats,
     pending_ops: Arc<PendingOps>,
@@ -619,8 +620,8 @@ impl OverlayFs {
             next_ino: Mutex::new(2),
             handles: Mutex::new(HashMap::new()),
             next_fh: AtomicU64::new(2),
-            open_counts: HashMap::new(),
-            detached: HashMap::new(),
+            open_counts: Mutex::default(),
+            detached: Mutex::default(),
             reads: Arc::new(PendingOps::new()),
             stats: stats.clone(),
             pending_ops,
@@ -630,14 +631,14 @@ impl OverlayFs {
         (fs, stats)
     }
 
-    fn err_code(err: io::Error) -> i32 {
-        err.raw_os_error().unwrap_or(EIO)
+    fn err_code(err: io::Error) -> Errno {
+        err.into()
     }
 
-    fn err_from_anyhow(err: AnyhowError) -> i32 {
+    fn err_from_anyhow(err: AnyhowError) -> Errno {
         match err.downcast::<io::Error>() {
             Ok(io_err) => Self::err_code(io_err),
-            Err(_) => EIO,
+            Err(_) => Errno::EIO,
         }
     }
 
@@ -654,21 +655,22 @@ impl OverlayFs {
         }
     }
 
-    fn insert_handle(&mut self, ino: u64, fh: u64, handle: OpenHandle) {
-        *self.open_counts.entry(ino).or_default() += 1;
+    fn insert_handle(&self, ino: u64, fh: u64, handle: OpenHandle) {
+        *self.open_counts.lock().unwrap().entry(ino).or_default() += 1;
         self.handles.lock().unwrap().insert(fh, handle);
         self.stats.incr_handles_open();
     }
 
-    fn remove_handle(&mut self, ino: u64, fh: u64) {
+    fn remove_handle(&self, ino: u64, fh: u64) {
         if self.handles.lock().unwrap().remove(&fh).is_none() {
             return;
         }
-        if let Some(n) = self.open_counts.get_mut(&ino) {
+        let mut counts = self.open_counts.lock().unwrap();
+        if let Some(n) = counts.get_mut(&ino) {
             *n -= 1;
             if *n == 0 {
-                self.open_counts.remove(&ino);
-                self.detached.remove(&ino);
+                counts.remove(&ino);
+                self.detached.lock().unwrap().remove(&ino);
             }
         }
         self.stats.decr_handles_open();
@@ -753,7 +755,7 @@ impl OverlayFs {
         if self.overlay.is_pg_datafile(rel) && self.is_whiteouted(rel) {
             self.overlay
                 .truncate_pg_datafile(rel, 0)
-                .map_err(|err| io::Error::from_raw_os_error(Self::err_from_anyhow(err)))?;
+                .map_err(|err| io::Error::from_raw_os_error(Self::err_from_anyhow(err).code()))?;
         }
         self.clear_whiteout(rel)
     }
@@ -795,7 +797,7 @@ impl OverlayFs {
         }
         self.overlay
             .ensure_copy_up(rel)
-            .map_err(|err| io::Error::from_raw_os_error(Self::err_from_anyhow(err)))
+            .map_err(|err| io::Error::from_raw_os_error(Self::err_from_anyhow(err).code()))
     }
 
     fn is_database_map(rel: &Path) -> bool {
@@ -902,7 +904,7 @@ impl OverlayFs {
         };
 
         FileAttr {
-            ino: self.get_or_insert_ino(rel),
+            ino: INodeNo(self.get_or_insert_ino(rel)),
             size: state.logical_size,
             blocks,
             atime,
@@ -1163,7 +1165,7 @@ impl OverlayFs {
         };
 
         let attr = FileAttr {
-            ino: self.get_or_insert_ino(rel),
+            ino: INodeNo(self.get_or_insert_ino(rel)),
             size: logical_size,
             blocks: meta.blocks(),
             atime: meta.accessed().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
@@ -1184,29 +1186,35 @@ impl OverlayFs {
 }
 
 impl Filesystem for OverlayFs {
-    fn lookup(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
+    fn lookup(&self, _req: &Request, INodeNo(parent): INodeNo, name: &OsStr, reply: ReplyEntry) {
         let rel = match self.child_rel(parent, name) {
             Some(r) => r,
             None => {
-                reply.error(ENOENT);
+                reply.error(Errno::ENOENT);
                 return;
             }
         };
 
         match self.stat_path(&rel) {
             Some((attr, _)) => reply.entry(&attr_ttl(&rel), &attr, GENERATION),
-            None => reply.error(ENOENT),
+            None => reply.error(Errno::ENOENT),
         };
     }
 
-    fn forget(&mut self, _req: &Request<'_>, _ino: u64, _nlookup: u64) {
+    fn forget(&self, _req: &Request, _ino: INodeNo, _nlookup: u64) {
         // `FORGET` releases lookup references, not necessarily active file
         // handles or worker-pool operations. Keep PendingOps state so queued
         // writes/fsyncs can still notify waiters for this inode.
     }
 
-    fn getattr(&mut self, _req: &Request<'_>, ino: u64, _fh: Option<u64>, reply: ReplyAttr) {
-        if let Some(old) = self.detached.get(&ino) {
+    fn getattr(
+        &self,
+        _req: &Request,
+        INodeNo(ino): INodeNo,
+        _fh: Option<FileHandle>,
+        reply: ReplyAttr,
+    ) {
+        if let Some(old) = self.detached.lock().unwrap().get(&ino) {
             reply.attr(&Duration::ZERO, &old.attr);
             return;
         }
@@ -1214,25 +1222,31 @@ impl Filesystem for OverlayFs {
         self.pending_ops.wait_barrier(ino);
 
         let Some(rel) = self.rel_for(ino) else {
-            reply.error(ENOENT);
+            reply.error(Errno::ENOENT);
             return;
         };
         match self.stat_path(&rel) {
             Some((attr, _)) => reply.attr(&attr_ttl(&rel), &attr),
-            None => reply.error(ENOENT),
+            None => reply.error(Errno::ENOENT),
         }
     }
 
-    fn open(&mut self, _req: &Request<'_>, ino: u64, flags: i32, reply: ReplyOpen) {
+    fn open(
+        &self,
+        _req: &Request,
+        INodeNo(ino): INodeNo,
+        OpenFlags(flags): OpenFlags,
+        reply: ReplyOpen,
+    ) {
         let rel = match self.rel_for(ino) {
             Some(r) => r,
             None => {
-                reply.error(ENOENT);
+                reply.error(Errno::ENOENT);
                 return;
             }
         };
         if self.is_whiteouted(&rel) || self.stat_path(&rel).is_none() {
-            reply.error(ENOENT);
+            reply.error(Errno::ENOENT);
             return;
         }
 
@@ -1295,22 +1309,22 @@ impl Filesystem for OverlayFs {
         let fh = self.alloc_fh();
         self.insert_handle(ino, fh, OpenHandle { file, from_diff });
 
-        reply.opened(fh, 0);
+        reply.opened(FileHandle(fh), FopenFlags::empty());
     }
 
     fn read(
-        &mut self,
-        _req: &Request<'_>,
-        ino: u64,
-        fh: u64,
-        offset: i64,
+        &self,
+        _req: &Request,
+        INodeNo(ino): INodeNo,
+        FileHandle(fh): FileHandle,
+        offset: u64,
         size: u32,
-        _flags: i32,
-        _lock_owner: Option<u64>,
+        _flags: OpenFlags,
+        _lock_owner: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        if let Some(old) = self.detached.get_mut(&ino) {
-            match old.read(&self.overlay, offset.max(0) as u64, size) {
+        if let Some(old) = self.detached.lock().unwrap().get_mut(&ino) {
+            match old.read(&self.overlay, offset, size) {
                 Ok(bytes) => reply.data(&bytes),
                 Err(e) => reply.error(Self::err_from_anyhow(e)),
             }
@@ -1319,19 +1333,19 @@ impl Filesystem for OverlayFs {
         let rel = match self.rel_for(ino) {
             Some(p) => p,
             None => {
-                reply.error(ENOENT);
+                reply.error(Errno::ENOENT);
                 return;
             }
         };
         if self.is_whiteouted(&rel) {
-            reply.error(ENOENT);
+            reply.error(Errno::ENOENT);
             return;
         }
 
         // Wait for pending writes to complete before reading
         self.pending_ops.wait_barrier(ino);
 
-        let off = if offset < 0 { 0 } else { offset as u64 };
+        let off = offset;
         let is_wal = self.no_wal && Self::is_pg_wal_child(&rel);
         let is_datafile = self.overlay.is_pg_datafile(&rel);
         let bypassed_by_design = is_datafile || is_wal;
@@ -1378,19 +1392,19 @@ impl Filesystem for OverlayFs {
     }
 
     fn write(
-        &mut self,
-        _req: &Request<'_>,
-        ino: u64,
-        fh: u64,
-        offset: i64,
+        &self,
+        _req: &Request,
+        INodeNo(ino): INodeNo,
+        FileHandle(fh): FileHandle,
+        offset: u64,
         data: &[u8],
-        _write_flags: u32,
-        _flags: i32,
-        _lock_owner: Option<u64>,
+        _write_flags: WriteFlags,
+        _flags: OpenFlags,
+        _lock_owner: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        if let Some(old) = self.detached.get_mut(&ino) {
-            match old.write(&self.overlay, offset.max(0) as u64, data) {
+        if let Some(old) = self.detached.lock().unwrap().get_mut(&ino) {
+            match old.write(&self.overlay, offset, data) {
                 Ok(()) => reply.written(data.len() as u32),
                 Err(e) => reply.error(Self::err_from_anyhow(e)),
             }
@@ -1399,12 +1413,12 @@ impl Filesystem for OverlayFs {
         let rel = match self.rel_for(ino) {
             Some(p) => p,
             None => {
-                reply.error(ENOENT);
+                reply.error(Errno::ENOENT);
                 return;
             }
         };
         if self.is_whiteouted(&rel) {
-            reply.error(ENOENT);
+            reply.error(Errno::ENOENT);
             return;
         }
 
@@ -1452,7 +1466,7 @@ impl Filesystem for OverlayFs {
                 ino,
                 seq,
                 rel,
-                offset: offset.max(0) as u64,
+                offset,
                 len: data.len(),
                 reply,
                 wal_state: self.wal_state.clone(),
@@ -1481,12 +1495,12 @@ impl Filesystem for OverlayFs {
     }
 
     fn release(
-        &mut self,
-        _req: &Request<'_>,
-        ino: u64,
-        fh: u64,
-        _flags: i32,
-        _lock_owner: Option<u64>,
+        &self,
+        _req: &Request,
+        INodeNo(ino): INodeNo,
+        FileHandle(fh): FileHandle,
+        _flags: OpenFlags,
+        _lock_owner: Option<LockOwner>,
         _flush: bool,
         reply: ReplyEmpty,
     ) {
@@ -1495,17 +1509,17 @@ impl Filesystem for OverlayFs {
     }
 
     fn readdir(
-        &mut self,
-        _req: &Request<'_>,
-        ino: u64,
-        _fh: u64,
-        offset: i64,
+        &self,
+        _req: &Request,
+        INodeNo(ino): INodeNo,
+        _fh: FileHandle,
+        offset: u64,
         mut reply: ReplyDirectory,
     ) {
         let rel = match self.rel_for(ino) {
             Some(p) => p,
             None => {
-                reply.error(ENOENT);
+                reply.error(Errno::ENOENT);
                 return;
             }
         };
@@ -1535,12 +1549,12 @@ impl Filesystem for OverlayFs {
                 rel.join(&name)
             };
             if let Some((attr, _)) = self.stat_path(&child_rel) {
-                entries.push((attr.ino, attr.kind, name));
+                entries.push((attr.ino.0, attr.kind, name));
             }
         }
 
         for (i, (ino, kind, name)) in entries.into_iter().enumerate().skip(offset as usize) {
-            if reply.add(ino, (i + 1) as i64, kind, name) {
+            if reply.add(INodeNo(ino), (i + 1) as u64, kind, name) {
                 break;
             }
         }
@@ -1548,17 +1562,17 @@ impl Filesystem for OverlayFs {
     }
 
     fn readdirplus(
-        &mut self,
-        _req: &Request<'_>,
-        ino: u64,
-        _fh: u64,
-        offset: i64,
+        &self,
+        _req: &Request,
+        INodeNo(ino): INodeNo,
+        _fh: FileHandle,
+        offset: u64,
         mut reply: ReplyDirectoryPlus,
     ) {
         let rel = match self.rel_for(ino) {
             Some(p) => p,
             None => {
-                reply.error(ENOENT);
+                reply.error(Errno::ENOENT);
                 return;
             }
         };
@@ -1589,7 +1603,7 @@ impl Filesystem for OverlayFs {
                 rel.join(&name)
             };
             if let Some((attr, _)) = self.stat_path(&child_rel) {
-                entries.push((attr.ino, attr.kind, name, child_rel));
+                entries.push((attr.ino.0, attr.kind, name, child_rel));
             }
         }
 
@@ -1597,7 +1611,7 @@ impl Filesystem for OverlayFs {
             entries.into_iter().enumerate().skip(offset as usize)
         {
             if let Some((attr, _)) = self.stat_path(&child_rel) {
-                if reply.add(ino, (i + 1) as i64, name, &TTL, &attr, GENERATION) {
+                if reply.add(INodeNo(ino), (i + 1) as u64, name, &TTL, &attr, GENERATION) {
                     break;
                 }
             }
@@ -1606,9 +1620,9 @@ impl Filesystem for OverlayFs {
     }
 
     fn create(
-        &mut self,
-        _req: &Request<'_>,
-        parent: u64,
+        &self,
+        _req: &Request,
+        INodeNo(parent): INodeNo,
         name: &OsStr,
         mode: u32,
         _umask: u32,
@@ -1618,7 +1632,7 @@ impl Filesystem for OverlayFs {
         let rel = match self.child_rel(parent, name) {
             Some(r) => r,
             None => {
-                reply.error(ENOENT);
+                reply.error(Errno::ENOENT);
                 return;
             }
         };
@@ -1644,8 +1658,10 @@ impl Filesystem for OverlayFs {
                 },
             );
             match self.stat_path(&rel) {
-                Some((attr, _)) => reply.created(&TTL, &attr, GENERATION, fh, 0),
-                None => reply.error(ENOENT),
+                Some((attr, _)) => {
+                    reply.created(&TTL, &attr, GENERATION, FileHandle(fh), FopenFlags::empty())
+                }
+                None => reply.error(Errno::ENOENT),
             }
         } else {
             if let Err(err) = self.ensure_parent_dirs(&rel) {
@@ -1672,9 +1688,15 @@ impl Filesystem for OverlayFs {
                                     from_diff: true,
                                 },
                             );
-                            reply.created(&TTL, &attr, GENERATION, fh, 0);
+                            reply.created(
+                                &TTL,
+                                &attr,
+                                GENERATION,
+                                FileHandle(fh),
+                                FopenFlags::empty(),
+                            );
                         }
-                        None => reply.error(ENOENT),
+                        None => reply.error(Errno::ENOENT),
                     }
                 }
                 Err(err) => reply.error(Self::err_code(err)),
@@ -1683,9 +1705,9 @@ impl Filesystem for OverlayFs {
     }
 
     fn mknod(
-        &mut self,
-        _req: &Request<'_>,
-        parent: u64,
+        &self,
+        _req: &Request,
+        INodeNo(parent): INodeNo,
         name: &OsStr,
         mode: u32,
         _umask: u32,
@@ -1695,14 +1717,14 @@ impl Filesystem for OverlayFs {
         // Only regular files are supported for now.
         let file_type = mode & libc::S_IFMT;
         if !(file_type == 0 || file_type == libc::S_IFREG) {
-            reply.error(EACCES);
+            reply.error(Errno::EACCES);
             return;
         }
 
         let rel = match self.child_rel(parent, name) {
             Some(r) => r,
             None => {
-                reply.error(ENOENT);
+                reply.error(Errno::ENOENT);
                 return;
             }
         };
@@ -1719,7 +1741,7 @@ impl Filesystem for OverlayFs {
             });
             match self.stat_path(&rel) {
                 Some((attr, _)) => reply.entry(&TTL, &attr, GENERATION),
-                None => reply.error(ENOENT),
+                None => reply.error(Errno::ENOENT),
             }
             return;
         }
@@ -1735,7 +1757,7 @@ impl Filesystem for OverlayFs {
                 let _ = file.set_permissions(PermissionsExt::from_mode(mode & 0o777));
                 match self.stat_path(&rel) {
                     Some((attr, _)) => reply.entry(&TTL, &attr, GENERATION),
-                    None => reply.error(ENOENT),
+                    None => reply.error(Errno::ENOENT),
                 }
             }
             Err(err) => reply.error(Self::err_code(err)),
@@ -1743,9 +1765,9 @@ impl Filesystem for OverlayFs {
     }
 
     fn mkdir(
-        &mut self,
-        _req: &Request<'_>,
-        parent: u64,
+        &self,
+        _req: &Request,
+        INodeNo(parent): INodeNo,
         name: &OsStr,
         mode: u32,
         _umask: u32,
@@ -1754,7 +1776,7 @@ impl Filesystem for OverlayFs {
         let rel = match self.child_rel(parent, name) {
             Some(r) => r,
             None => {
-                reply.error(ENOENT);
+                reply.error(Errno::ENOENT);
                 return;
             }
         };
@@ -1770,7 +1792,7 @@ impl Filesystem for OverlayFs {
 
         let path = self.overlay.diff_root().join(&rel);
         if path.exists() {
-            reply.error(EEXIST);
+            reply.error(Errno::EEXIST);
             return;
         }
 
@@ -1779,18 +1801,18 @@ impl Filesystem for OverlayFs {
                 let _ = fs::set_permissions(&path, PermissionsExt::from_mode(mode & 0o777));
                 match self.stat_path(&rel) {
                     Some((attr, _)) => reply.entry(&TTL, &attr, GENERATION),
-                    None => reply.error(ENOENT),
+                    None => reply.error(Errno::ENOENT),
                 }
             }
             Err(err) => reply.error(Self::err_code(err)),
         }
     }
 
-    fn unlink(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+    fn unlink(&self, _req: &Request, INodeNo(parent): INodeNo, name: &OsStr, reply: ReplyEmpty) {
         let rel = match self.child_rel(parent, name) {
             Some(r) => r,
             None => {
-                reply.error(ENOENT);
+                reply.error(Errno::ENOENT);
                 return;
             }
         };
@@ -1841,7 +1863,7 @@ impl Filesystem for OverlayFs {
         if diff_path.exists() {
             match fs::symlink_metadata(&diff_path) {
                 Ok(meta) if meta.is_dir() => {
-                    reply.error(EISDIR);
+                    reply.error(Errno::EISDIR);
                     return;
                 }
                 Ok(_) => {
@@ -1870,11 +1892,11 @@ impl Filesystem for OverlayFs {
         reply.ok();
     }
 
-    fn rmdir(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+    fn rmdir(&self, _req: &Request, INodeNo(parent): INodeNo, name: &OsStr, reply: ReplyEmpty) {
         let rel = match self.child_rel(parent, name) {
             Some(r) => r,
             None => {
-                reply.error(ENOENT);
+                reply.error(Errno::ENOENT);
                 return;
             }
         };
@@ -1891,7 +1913,7 @@ impl Filesystem for OverlayFs {
 
         match self.visible_dir_entries(&rel) {
             Ok(entries) if !entries.is_empty() => {
-                reply.error(ENOTEMPTY);
+                reply.error(Errno::ENOTEMPTY);
                 return;
             }
             Ok(_) => {}
@@ -1920,32 +1942,32 @@ impl Filesystem for OverlayFs {
     }
 
     fn rename(
-        &mut self,
-        _req: &Request<'_>,
-        parent: u64,
+        &self,
+        _req: &Request,
+        INodeNo(parent): INodeNo,
         name: &OsStr,
-        newparent: u64,
+        INodeNo(newparent): INodeNo,
         newname: &OsStr,
-        _flags: u32,
+        _flags: RenameFlags,
         reply: ReplyEmpty,
     ) {
         let src_rel = match self.child_rel(parent, name) {
             Some(r) => r,
             None => {
-                reply.error(ENOENT);
+                reply.error(Errno::ENOENT);
                 return;
             }
         };
         let dst_rel = match self.child_rel(newparent, newname) {
             Some(r) => r,
             None => {
-                reply.error(ENOENT);
+                reply.error(Errno::ENOENT);
                 return;
             }
         };
 
         if self.is_whiteouted(&src_rel) {
-            reply.error(ENOENT);
+            reply.error(Errno::ENOENT);
             return;
         }
 
@@ -1971,7 +1993,7 @@ impl Filesystem for OverlayFs {
         }
 
         if self.stat_path(&src_rel).is_none() {
-            reply.error(ENOENT);
+            reply.error(Errno::ENOENT);
             return;
         }
 
@@ -2078,9 +2100,9 @@ impl Filesystem for OverlayFs {
     }
 
     fn setattr(
-        &mut self,
-        _req: &Request<'_>,
-        ino: u64,
+        &self,
+        _req: &Request,
+        INodeNo(ino): INodeNo,
         mode: Option<u32>,
         _uid: Option<u32>,
         _gid: Option<u32>,
@@ -2088,14 +2110,14 @@ impl Filesystem for OverlayFs {
         _atime: Option<fuser::TimeOrNow>,
         _mtime: Option<fuser::TimeOrNow>,
         _ctime: Option<std::time::SystemTime>,
-        _fh: Option<u64>,
+        _fh: Option<FileHandle>,
         _crtime: Option<std::time::SystemTime>,
         _chgtime: Option<std::time::SystemTime>,
         _bkuptime: Option<std::time::SystemTime>,
-        _flags: Option<u32>,
+        _flags: Option<BsdFileFlags>,
         reply: ReplyAttr,
     ) {
-        if let Some(old) = self.detached.get_mut(&ino) {
+        if let Some(old) = self.detached.lock().unwrap().get_mut(&ino) {
             match old.setattr(&self.overlay, size, mode) {
                 Ok(()) => reply.attr(&Duration::ZERO, &old.attr),
                 Err(e) => reply.error(Self::err_from_anyhow(e)),
@@ -2105,12 +2127,12 @@ impl Filesystem for OverlayFs {
         let rel = match self.rel_for(ino) {
             Some(r) => r,
             None => {
-                reply.error(ENOENT);
+                reply.error(Errno::ENOENT);
                 return;
             }
         };
         if self.is_whiteouted(&rel) {
-            reply.error(ENOENT);
+            reply.error(Errno::ENOENT);
             return;
         }
 
@@ -2120,7 +2142,7 @@ impl Filesystem for OverlayFs {
         self.pending_ops.wait_barrier(ino);
 
         if (size.is_some() || mode.is_some()) && self.stat_path(&rel).is_none() {
-            reply.error(ENOENT);
+            reply.error(Errno::ENOENT);
             return;
         }
 
@@ -2142,7 +2164,7 @@ impl Filesystem for OverlayFs {
             });
             match self.stat_path(&rel) {
                 Some((attr, _)) => reply.attr(&TTL, &attr),
-                None => reply.error(ENOENT),
+                None => reply.error(Errno::ENOENT),
             }
             return;
         }
@@ -2196,27 +2218,34 @@ impl Filesystem for OverlayFs {
 
         match self.stat_path(&rel) {
             Some((attr, _)) => reply.attr(&attr_ttl(&rel), &attr),
-            None => reply.error(ENOENT),
+            None => reply.error(Errno::ENOENT),
         }
     }
 
     fn flush(
-        &mut self,
-        _req: &Request<'_>,
-        ino: u64,
-        _fh: u64,
-        _lock_owner: u64,
+        &self,
+        _req: &Request,
+        INodeNo(ino): INodeNo,
+        _fh: FileHandle,
+        _lock_owner: LockOwner,
         reply: ReplyEmpty,
     ) {
-        if !self.detached.contains_key(&ino) && self.rel_for(ino).is_none() {
-            reply.error(ENOENT);
+        if !self.detached.lock().unwrap().contains_key(&ino) && self.rel_for(ino).is_none() {
+            reply.error(Errno::ENOENT);
             return;
         }
         reply.ok();
     }
 
-    fn fsync(&mut self, _req: &Request<'_>, ino: u64, _fh: u64, datasync: bool, reply: ReplyEmpty) {
-        if let Some(old) = self.detached.get_mut(&ino) {
+    fn fsync(
+        &self,
+        _req: &Request,
+        INodeNo(ino): INodeNo,
+        _fh: FileHandle,
+        datasync: bool,
+        reply: ReplyEmpty,
+    ) {
+        if let Some(old) = self.detached.lock().unwrap().get_mut(&ino) {
             match old.sync(datasync) {
                 Ok(()) => reply.ok(),
                 Err(e) => reply.error(Self::err_code(e)),
@@ -2226,12 +2255,12 @@ impl Filesystem for OverlayFs {
         let rel = match self.rel_for(ino) {
             Some(r) => r,
             None => {
-                reply.error(ENOENT);
+                reply.error(Errno::ENOENT);
                 return;
             }
         };
         if self.is_whiteouted(&rel) {
-            reply.error(ENOENT);
+            reply.error(Errno::ENOENT);
             return;
         }
 
@@ -2258,28 +2287,28 @@ impl Filesystem for OverlayFs {
     }
 
     fn fallocate(
-        &mut self,
-        _req: &Request<'_>,
-        ino: u64,
-        _fh: u64,
-        _offset: i64,
-        _length: i64,
+        &self,
+        _req: &Request,
+        INodeNo(ino): INodeNo,
+        _fh: FileHandle,
+        _offset: u64,
+        _length: u64,
         _mode: i32,
         reply: ReplyEmpty,
     ) {
-        if self.detached.contains_key(&ino) {
+        if self.detached.lock().unwrap().contains_key(&ino) {
             reply.ok();
             return;
         }
         let rel = match self.rel_for(ino) {
             Some(r) => r,
             None => {
-                reply.error(ENOENT);
+                reply.error(Errno::ENOENT);
                 return;
             }
         };
         if self.is_whiteouted(&rel) {
-            reply.error(ENOENT);
+            reply.error(Errno::ENOENT);
             return;
         }
 
@@ -2322,7 +2351,9 @@ impl MountHandle {
     }
 
     pub fn unmount(self) {
-        self.session.join();
+        self.session
+            .umount_and_join()
+            .expect("failed to unmount and join FUSE session");
     }
 }
 
@@ -2331,9 +2362,13 @@ impl MountHandle {
 /// as non-fatal for now.
 pub fn spawn_overlay<P: AsRef<Path>>(overlay: Overlay, mountpoint: P) -> Result<MountHandle> {
     let mountpoint = mountpoint.as_ref().to_string_lossy().to_string();
-    let options = vec![MountOption::FSName("pbkfs".into())];
+    let mut config = Config::default();
+    config.n_threads = Some(1);
+    config
+        .mount_options
+        .push(MountOption::FSName("pbkfs".into()));
     let (fs, stats) = OverlayFs::new(overlay.clone());
-    match fuser::spawn_mount2(fs, &mountpoint, &options) {
+    match fuser::spawn_mount(fs, &mountpoint, &config) {
         Ok(session) => Ok(MountHandle {
             mountpoint,
             session,
@@ -2341,8 +2376,8 @@ pub fn spawn_overlay<P: AsRef<Path>>(overlay: Overlay, mountpoint: P) -> Result<
         }),
         Err(e) if e.raw_os_error() == Some(libc::ENOSYS) => {
             let (fs_fallback, stats_fallback) = OverlayFs::new(overlay);
-            #[allow(deprecated)]
-            let session = fuser::spawn_mount(fs_fallback, &mountpoint, &[])?;
+            config.mount_options.clear();
+            let session = fuser::spawn_mount(fs_fallback, &mountpoint, &config)?;
             Ok(MountHandle {
                 mountpoint,
                 session,

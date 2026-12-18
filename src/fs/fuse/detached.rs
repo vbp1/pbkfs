@@ -67,7 +67,7 @@ impl OverlayFs {
         let Some(ino) = self.inodes.lock().unwrap().get(rel).copied() else {
             return Ok(None);
         };
-        if !self.open_counts.contains_key(&ino) {
+        if !self.open_counts.lock().unwrap().contains_key(&ino) {
             return Ok(None);
         }
         let (mut attr, from_diff) = self
@@ -92,13 +92,13 @@ impl OverlayFs {
         Ok(Some(Detached { attr, contents }))
     }
 
-    pub(super) fn retire(&mut self, rel: &Path, pinned: Option<Detached>) {
+    pub(super) fn retire(&self, rel: &Path, pinned: Option<Detached>) {
         if let Some(ino) = self.inodes.lock().unwrap().remove(rel) {
             self.paths.lock().unwrap().remove(&ino);
             self.pending_ops.remove(ino);
             self.reads.remove(ino);
             if let Some(old) = pinned {
-                self.detached.insert(ino, old);
+                self.detached.lock().unwrap().insert(ino, old);
             }
         }
     }

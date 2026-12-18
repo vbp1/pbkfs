@@ -95,7 +95,7 @@ pub fn daemonize() -> io::Result<()> {
     }
 
     // Redirect stdio to /dev/null.
-    let devnull = unsafe { libc::open(b"/dev/null\0".as_ptr() as *const _, libc::O_RDWR) };
+    let devnull = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDWR) };
     if devnull < 0 {
         return Err(io::Error::last_os_error());
     }

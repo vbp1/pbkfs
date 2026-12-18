@@ -2160,7 +2160,7 @@ impl Overlay {
 
         // A boundary page can be a patch relative to the old backup page. Read
         // it before changing the base and keep just this one page as FULL.
-        let partial = if tail != 0 && previous.map_or(true, |m| size < m.len) {
+        let partial = if tail != 0 && previous.is_none_or(|m| size < m.len) {
             let mut page = self.read_block_data(rel, blocks, previous)?;
             page[tail..].fill(0);
             Some(page)
@@ -2413,9 +2413,9 @@ impl Overlay {
             let path = &source.path;
             if source.has_pagemap {
                 let map = fs::read(path.with_extension("pagemap"))?;
-                if !map
+                if map
                     .get((block_idx / 8) as usize)
-                    .is_some_and(|byte| byte & (1 << (block_idx % 8)) != 0)
+                    .is_none_or(|byte| byte & (1 << (block_idx % 8)) == 0)
                 {
                     continue;
                 }
@@ -2724,7 +2724,7 @@ impl Overlay {
             let bs = self.inner.block_size.get() as u64;
             // Round up to full blocks to avoid truncating when full_size is not
             // an exact multiple of block size (should be exact for datafiles).
-            return Some((full + bs - 1) / bs);
+            return Some(full.div_ceil(bs));
         }
 
         None
@@ -3512,7 +3512,7 @@ impl Overlay {
         // *_fsm/_vm as regular files (is_datafile = 0) while the pathname alone
         // would otherwise be treated as a relation fork.
         self.top_layer_meta(rel)
-            .map_or(true, |meta| meta.is_datafile && meta.external_dir_num == 0)
+            .is_none_or(|meta| meta.is_datafile && meta.external_dir_num == 0)
     }
 
     /// Materialize a pg_probackup-style FULL data file into a plain PostgreSQL

@@ -15,7 +15,7 @@ pbkfs is a Rust FUSE filesystem that exposes a selected `pg_probackup` backup ch
 ## Tech stack
 - Language/runtime: Rust (stable, `rust-version = 1.80`).
 - CLI: `clap` v4 (derive).
-- FUSE: `fuser` v0.15 (`abi-7-22`).
+- FUSE: `fuser` v0.18 (one receive thread).
 - Logging/metrics: `tracing` + `tracing-subscriber` (text/json).
 - Data formats: `serde` + `serde_json` (binding, pid/stat payloads).
 - IDs: `uuid` v4.
