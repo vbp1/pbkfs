@@ -1,5 +1,6 @@
 //! Copy-on-write overlay helpers used by tests and FUSE adapter.
 
+mod block_index;
 pub(super) mod detached;
 mod header_map;
 #[cfg(test)]
@@ -9,6 +10,7 @@ mod locks;
 mod mapped_range;
 mod open_files;
 
+use block_index::BlockIndex;
 use header_map::HeaderMap;
 use locks::{LockLease, LockTable};
 use std::{
@@ -241,12 +243,6 @@ struct BlockIndexEntry {
     block: u32,
     offset: u64,
     compressed_size: i32,
-}
-
-#[derive(Debug)]
-struct BlockIndex {
-    entries: Vec<BlockIndexEntry>,
-    mapped: bool,
 }
 
 // Only readers of the same physical stream wait for its first index build.
@@ -879,10 +875,9 @@ impl Overlay {
             // inspect BackupPageHeader stream to find highest block.
             let stream_len = match self.pg_block_index(rel, &path) {
                 Err(err) if err.is::<MapError>() => return Err(err),
-                Ok(index) if !index.entries.is_empty() => index
-                    .entries
-                    .last()
-                    .map(|e| self.block_offset(e.block as u64 + 1)),
+                Ok(index) => index
+                    .last_block()
+                    .map(|block| self.block_offset(block as u64 + 1)),
                 _ => None,
             };
 
@@ -1625,20 +1620,11 @@ impl Overlay {
             return Ok(None);
         }
 
-        // Index is kept sorted by block, so use binary search instead of
-        // scanning the whole slice on every page read.
-        let target = match index
-            .entries
-            .binary_search_by_key(&(block_idx as u32), |e| e.block)
-            .ok()
-            .map(|i| &index.entries[i])
-        {
-            Some(v) => v,
-            None => return Ok(None),
+        let Some(target) = index.find(block_idx as u32) else {
+            return Ok(None);
         };
-
-        let result = self.read_indexed_page(rel, src, target, compression, index.mapped);
-        if index.mapped {
+        let result = self.read_indexed_page(rel, src, &target, compression, index.mapped());
+        if index.mapped() {
             return result.map_err(|source| {
                 MapError {
                     path: src.to_owned(),
@@ -3330,28 +3316,22 @@ impl Overlay {
         };
         let mut index = slot.0.lock();
         if let Some(idx) = &*index {
-            return Ok((!mapped_only || idx.mapped).then(|| Arc::clone(idx)));
+            return Ok((!mapped_only || idx.mapped()).then(|| Arc::clone(idx)));
         }
         let built = match self.mapped_index(rel, src).map_err(|source| MapError {
             path: src.to_owned(),
             source,
         })? {
-            Some(entries) => BlockIndex {
-                entries,
-                mapped: true,
-            },
+            Some(index) => index,
             None if mapped_only => return Ok(None),
-            None => BlockIndex {
-                entries: self.build_pg_block_index(rel, src)?,
-                mapped: false,
-            },
+            None => BlockIndex::Legacy(self.build_pg_block_index(rel, src)?),
         };
         let built = Arc::new(built);
         *index = Some(Arc::clone(&built));
         Ok(Some(built))
     }
 
-    fn mapped_index(&self, rel: &Path, src: &Path) -> Result<Option<Vec<BlockIndexEntry>>> {
+    fn mapped_index(&self, rel: &Path, src: &Path) -> Result<Option<BlockIndex>> {
         let Some(layer) = self
             .inner
             .layers

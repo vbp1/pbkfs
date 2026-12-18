@@ -164,36 +164,31 @@ impl Overlay {
             let Some(index) = self.index_for_read(rel, path, true)? else {
                 return Ok(false);
             };
-            let entries = &index.entries;
-            let start = entries.partition_point(|e| e.block < first as u32);
-            let stop = entries.partition_point(|e| e.block <= last as u32);
+            let range = index.positions(first as u32, last as u32);
             // Consecutive map entries are physically adjacent even if their
             // logical blocks aren't. Never decode a page shadowed by a newer one.
-            let slot = |e: &BlockIndexEntry| (e.block as u64 - first) as usize;
-            if entries[start..stop].iter().all(|e| filled[slot(e)]) {
-                continue;
-            }
+            let slot = |i| (index.entry(i).block as u64 - first) as usize;
             let map_error = |source| MapError {
                 path: path.clone(),
                 source,
             };
-            let mut cursor = start;
-            while cursor < stop {
-                if filled[slot(&entries[cursor])] {
+            let mut cursor = range.start;
+            while cursor < range.end {
+                if filled[slot(cursor)] {
                     cursor += 1;
                     continue;
                 }
                 let begin = cursor;
-                while cursor < stop && cursor - begin < MAX_RUN && !filled[slot(&entries[cursor])] {
+                while cursor < range.end && cursor - begin < MAX_RUN && !filled[slot(cursor)] {
                     cursor += 1;
                 }
-                let run = &entries[begin..cursor];
+                let run = (begin..cursor).map(|i| index.entry(i));
                 self.read_mapped_run(rel, path, layer.compression, run, offset, out)
                     .map_err(map_error)?;
-                for entry in run {
-                    filled[slot(entry)] = true;
+                for i in begin..cursor {
+                    filled[slot(i)] = true;
                 }
-                missing -= run.len();
+                missing -= cursor - begin;
             }
         }
         // As with single-page reads, missing blocks remain zero-filled.
@@ -205,12 +200,14 @@ impl Overlay {
         rel: &Path,
         path: &Path,
         compression: Option<CompressionAlgorithm>,
-        run: &[BlockIndexEntry],
+        run: impl DoubleEndedIterator<Item = BlockIndexEntry> + Clone,
         offset: u64,
         out: &mut [u8],
     ) -> Result<()> {
-        let start = run[0].offset - size_of::<BackupPageHeader>() as u64;
-        let last = &run[run.len() - 1];
+        let mut bounds = run.clone();
+        let first = bounds.next().expect("nonempty page run");
+        let start = first.offset - size_of::<BackupPageHeader>() as u64;
+        let last = bounds.next_back().unwrap_or(first);
         let end = last.offset + last.compressed_size as u64;
         let mut buf = vec![0; (end - start) as usize];
         self.inner.open_files.read_at(path, &mut buf, start)?;
@@ -218,7 +215,7 @@ impl Overlay {
             let pos = (entry.offset - start) as usize;
             let record =
                 &buf[pos - size_of::<BackupPageHeader>()..pos + entry.compressed_size as usize];
-            let page = self.decode_indexed_page(rel, entry, compression, true, record)?;
+            let page = self.decode_indexed_page(rel, &entry, compression, true, record)?;
             let block_offset = self.block_offset(entry.block as u64);
             let src = offset.saturating_sub(block_offset) as usize;
             let dst = block_offset.saturating_sub(offset) as usize;

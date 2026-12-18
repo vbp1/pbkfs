@@ -181,6 +181,7 @@ For block-level reads, the overlay walks layers from newest → oldest:
 - Datafile page streams are stored in a pg_probackup format (`BackupPageHeader {block, compressed_size} + page_bytes`):
   - Readers share an immutable block-to-offset index per physical file. The first reader builds it under a per-stream lock; other streams remain independent. Failed builds are not cached.
   - When `backup_content.control` declares a `page_header_map` slice, pbkfs reads only that slice. It validates zlib framing, CRC32C, block order, offsets, and the end-of-stream sentinel. Each requested page must match its on-disk header. The supported layout is the 24-byte little-endian `BackupPageHeader2` record.
+  - For a validated map with consecutive block numbers starting at zero, the index stores only 32-bit header positions and the final stream boundary. The block number is the array position; adjacent offsets determine payload length. Sparse maps and legacy streams keep explicit block numbers, payload lengths and 64-bit offsets.
   - Without map metadata, pbkfs indexes the page stream directly. A declared but missing or invalid map is a read error, not a reason to use plain bytes or an older layer.
   - Per-page compression is handled via the layer’s compression algorithm.
 - For unmapped FULL files with a page-stream format mismatch, pbkfs falls back to a plain block read.

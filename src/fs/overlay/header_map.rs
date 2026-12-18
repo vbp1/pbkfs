@@ -5,13 +5,13 @@ use anyhow::{ensure, Context};
 use flate2::{Decompress, FlushDecompress, Status};
 use serde_json::Value;
 
-use super::{BackupContentEntry, BlockIndexEntry};
+use super::{BackupContentEntry, BackupPageHeader, BlockIndex, BlockIndexEntry};
 use crate::Result;
 
 // LSN, block, position, checksum, and alignment padding. The final record
 // is a sentinel whose position is the end of the page stream.
 const RECORD: usize = 24;
-const HEADER: usize = 8;
+const HEADER: usize = std::mem::size_of::<BackupPageHeader>();
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct HeaderMap {
@@ -49,7 +49,7 @@ impl HeaderMap {
         src: &Path,
         block_size: usize,
         blocks: Option<u64>,
-    ) -> Result<Vec<BlockIndexEntry>> {
+    ) -> Result<BlockIndex> {
         // Bound allocations before trusting counts or decompressing catalog data.
         ensure!(
             (1..=1_048_576).contains(&self.count),
@@ -102,7 +102,7 @@ impl HeaderMap {
             pos(0) == 0 && pos(self.count) as u64 == src.metadata()?.len(),
             "wrong stream boundaries"
         );
-        let mut index = Vec::with_capacity(self.count);
+        let mut dense = true;
         for i in 0..self.count {
             let block = field(i, 8);
             ensure!(i == 0 || field(i - 1, 8) < block, "unordered block {block}");
@@ -114,12 +114,27 @@ impl HeaderMap {
                 pos(i + 1) > offset && pos(i + 1) - offset <= block_size,
                 "invalid page length at block {block}"
             );
-            index.push(BlockIndexEntry {
-                block,
-                offset: offset as u64,
-                compressed_size: (pos(i + 1) - offset) as i32,
-            });
+            dense &= block as usize == i;
         }
-        Ok(index)
+        // Retain the map's original u32 positions, including the sentinel.
+        if dense {
+            Ok(BlockIndex::Dense(
+                (0..=self.count).map(|i| field(i, 12)).collect(),
+            ))
+        } else {
+            Ok(BlockIndex::Sparse(
+                (0..self.count)
+                    .map(|i| BlockIndexEntry {
+                        block: field(i, 8),
+                        offset: (pos(i) + HEADER) as u64,
+                        compressed_size: (pos(i + 1) - pos(i) - HEADER) as i32,
+                    })
+                    .collect(),
+            ))
+        }
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/overlay_block_index_tests.rs"]
+mod tests;
