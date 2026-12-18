@@ -14,6 +14,11 @@ pbkfs is a Rust FUSE filesystem that mounts pg_probackup backups as a PostgreSQL
 - PostgreSQL 14–17 available for validation.
 
 ## Build & Validate
+
+The CLI uses mimalloc by default. To use the system allocator, build with
+`cargo build --release --no-default-features`. The `pbkfs` library does not
+set a global allocator.
+
 ```bash
 cargo fmt
 cargo clippy --all-targets --all-features
