@@ -2319,6 +2319,18 @@ mod header_map {
             .open(full.root.join(REL))?
             .write_all_at(&999u32.to_le_bytes(), 127 * 8200)?;
         let view = open()?;
+        // Both batches aligned, then each partial edge on its own.
+        for (offset, end) in [
+            (0, expected.len()),
+            (3, expected.len()),
+            (0, expected.len() - 6),
+        ] {
+            assert_eq!(
+                view.read_range(REL, offset, end - offset as usize)?
+                    .unwrap(),
+                &expected[offset as usize..end]
+            );
+        }
         assert_eq!(
             view.read_range(REL, 3, expected.len() - 9)?.unwrap(),
             &expected[3..expected.len() - 6]

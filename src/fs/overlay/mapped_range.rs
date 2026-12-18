@@ -54,15 +54,27 @@ impl Overlay {
             return Ok(None);
         }
         let bitmap = self.delta_bitmap(&patch)?;
-        // Compact patches require the entire base page even for an unaligned
-        // request. Bound temporary pages and slot snapshots to one batch.
+        // Decode whole batches directly into the result. Only a partial edge
+        // needs scratch space because patches require complete base pages.
+        let mut scratch = Vec::new();
         for start in (first..=last).step_by(MAX_RUN) {
             let count = MAX_RUN.min((last - start + 1) as usize);
             let pos = self.block_offset(start);
-            let mut batch = vec![0; count * PAGE_SIZE];
-            let mut filled = vec![false; count];
-            let patches = self.snapshot_deltas(rel, start, &bitmap, &mut batch, &mut filled)?;
-            if !self.fill_mapped(rel, layers, pos, &mut batch, &mut filled)? {
+            let src = offset.saturating_sub(pos) as usize;
+            let dst = pos.saturating_sub(offset) as usize;
+            let bytes = count * PAGE_SIZE;
+            let len = (bytes - src).min(out.len() - dst);
+            let batch = if len == bytes {
+                &mut out[dst..dst + len]
+            } else {
+                // Missing blocks must read as zeros, including on reuse.
+                scratch.clear();
+                scratch.resize(bytes, 0);
+                scratch.as_mut_slice()
+            };
+            let filled = &mut [false; MAX_RUN][..count];
+            let patches = self.snapshot_deltas(rel, start, &bitmap, batch, filled)?;
+            if !self.fill_mapped(rel, layers, pos, batch, filled)? {
                 return Ok(None);
             }
             for patch in patches {
@@ -77,10 +89,9 @@ impl Overlay {
                 )?;
                 page.copy_from_slice(&decoded);
             }
-            let src = offset.saturating_sub(pos) as usize;
-            let dst = pos.saturating_sub(offset) as usize;
-            let len = (batch.len() - src).min(out.len() - dst);
-            out[dst..dst + len].copy_from_slice(&batch[src..src + len]);
+            if len != bytes {
+                out[dst..dst + len].copy_from_slice(&scratch[src..src + len]);
+            }
         }
         Ok(Some(out))
     }
