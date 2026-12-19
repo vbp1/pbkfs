@@ -131,7 +131,10 @@ validation and upgrade rules.
   - Durability/perf: `--perf-unsafe` (skips fsync; leaves `.pbkfs-dirty` until unmount), `--no-wal` (WAL writes are virtual; diff dir becomes non-reusable).
   - Logging (background): `--log-file`, `--log-format text|json`, `--log-sink file|journald`, `--debug`.
   - Files created under the mount root (stored in diff layer and visible via FUSE): `.pbkfs/worker.pid`, `.pbkfs/stat` (and `.pbkfs/pbkfs.log` by default in background mode with `--log-sink file`).
-- `unmount`: `-D/--mnt-path` is required; `-d/--diff-dir` is a hint for broken mount endpoints; `--force` does SIGKILL + lazy detach if needed.
+- `unmount`: `-D/--mnt-path` is required; `-d/--diff-dir` is a hint for broken mount endpoints; after SIGTERM the CLI waits up to 30 seconds for the worker to exit.
+  - `--timeout SECONDS` sets a positive wait time. `--force` allows SIGKILL and lazy detach after the timeout if needed.
+  - `--wait` waits indefinitely for worker exit. Ctrl-C stops the CLI, not an unmount already in progress. It cannot be combined with `--timeout` or `--force`.
+  - Example: `pbkfs unmount -D /mnt/pbkfs-main --wait`. Stop PostgreSQL first: a busy mount may keep the worker running.
 - `cleanup`: wipes diff contents and clears lock/binding metadata; refuses to clean an active diff unless `--force` is set.
 - `stat`: signals the worker (SIGUSR1/SIGUSR2) and prints the refreshed `.pbkfs/stat`; `--format text|json`, `--counters-reset`.
 

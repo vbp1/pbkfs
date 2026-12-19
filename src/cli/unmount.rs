@@ -1,13 +1,19 @@
 //! Implementation of `pbkfs unmount` subcommand.
 
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    num::NonZeroU64,
+    path::{Path, PathBuf},
+    process::Command,
+    time::{Duration, Instant},
+};
 
 use clap::Args;
 
 use crate::binding::paths_match;
 use crate::{Error, Result};
-use std::path::Path;
-use std::process::Command;
+
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnmountFailureKind {
@@ -37,6 +43,14 @@ pub struct UnmountArgs {
     #[arg(short = 'd', long = "diff-dir")]
     pub diff_dir: Option<PathBuf>,
 
+    /// Wait indefinitely for the worker to exit after SIGTERM. Ctrl-C stops waiting.
+    #[arg(long, conflicts_with_all = ["timeout", "force"])]
+    pub wait: bool,
+
+    /// Seconds to wait for the worker after SIGTERM (default: 30).
+    #[arg(long, value_name = "SECONDS")]
+    pub timeout: Option<NonZeroU64>,
+
     /// Force unmount: SIGKILL + lazy detach if needed.
     #[arg(long = "force", default_value_t = false)]
     pub force: bool,
@@ -53,7 +67,18 @@ pub fn execute(args: UnmountArgs) -> Result<()> {
         .mnt_path
         .ok_or_else(|| Error::Cli("mnt_path is required".into()))?;
 
-    perform_unmount(&mnt_path, args.diff_dir.as_deref(), args.force)
+    let timeout = if args.wait {
+        if args.force || args.timeout.is_some() {
+            return Err(Error::Cli("--wait conflicts with --timeout and --force".into()).into());
+        }
+        None
+    } else {
+        Some(
+            args.timeout
+                .map_or(DEFAULT_TIMEOUT, |s| Duration::from_secs(s.get())),
+        )
+    };
+    unmount_with_timeout(&mnt_path, args.diff_dir.as_deref(), args.force, timeout)
 }
 
 /// Execute an OS-level unmount. Tries `fusermount -u` first, then `umount`.
@@ -118,6 +143,15 @@ pub fn system_unmount(mnt_path: &Path) -> Result<()> {
 
 /// Shared unmount flow used by CLI and in-process signal handler.
 pub fn perform_unmount(mnt_path: &Path, diff_dir_hint: Option<&Path>, force: bool) -> Result<()> {
+    unmount_with_timeout(mnt_path, diff_dir_hint, force, Some(DEFAULT_TIMEOUT))
+}
+
+fn unmount_with_timeout(
+    mnt_path: &Path,
+    diff_dir_hint: Option<&Path>,
+    force: bool,
+    timeout: Option<Duration>,
+) -> Result<()> {
     // Avoid pre-validating via `Path::exists/is_dir` because broken FUSE mountpoints may return
     // ENOTCONN ("Transport endpoint is not connected") on `stat(2)`. In that case, proceed to
     // best-effort unmount instead of failing fast.
@@ -202,18 +236,22 @@ pub fn perform_unmount(mnt_path: &Path, diff_dir_hint: Option<&Path>, force: boo
             // If signalling fails, fall back to system unmount.
             system_unmount_with_force(mnt_path, force)?;
         } else {
-            // Wait for process exit.
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-            while crate::cli::pid::pid_matches_record(&record)
-                && std::time::Instant::now() < deadline
-            {
-                std::thread::sleep(std::time::Duration::from_millis(100));
+            let start = Instant::now();
+            while crate::cli::pid::pid_matches_record(&record) {
+                let poll = Duration::from_millis(100);
+                let delay = timeout.map_or(poll, |limit| {
+                    limit.saturating_sub(start.elapsed()).min(poll)
+                });
+                if delay.is_zero() {
+                    break;
+                }
+                std::thread::sleep(delay);
             }
 
             if crate::cli::pid::pid_matches_record(&record) {
                 if !force {
                     return Err(Error::Cli(format!(
-                        "target is busy: {} (worker did not exit after SIGTERM; retry with --force)",
+                        "target is busy: {} (worker did not exit after SIGTERM; retry with --wait, a longer --timeout or --force)",
                         mnt_path.display()
                     ))
                     .into());

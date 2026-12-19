@@ -251,13 +251,61 @@ fn unmount_force_flag_and_busy_classification() -> pbkfs::Result<()> {
 }
 
 #[test]
-fn unmount_help_mentions_force_flag() -> pbkfs::Result<()> {
+fn unmount_wait_and_timeout_are_explicit() -> pbkfs::Result<()> {
+    for (options, wait, seconds, force) in [
+        (&[][..], false, None, false),
+        (&["--wait"], true, None, false),
+        (&["--timeout", "120"], false, Some(120), false),
+        (&["--timeout", "1", "--force"], false, Some(1), true),
+    ] {
+        let args = pbkfs::cli::parse_args(
+            ["pbkfs", "unmount", "-D", "/mnt"]
+                .into_iter()
+                .chain(options.iter().copied()),
+        )?;
+        let pbkfs::cli::Command::Unmount(u) = args.command else {
+            panic!("expected unmount");
+        };
+        assert_eq!(
+            (u.wait, u.timeout.map(|v| v.get()), u.force),
+            (wait, seconds, force)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn unmount_rejects_invalid_wait_options() {
+    for options in [
+        &["--wait", "--force"][..],
+        &["--wait", "--timeout", "1"],
+        &["--timeout", "0"],
+        &["--timeout", "-1"],
+        &["--timeout", "bad"],
+    ] {
+        assert!(
+            pbkfs::cli::clap_command()
+                .try_get_matches_from(
+                    ["pbkfs", "unmount", "-D", "/mnt"]
+                        .into_iter()
+                        .chain(options.iter().copied())
+                )
+                .is_err(),
+            "{options:?}"
+        );
+    }
+}
+
+#[test]
+fn unmount_help_mentions_wait_options() -> pbkfs::Result<()> {
     let mut cmd = pbkfs::cli::clap_command();
     let unmount = cmd
         .find_subcommand_mut("unmount")
         .expect("unmount subcommand exists");
     let help = unmount.render_long_help().to_string();
     assert!(help.contains("--force"));
+    assert!(help.contains("--wait"));
+    assert!(help.contains("--timeout"));
     Ok(())
 }
 
