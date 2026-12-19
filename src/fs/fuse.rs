@@ -31,7 +31,7 @@ use serde::Serialize;
 use tracing::{debug, error};
 
 use crate::fs::overlay::Overlay;
-use crate::fs::pending::PendingOps;
+use crate::fs::pending::{Mutation, PendingOps};
 use crate::Result;
 
 const TTL: Duration = Duration::from_secs(1);
@@ -264,8 +264,7 @@ enum FsTask {
         wal_state: Option<WalFileState>, // Some(state) for WAL under --no-wal
     },
     Write {
-        ino: u64,
-        seq: u64,
+        ticket: Mutation,
         overlay: Overlay,
         rel: PathBuf,
         offset: u64,
@@ -274,8 +273,7 @@ enum FsTask {
         _handle: Option<Arc<File>>, // reserved for future direct-diff writes
     },
     WalWrite {
-        ino: u64,
-        seq: u64,
+        ticket: Mutation,
         rel: PathBuf,
         offset: u64,
         len: usize,
@@ -285,8 +283,7 @@ enum FsTask {
         mode: u32,
     },
     Fsync {
-        ino: u64,
-        seq: u64,
+        ticket: Mutation,
         overlay: Overlay,
         rel: PathBuf,
         datasync: bool,
@@ -308,7 +305,7 @@ struct WalFileState {
 }
 
 impl FsTask {
-    fn run(self, metrics: &FsWorkerMetricsInner, pending_ops: &PendingOps) {
+    fn run(self, metrics: &FsWorkerMetricsInner) {
         let start = Instant::now();
         let mut ok = true;
 
@@ -420,8 +417,7 @@ impl FsTask {
                 }
             }
             FsTask::Write {
-                ino,
-                seq,
+                ticket,
                 overlay,
                 rel,
                 offset,
@@ -430,7 +426,7 @@ impl FsTask {
                 _handle: _,
             } => {
                 // Wait for all preceding writes to complete (FIFO order)
-                pending_ops.wait_for_preceding(ino, seq);
+                ticket.wait();
 
                 let start_off = offset;
                 if let Err(err) = overlay.write_at(&rel, start_off, &data) {
@@ -443,17 +439,15 @@ impl FsTask {
                         "fs_worker_write_overlay_failed"
                     );
                     reply.error(OverlayFs::err_from_anyhow(err));
-                    pending_ops.decrement(ino, seq);
+                    metrics.record_task(false, start.elapsed().as_micros() as u64);
                     return;
                 }
 
-                debug!(path = %rel.display(), ino, seq, "WRITE decrement");
+                debug!(path = %rel.display(), ino=ticket.ino, seq=ticket.seq, "WRITE decrement");
                 reply.written(data.len() as u32);
-                pending_ops.decrement(ino, seq);
             }
             FsTask::WalWrite {
-                ino,
-                seq,
+                ticket,
                 rel,
                 offset,
                 len,
@@ -462,7 +456,7 @@ impl FsTask {
                 base_len,
                 mode,
             } => {
-                pending_ops.wait_for_preceding(ino, seq);
+                ticket.wait();
 
                 {
                     let mut guard = wal_state.lock().unwrap();
@@ -478,27 +472,24 @@ impl FsTask {
                 }
 
                 reply.written(len as u32);
-                pending_ops.decrement(ino, seq);
             }
             FsTask::Fsync {
-                ino,
-                seq,
+                ticket,
                 overlay,
                 rel,
                 datasync,
                 reply,
             } => {
                 // Wait for all preceding operations to complete (FIFO order)
-                pending_ops.wait_for_preceding(ino, seq);
+                ticket.wait();
 
                 if let Err(err) = overlay.fsync_path(&rel, datasync) {
-                    error!(operation="fsync", path=%rel.display(), ino, seq, datasync, error=%format_args!("{err:#}"), "fs_worker_task_failed");
+                    error!(operation="fsync", path=%rel.display(), ino=ticket.ino, seq=ticket.seq, datasync, error=%format_args!("{err:#}"), "fs_worker_task_failed");
                     ok = false;
                     reply.error(OverlayFs::err_from_anyhow(err));
                 } else {
                     reply.ok();
                 }
-                pending_ops.decrement(ino, seq);
             }
         }
 
@@ -511,18 +502,21 @@ struct FsWorkerPool {
     tx: Sender<FsTask>,
     _rx: Receiver<FsTask>,
     metrics: Arc<FsWorkerMetricsInner>,
-    pending_ops: Arc<PendingOps>,
+}
+
+fn default_threads(cpus: usize) -> (usize, usize) {
+    (cpus.min(4), cpus.min(8))
 }
 
 impl FsWorkerPool {
-    fn new(pending_ops: Arc<PendingOps>) -> Self {
+    fn new() -> Self {
         let workers = std::env::var("PBKFS_FS_WORKERS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|v| *v > 0)
             .unwrap_or_else(|| {
                 std::thread::available_parallelism()
-                    .map(|n| n.get().max(2))
+                    .map(|n| default_threads(n.get()).1)
                     .unwrap_or(4)
             });
         let queue_capacity = std::env::var("PBKFS_FS_QUEUE")
@@ -538,13 +532,12 @@ impl FsWorkerPool {
         for idx in 0..workers {
             let worker_rx = shared_rx.clone();
             let metrics = metrics.clone();
-            let pending_ops = pending_ops.clone();
             std::thread::Builder::new()
                 .name(format!("pbkfs-fs-worker-{idx}"))
                 .spawn(move || {
                     for task in worker_rx {
                         let result = panic::catch_unwind(AssertUnwindSafe(|| {
-                            FsTask::run(task, &metrics, &pending_ops);
+                            FsTask::run(task, &metrics);
                         }));
                         metrics.decrement_queued();
                         if let Err(panic) = result {
@@ -564,7 +557,6 @@ impl FsWorkerPool {
             tx,
             _rx: rx,
             metrics,
-            pending_ops,
         }
     }
 
@@ -574,11 +566,11 @@ impl FsWorkerPool {
             Ok(()) => {}
             Err(TrySendError::Full(task)) => {
                 self.metrics.record_rejected();
-                FsTask::run(task, &self.metrics, &self.pending_ops);
+                FsTask::run(task, &self.metrics);
                 self.metrics.decrement_queued();
             }
             Err(TrySendError::Disconnected(task)) => {
-                FsTask::run(task, &self.metrics, &self.pending_ops);
+                FsTask::run(task, &self.metrics);
                 self.metrics.decrement_queued();
             }
         }
@@ -595,9 +587,13 @@ pub struct OverlayFs {
     next_fh: AtomicU64,
     open_counts: Mutex<HashMap<u64, usize>>,
     detached: Mutex<HashMap<u64, Detached>>,
+    // Shared admission pins names through publication. Handle tables and
+    // lookups have their own locks. Only namespace changes, first copy-up
+    // and operations that drain an inode require exclusive admission.
+    namespace: parking_lot::RwLock<()>,
     reads: Arc<PendingOps>,
     stats: MountStats,
-    pending_ops: Arc<PendingOps>,
+    pending_ops: PendingOps,
     worker_pool: FsWorkerPool,
     wal_state: Arc<Mutex<HashMap<PathBuf, WalFileState>>>,
 }
@@ -608,8 +604,8 @@ impl OverlayFs {
         let mut inodes = HashMap::new();
         paths.insert(1, PathBuf::from(""));
         inodes.insert(PathBuf::from(""), 1);
-        let pending_ops = Arc::new(PendingOps::new());
-        let worker_pool = FsWorkerPool::new(pending_ops.clone());
+        let pending_ops = PendingOps::new();
+        let worker_pool = FsWorkerPool::new();
         let stats = MountStats::new(worker_pool.metrics.clone());
         let no_wal = overlay.no_wal();
         let fs = Self {
@@ -622,6 +618,7 @@ impl OverlayFs {
             next_fh: AtomicU64::new(2),
             open_counts: Mutex::default(),
             detached: Mutex::default(),
+            namespace: parking_lot::RwLock::new(()),
             reads: Arc::new(PendingOps::new()),
             stats: stats.clone(),
             pending_ops,
@@ -647,8 +644,8 @@ impl OverlayFs {
     }
 
     fn move_inode(&self, from: &Path, to: &Path) {
-        let mut paths = self.paths.lock().unwrap();
         let mut inodes = self.inodes.lock().unwrap();
+        let mut paths = self.paths.lock().unwrap();
         if let Some(ino) = inodes.remove(from) {
             paths.insert(ino, to.to_path_buf());
             inodes.insert(to.to_path_buf(), ino);
@@ -769,6 +766,16 @@ impl OverlayFs {
         self.whiteout_rel(rel)
             .map(|w| self.overlay.diff_root().join(w).exists())
             .unwrap_or(false)
+    }
+
+    // The caller holds namespace.read() and has already handled detached files.
+    // A live relation was checked at open/create. Unlink and rename take the
+    // write lock and retire or move its inode before hiding the old name.
+    fn hidden_for_io(&self, ino: u64, rel: &Path, is_relation: bool) -> bool {
+        if is_relation && self.open_counts.lock().unwrap().contains_key(&ino) {
+            return false;
+        }
+        self.is_whiteouted(rel)
     }
 
     fn create_new_name(&self, rel: &Path) -> io::Result<()> {
@@ -1207,6 +1214,7 @@ impl OverlayFs {
 
 impl Filesystem for OverlayFs {
     fn lookup(&self, _req: &Request, INodeNo(parent): INodeNo, name: &OsStr, reply: ReplyEntry) {
+        let _namespace = self.namespace.read();
         let rel = match self.child_rel(parent, name) {
             Some(r) => r,
             None => {
@@ -1234,6 +1242,7 @@ impl Filesystem for OverlayFs {
         _fh: Option<FileHandle>,
         reply: ReplyAttr,
     ) {
+        let _namespace = self.namespace.read();
         if let Some(old) = self.detached.lock().unwrap().get(&ino) {
             reply.attr(&Duration::ZERO, &old.attr);
             return;
@@ -1256,15 +1265,34 @@ impl Filesystem for OverlayFs {
         _req: &Request,
         INodeNo(ino): INodeNo,
         OpenFlags(flags): OpenFlags,
+        _kill_suid_gid: bool,
         reply: ReplyOpen,
     ) {
-        let rel = match self.rel_for(ino) {
-            Some(r) => r,
-            None => {
+        let write_intent = (flags & libc::O_ACCMODE) != libc::O_RDONLY
+            || (flags & (libc::O_TRUNC | libc::O_CREAT)) != 0;
+        let shared = self.namespace.read();
+        let Some(mut rel) = self.rel_for(ino) else {
+            reply.error(Errno::ENOENT);
+            return;
+        };
+        // Copy-up must not expose an incomplete file to a concurrent open.
+        // Re-resolve the inode after releasing shared admission: it may have
+        // been renamed or unlinked while waiting for exclusive access.
+        let _exclusive;
+        let virtual_wal = self.no_wal && Self::is_pg_wal_child(&rel);
+        if write_intent
+            && !self.overlay.is_pg_datafile(&rel)
+            && !virtual_wal
+            && !self.overlay.diff_root().join(&rel).exists()
+        {
+            drop(shared);
+            _exclusive = self.namespace.write();
+            let Some(current) = self.rel_for(ino) else {
                 reply.error(Errno::ENOENT);
                 return;
-            }
-        };
+            };
+            rel = current;
+        }
         if self.stat_path(&rel).is_none() {
             reply.error(Errno::ENOENT);
             return;
@@ -1278,9 +1306,6 @@ impl Filesystem for OverlayFs {
         let mut file = None;
         let mut from_diff = false;
         let is_wal = self.no_wal && Self::is_pg_wal_child(&rel);
-        let write_intent = (flags & libc::O_ACCMODE) != libc::O_RDONLY
-            || (flags & libc::O_TRUNC) != 0
-            || (flags & libc::O_CREAT) != 0;
 
         if is_wal {
             // Virtual WAL: never copy up or open backing handles.
@@ -1338,6 +1363,7 @@ impl Filesystem for OverlayFs {
         _lock_owner: Option<LockOwner>,
         reply: ReplyData,
     ) {
+        let _namespace = self.namespace.read();
         if let Some(old) = self.detached.lock().unwrap().get_mut(&ino) {
             match old.read(&self.overlay, offset, size) {
                 Ok(bytes) => reply.data(&bytes),
@@ -1352,7 +1378,8 @@ impl Filesystem for OverlayFs {
                 return;
             }
         };
-        if self.is_whiteouted(&rel) {
+        let is_datafile = self.overlay.is_pg_datafile(&rel);
+        if self.hidden_for_io(ino, &rel, is_datafile) {
             reply.error(Errno::ENOENT);
             return;
         }
@@ -1362,7 +1389,6 @@ impl Filesystem for OverlayFs {
 
         let off = offset;
         let is_wal = self.no_wal && Self::is_pg_wal_child(&rel);
-        let is_datafile = self.overlay.is_pg_datafile(&rel);
         let bypassed_by_design = is_datafile || is_wal;
         let handle = if bypassed_by_design {
             None
@@ -1418,6 +1444,7 @@ impl Filesystem for OverlayFs {
         _lock_owner: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
+        let _namespace = self.namespace.read();
         if let Some(old) = self.detached.lock().unwrap().get_mut(&ino) {
             match old.write(&self.overlay, offset, data) {
                 Ok(()) => reply.written(data.len() as u32),
@@ -1432,7 +1459,8 @@ impl Filesystem for OverlayFs {
                 return;
             }
         };
-        if self.is_whiteouted(&rel) {
+        let is_datafile = self.overlay.is_pg_datafile(&rel);
+        if self.hidden_for_io(ino, &rel, is_datafile) {
             reply.error(Errno::ENOENT);
             return;
         }
@@ -1442,7 +1470,7 @@ impl Filesystem for OverlayFs {
         // For pg datafiles we skip upfront copy-up: delta slots are written via Overlay::write_at.
         // For other files we keep the existing fast path with an already opened diff file.
         let mut handle_arc: Option<Arc<File>> = None;
-        if !self.overlay.is_pg_datafile(&rel) && !is_wal {
+        if !is_datafile && !is_wal {
             let mut handles = self.handles.lock().unwrap();
             if let Some(entry) = handles.get_mut(&fh) {
                 if entry.file.is_none() || !entry.from_diff {
@@ -1473,40 +1501,19 @@ impl Filesystem for OverlayFs {
             self.invalidate_path_caches(&rel);
         }
 
-        if is_wal {
-            let seq = self.pending_ops.increment(ino);
-            let base_len = self.wal_backing_len(&rel);
-            let mode = self.wal_default_mode(&rel);
-            let task = FsTask::WalWrite {
-                ino,
-                seq,
-                rel,
-                offset,
-                len: data.len(),
-                reply,
-                wal_state: self.wal_state.clone(),
-                base_len,
-                mode,
+        self.pending_ops.publish(ino, |ticket| {
+            let task = if is_wal {
+                let base_len = self.wal_backing_len(&rel);
+                let mode = self.wal_default_mode(&rel);
+                FsTask::WalWrite { ticket, rel, offset, len: data.len(), reply,
+                    wal_state: self.wal_state.clone(), base_len, mode }
+            } else {
+                debug!(path = %rel.display(), ino, seq=ticket.seq, offset, len = data.len(), "WRITE increment");
+                FsTask::Write { ticket, overlay:self.overlay.clone(), rel, offset,
+                    data: data.to_vec(), reply, _handle: handle_arc }
             };
             self.worker_pool.submit(task);
-            return;
-        }
-
-        // Get sequence number BEFORE submitting to worker pool
-        let seq = self.pending_ops.increment(ino);
-        debug!(path = %rel.display(), ino, seq, offset, len = data.len(), "WRITE increment");
-
-        let task = FsTask::Write {
-            ino,
-            seq,
-            overlay: self.overlay.clone(),
-            rel,
-            offset,
-            data: data.to_vec(),
-            reply,
-            _handle: handle_arc,
-        };
-        self.worker_pool.submit(task);
+        });
     }
 
     fn release(
@@ -1519,6 +1526,7 @@ impl Filesystem for OverlayFs {
         _flush: bool,
         reply: ReplyEmpty,
     ) {
+        let _namespace = self.namespace.read();
         self.remove_handle(ino, fh);
         reply.ok();
     }
@@ -1531,6 +1539,7 @@ impl Filesystem for OverlayFs {
         offset: u64,
         mut reply: ReplyDirectory,
     ) {
+        let _namespace = self.namespace.read();
         let rel = match self.rel_for(ino) {
             Some(p) => p,
             None => {
@@ -1584,6 +1593,7 @@ impl Filesystem for OverlayFs {
         offset: u64,
         mut reply: ReplyDirectoryPlus,
     ) {
+        let _namespace = self.namespace.read();
         let rel = match self.rel_for(ino) {
             Some(p) => p,
             None => {
@@ -1631,8 +1641,11 @@ impl Filesystem for OverlayFs {
         mode: u32,
         _umask: u32,
         _flags: i32,
+        _kill_suid_gid: bool,
+        _owner: fuser::Owner,
         reply: ReplyCreate,
     ) {
+        let _namespace = self.namespace.write();
         let rel = match self.child_rel(parent, name) {
             Some(r) => r,
             None => {
@@ -1716,8 +1729,10 @@ impl Filesystem for OverlayFs {
         mode: u32,
         _umask: u32,
         _rdev: u32,
+        _owner: fuser::Owner,
         reply: ReplyEntry,
     ) {
+        let _namespace = self.namespace.write();
         // Only regular files are supported for now.
         let file_type = mode & libc::S_IFMT;
         if !(file_type == 0 || file_type == libc::S_IFREG) {
@@ -1775,8 +1790,10 @@ impl Filesystem for OverlayFs {
         name: &OsStr,
         mode: u32,
         _umask: u32,
+        _owner: fuser::Owner,
         reply: ReplyEntry,
     ) {
+        let _namespace = self.namespace.write();
         let rel = match self.child_rel(parent, name) {
             Some(r) => r,
             None => {
@@ -1813,6 +1830,7 @@ impl Filesystem for OverlayFs {
     }
 
     fn unlink(&self, _req: &Request, INodeNo(parent): INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        let _namespace = self.namespace.write();
         let rel = match self.child_rel(parent, name) {
             Some(r) => r,
             None => {
@@ -1897,6 +1915,7 @@ impl Filesystem for OverlayFs {
     }
 
     fn rmdir(&self, _req: &Request, INodeNo(parent): INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        let _namespace = self.namespace.write();
         let rel = match self.child_rel(parent, name) {
             Some(r) => r,
             None => {
@@ -1953,8 +1972,10 @@ impl Filesystem for OverlayFs {
         INodeNo(newparent): INodeNo,
         newname: &OsStr,
         _flags: RenameFlags,
+        _owner: Option<fuser::Owner>,
         reply: ReplyEmpty,
     ) {
+        let _namespace = self.namespace.write();
         let src_rel = match self.child_rel(parent, name) {
             Some(r) => r,
             None => {
@@ -2127,8 +2148,10 @@ impl Filesystem for OverlayFs {
         _chgtime: Option<std::time::SystemTime>,
         _bkuptime: Option<std::time::SystemTime>,
         _flags: Option<BsdFileFlags>,
+        _kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
+        let _namespace = self.namespace.write();
         if let Some(old) = self.detached.lock().unwrap().get_mut(&ino) {
             match old.setattr(&self.overlay, size, mode) {
                 Ok(()) => reply.attr(&Duration::ZERO, &old.attr),
@@ -2242,6 +2265,7 @@ impl Filesystem for OverlayFs {
         _lock_owner: LockOwner,
         reply: ReplyEmpty,
     ) {
+        let _namespace = self.namespace.read();
         if !self.detached.lock().unwrap().contains_key(&ino) && self.rel_for(ino).is_none() {
             reply.error(Errno::ENOENT);
             return;
@@ -2257,6 +2281,7 @@ impl Filesystem for OverlayFs {
         datasync: bool,
         reply: ReplyEmpty,
     ) {
+        let _namespace = self.namespace.read();
         if let Some(old) = self.detached.lock().unwrap().get_mut(&ino) {
             match old.sync(datasync) {
                 Ok(()) => reply.ok(),
@@ -2276,26 +2301,20 @@ impl Filesystem for OverlayFs {
             return;
         }
 
-        if self.no_wal && Self::is_pg_wal_child(&rel) {
-            let seq = self.pending_ops.increment(ino);
-            self.pending_ops.wait_for_preceding(ino, seq);
-            reply.ok();
-            self.pending_ops.decrement(ino, seq);
-            return;
-        }
-
-        // Get sequence number BEFORE submitting to worker pool
-        let seq = self.pending_ops.increment(ino);
-
-        let task = FsTask::Fsync {
-            ino,
-            seq,
-            overlay: self.overlay.clone(),
-            rel,
-            datasync,
-            reply,
-        };
-        self.worker_pool.submit(task);
+        self.pending_ops.publish(ino, |ticket| {
+            if self.no_wal && Self::is_pg_wal_child(&rel) {
+                ticket.wait();
+                reply.ok();
+                return;
+            }
+            self.worker_pool.submit(FsTask::Fsync {
+                ticket,
+                overlay: self.overlay.clone(),
+                rel,
+                datasync,
+                reply,
+            });
+        });
     }
 
     fn fallocate(
@@ -2308,6 +2327,7 @@ impl Filesystem for OverlayFs {
         _mode: i32,
         reply: ReplyEmpty,
     ) {
+        let _namespace = self.namespace.write();
         if self.detached.lock().unwrap().contains_key(&ino) {
             reply.ok();
             return;
@@ -2375,7 +2395,14 @@ impl MountHandle {
 pub fn spawn_overlay<P: AsRef<Path>>(overlay: Overlay, mountpoint: P) -> Result<MountHandle> {
     let mountpoint = mountpoint.as_ref().to_string_lossy().to_string();
     let mut config = Config::default();
-    config.n_threads = Some(1);
+    config.n_threads = Some(match std::env::var("PBKFS_FUSE_RECEIVERS") {
+        Ok(v) => v.parse::<std::num::NonZeroUsize>()?.get(),
+        Err(std::env::VarError::NotPresent) => {
+            default_threads(std::thread::available_parallelism()?.get()).0
+        }
+        Err(err) => return Err(err.into()),
+    });
+    config.clone_fd = false;
     config
         .mount_options
         .push(MountOption::FSName("pbkfs".into()));
@@ -2397,5 +2424,19 @@ pub fn spawn_overlay<P: AsRef<Path>>(overlay: Overlay, mountpoint: P) -> Result<
             })
         }
         Err(e) => Err(e.into()),
+    }
+}
+
+#[test]
+fn automatic_threads_respect_cpu_and_pool_limits() {
+    for (cpus, expected) in [
+        (1, (1, 1)),
+        (2, (2, 2)),
+        (4, (4, 4)),
+        (6, (4, 6)),
+        (8, (4, 8)),
+        (72, (4, 8)),
+    ] {
+        assert_eq!(default_threads(cpus), expected);
     }
 }

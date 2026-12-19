@@ -1,33 +1,72 @@
-//! Per-inode operation ordering for synchronization between
-//! asynchronous (worker pool) and synchronous (main thread) FUSE operations.
-//!
-//! This module implements a sequence-based barrier mechanism that ensures
-//! operations execute in FIFO order: a READ that arrives after WRITE1 but
-//! before WRITE2 will see WRITE1's data but not wait for WRITE2.
+//! Per-inode registration order for concurrent FUSE handlers. A barrier waits
+//! for earlier registrations only; the kernel may dispatch overlapping calls
+//! to different receivers in either order.
 
 use dashmap::DashMap;
 use parking_lot::{Condvar, Mutex};
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-/// Per-inode synchronization state with sequence tracking.
+struct Registrations {
+    next_seq: u64,
+    in_flight: BTreeSet<u64>,
+}
+
 struct InodeState {
-    /// Global sequence counter for this inode.
-    next_seq: AtomicU64,
-    /// Set of in-flight operation sequence numbers.
-    in_flight: Mutex<BTreeSet<u64>>,
-    /// Condvar for notification when operations complete.
+    // Never publish a new sequence number before its entry is visible.
+    // Only receivers take publish. Workers must be able to finish while a
+    // receiver handles a full queue inline.
+    publish: Mutex<()>,
+    registered: Mutex<Registrations>,
     condvar: Condvar,
 }
 
 impl Default for InodeState {
     fn default() -> Self {
         Self {
-            next_seq: AtomicU64::new(1),
-            in_flight: Mutex::new(BTreeSet::new()),
+            publish: Mutex::new(()),
+            registered: Mutex::new(Registrations {
+                next_seq: 1,
+                in_flight: BTreeSet::new(),
+            }),
             condvar: Condvar::new(),
         }
+    }
+}
+
+impl InodeState {
+    fn register(&self) -> u64 {
+        let mut active = self.registered.lock();
+        let seq = active.next_seq;
+        active.next_seq += 1;
+        active.in_flight.insert(seq);
+        seq
+    }
+    fn finish(&self, seq: u64) {
+        self.registered.lock().in_flight.remove(&seq);
+        self.condvar.notify_all();
+    }
+    fn wait(&self, mut active: parking_lot::MutexGuard<'_, Registrations>, seq: u64) {
+        while active.in_flight.first().is_some_and(|&n| n < seq) {
+            self.condvar.wait(&mut active);
+        }
+    }
+}
+
+/// Release the registration on every exit, including a worker panic.
+pub(crate) struct Mutation {
+    state: Arc<InodeState>,
+    pub(crate) ino: u64,
+    pub(crate) seq: u64,
+}
+impl Mutation {
+    pub(crate) fn wait(&self) {
+        self.state.wait(self.state.registered.lock(), self.seq);
+    }
+}
+impl Drop for Mutation {
+    fn drop(&mut self) {
+        self.state.finish(self.seq);
     }
 }
 
@@ -56,63 +95,42 @@ impl PendingOps {
             .clone()
     }
 
-    /// Start a mutating operation: get sequence number and mark as in-flight.
-    /// Call before submitting to worker pool. Returns sequence number for decrement.
-    pub fn increment(&self, ino: u64) -> u64 {
+    /// Keep registration and submission ordered for the same inode. Otherwise
+    /// all workers could wait for an earlier task not yet put on the queue.
+    pub(crate) fn publish(&self, ino: u64, submit: impl FnOnce(Mutation)) {
         let state = self.get_state(ino);
-        let seq = state.next_seq.fetch_add(1, Ordering::SeqCst);
-        state.in_flight.lock().insert(seq);
-        seq
+        let _publish = state.publish.lock();
+        let ticket = Mutation {
+            seq: state.register(),
+            ino,
+            state: state.clone(),
+        };
+        submit(ticket);
     }
 
-    /// Complete a mutating operation: remove from in-flight and notify waiters.
-    /// Call after operation completes in worker.
+    pub fn increment(&self, ino: u64) -> u64 {
+        self.get_state(ino).register()
+    }
+
     pub fn decrement(&self, ino: u64, seq: u64) {
         if let Some(state) = self.inodes.get(&ino) {
-            let mut in_flight = state.in_flight.lock();
-            in_flight.remove(&seq);
-            // Notify all waiters - they will check if their barrier is satisfied
-            state.condvar.notify_all();
+            state.finish(seq);
         }
     }
 
-    /// Wait for all operations with sequence < barrier_seq to complete.
-    /// Call before barrier operations (open, read, getattr).
-    /// Returns the barrier sequence number.
     pub fn wait_barrier(&self, ino: u64) -> u64 {
         let state = self.get_state(ino);
-
-        // Get current sequence as our barrier point - we wait for all ops < this
-        let barrier_seq = state.next_seq.load(Ordering::SeqCst);
-
-        let mut in_flight = state.in_flight.lock();
-        loop {
-            // Check if any in-flight operation has seq < barrier_seq
-            let has_preceding = in_flight.iter().any(|&seq| seq < barrier_seq);
-            if !has_preceding {
-                break;
-            }
-            // Wait for notification
-            state.condvar.wait(&mut in_flight);
-        }
-
-        barrier_seq
+        let active = state.registered.lock();
+        let barrier = active.next_seq;
+        state.wait(active, barrier);
+        barrier
     }
 
-    /// Wait for all operations with sequence < my_seq to complete.
-    /// Call in worker before executing a mutating operation to ensure FIFO order.
-    pub fn wait_for_preceding(&self, ino: u64, my_seq: u64) {
-        if let Some(state) = self.inodes.get(&ino) {
-            let mut in_flight = state.in_flight.lock();
-            loop {
-                // Check if any in-flight operation has seq < my_seq
-                let has_preceding = in_flight.iter().any(|&seq| seq < my_seq);
-                if !has_preceding {
-                    break;
-                }
-                // Wait for notification
-                state.condvar.wait(&mut in_flight);
-            }
+    pub fn wait_for_preceding(&self, ino: u64, seq: u64) {
+        // Do not wait with a DashMap shard locked: other receivers may need it.
+        let state = self.inodes.get(&ino).map(|v| v.clone());
+        if let Some(state) = state {
+            state.wait(state.registered.lock(), seq);
         }
     }
 
@@ -121,7 +139,7 @@ impl PendingOps {
     pub fn has_pending(&self, ino: u64) -> bool {
         self.inodes
             .get(&ino)
-            .map(|s| !s.in_flight.lock().is_empty())
+            .map(|s| !s.registered.lock().in_flight.is_empty())
             .unwrap_or(false)
     }
 
@@ -143,6 +161,46 @@ mod tests {
     use std::sync::Arc;
     use std::thread;
     use std::time::Duration;
+
+    #[test]
+    fn publication_cannot_overtake_an_unqueued_write() {
+        let ops = PendingOps::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::scope(|scope| {
+            let (ready, started) = std::sync::mpsc::channel();
+            ops.publish(42, |first| {
+                let notify = tx.clone();
+                let ops = &ops;
+                scope.spawn(move || {
+                    ready.send(()).unwrap();
+                    ops.publish(42, |second| notify.send(second).unwrap());
+                });
+                started.recv().unwrap();
+                assert!(first.state.publish.try_lock().is_none());
+                ops.publish(43, |other| other.wait());
+                tx.send(first).unwrap();
+            });
+        });
+        let first = rx.recv().unwrap();
+        let second = rx.recv().unwrap();
+        assert_eq!((first.seq, second.seq), (1, 2));
+        first.wait();
+        drop(first);
+        second.wait();
+        drop(second);
+        assert!(!ops.has_pending(42));
+    }
+
+    #[test]
+    fn abandoned_mutation_does_not_block_barriers() {
+        let ops = PendingOps::new();
+        ops.publish(42, |ticket| {
+            assert!(ops.has_pending(42));
+            drop(ticket);
+        });
+        assert!(!ops.has_pending(42));
+        assert_eq!(ops.wait_barrier(42), 2);
+    }
 
     #[test]
     fn test_increment_decrement() {

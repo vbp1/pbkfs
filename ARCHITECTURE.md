@@ -13,9 +13,9 @@ pbkfs is a Rust FUSE filesystem that exposes a selected `pg_probackup` backup ch
 - Acting as a general purpose overlay filesystem (pbkfs is tuned to PostgreSQL + pg_probackup layouts).
 
 ## Tech stack
-- Language/runtime: Rust (stable, `rust-version = 1.80`).
+- Language/runtime: Rust (stable, `rust-version = 1.85.1`).
 - CLI: `clap` v4 (derive).
-- FUSE: `fuser` v0.18 (one receive thread).
+- FUSE: `fuser` v0.20 (multiple receivers sharing one FUSE descriptor).
 - Logging/metrics: `tracing` + `tracing-subscriber` (text/json).
 - Data formats: `serde` + `serde_json` (binding, pid/stat payloads).
 - IDs: `uuid` v4.
@@ -204,9 +204,15 @@ size of a file in a pg_probackup backup.
 
 ## Write path (how writes work)
 ### Worker model and ordering
-FUSE operations are executed by a small internal worker pool. For each inode, write/fsync tasks are ordered (FIFO) so that:
-- reads wait for preceding writes when necessary,
-- fsync observes all preceding writes.
+FUSE receivers share a bounded worker queue. The default receiver and worker
+counts are the available CPU count capped at four and eight respectively.
+For each inode, receivers serialize registration and submission of writes and
+syncs. Sequence allocation and registration happen under the same lock. A
+barrier waits for earlier registrations, not later ones; concurrent requests
+can reach the receivers in either order. Workers release registrations on exit.
+
+Open relation handles follow inode identity, so reads and writes through them
+do not repeat the whiteout lookup. Path lookups still check whiteouts.
 
 ### Open files and name reuse
 Before unlink or replacement by rename, the dispatcher drains outstanding reads,

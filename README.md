@@ -31,6 +31,13 @@ pbkfs supports two mount modes:
 - **Background (default):** `pbkfs mount` forks a worker and returns after it starts. Use `--wait`/`--timeout` to wait for mount completion.
 - **Console:** add `--console` to keep the mount in the foreground (useful for interactive debugging).
 
+**Thread settings:** By default a mount uses up to four FUSE receivers and
+up to eight workers. Each pool is limited independently by the number of CPUs
+available to the process. To override the defaults, set `PBKFS_FUSE_RECEIVERS`
+and/or `PBKFS_FS_WORKERS` to positive integers before mounting. Set
+`PBKFS_FUSE_RECEIVERS=1` for single-threaded request reception. The shared
+queue holds 32 tasks per worker unless `PBKFS_FS_QUEUE` sets its total capacity.
+
 **Initial mount (requires instance and backup id when `pbk_diff` has no binding yet):**
 ```bash
 pbkfs mount \

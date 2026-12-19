@@ -84,6 +84,11 @@ fn exercise(rel: &str, replacement: &str, rename: bool, backed: bool) -> pbkfs::
     new.sync_all()?;
     if rename {
         fs::rename(&tmp, &path)?;
+        // Reusing the source name must not redirect I/O on the moved handle.
+        let reused = create(&tmp)?;
+        reused.write_all_at(&[9; 8192], 0)?;
+        reused.sync_all()?;
+        assert_ne!(reused.metadata()?.ino(), new.metadata()?.ino());
     }
     if backed {
         let mut inherited = [0; 8192];
@@ -124,7 +129,11 @@ fn exercise(rel: &str, replacement: &str, rename: bool, backed: bool) -> pbkfs::
     mounted.unmount();
     let remounted = mount()?;
     let result = fs::read(&path)?;
+    let reused = if rename { Some(fs::read(&tmp)?) } else { None };
     remounted.unmount();
+    if let Some(bytes) = reused {
+        assert_eq!(bytes, [9; 8192]);
+    }
     anyhow::ensure!(
         result == expected,
         "{rel} replacement changed: len={} old_ino={old_ino} new_ino={new_ino}",
