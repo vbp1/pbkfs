@@ -80,3 +80,70 @@ fn legacy_offsets_are_not_narrowed_to_map_width() {
     assert_eq!(index.find(0).unwrap().offset, offset);
     assert_eq!(BlockIndex::Legacy(vec![]).last_block(), None);
 }
+
+#[test]
+fn mapped_lz4_validates_decoded_length_and_keeps_partial_edges() -> crate::Result<()> {
+    use crate::backup::metadata::{BackupMode, CompressionAlgorithm};
+    use crate::fs::overlay::{Layer, Overlay};
+    let dir = tempdir()?;
+    let root = dir.path().join("database");
+    let rel = "base/1/12345";
+    fs::create_dir_all(root.join("base/1"))?;
+    let mut stream = Vec::new();
+    let mut raw = Vec::new();
+    let page = vec![67; 8192];
+    for (block, data) in [
+        lz4_flex::block::compress(&page),
+        vec![68; 8192],
+        lz4_flex::block::compress(&page[..8191]),
+        Vec::new(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = if data.is_empty() { 0 } else { block as u32 };
+        raw.extend([0; 8]);
+        raw.extend(id.to_le_bytes());
+        raw.extend((stream.len() as u32).to_le_bytes());
+        raw.extend([0; 8]);
+        if !data.is_empty() {
+            stream.extend(id.to_le_bytes());
+            stream.extend((data.len() as i32).to_le_bytes());
+            stream.extend(data);
+        }
+    }
+    fs::write(root.join(rel), stream)?;
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+    encoder.write_all(&raw)?;
+    let map = encoder.finish()?;
+    fs::write(dir.path().join("page_header_map"), &map)?;
+    let meta = serde_json::json!({"path":rel,"is_datafile":"1","n_blocks":"3","n_headers":"3","hdr_off":"0","hdr_size":map.len().to_string(),"hdr_crc":crate::fs::crc32c(&raw).to_string()});
+    fs::write(dir.path().join("backup_content.control"), meta.to_string())?;
+    let view = Overlay::new_with_layers(
+        dir.path(),
+        dir.path().join("diff"),
+        vec![Layer {
+            root,
+            compression: Some(CompressionAlgorithm::Lz4),
+            incremental: false,
+            backup_mode: BackupMode::Full,
+        }],
+    )?;
+    let expected = [page, vec![68; 8192]].concat();
+    assert_eq!(view.read_range(rel, 0, 16384)?.unwrap(), expected);
+    assert_eq!(view.read_range(rel, 3, 16380)?.unwrap(), expected[3..16383]);
+    let err = view.read_range(rel, 16384, 8192).unwrap_err();
+    assert!(
+        matches!(
+            err.root_cause().downcast_ref::<crate::Error>(),
+            Some(crate::Error::InvalidIncrementalPageSize {
+                block: 2,
+                expected: 8192,
+                actual: 8191,
+                ..
+            })
+        ),
+        "{err:#}"
+    );
+    Ok(())
+}

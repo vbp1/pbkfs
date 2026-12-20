@@ -2358,6 +2358,25 @@ mod header_map {
     }
 
     #[test]
+    fn mapped_patch_rejects_truncated_tail_after_valid_change() -> pbkfs::Result<()> {
+        let dir = tempdir()?;
+        let layer = layer(&dir.path().join("full"), FULL, FULL_CRC, false)?;
+        let view = Overlay::new_with_layers(dir.path(), dir.path().join("diff"), vec![layer])?;
+        view.write_at(REL, 0, b"X")?;
+        let (patch, _) = view.delta_paths(Path::new(REL));
+        let file = open_patch(&patch)?;
+        write_patch_slot(&file, 0, &[0, b'Y', 255])?;
+        let err = view.read_range(REL, 0, 2 * BLCKSZ).unwrap_err();
+        assert!(
+            matches!(err.downcast_ref::<pbkfs::Error>(),Some(pbkfs::Error::CorruptedPatch{reason}) if reason=="truncated long delta"),
+            "{err:#}"
+        );
+        write_patch_slot(&file, 0, &[1, b'Z'])?;
+        assert_eq!(view.read_range(REL, 0, 3)?.unwrap(), b"AZA");
+        Ok(())
+    }
+
+    #[test]
     fn mapped_range_reads_backup_after_reverting_the_last_patch() -> pbkfs::Result<()> {
         let dir = tempdir()?;
         let full = layer(dir.path(), FULL, FULL_CRC, false)?;
@@ -2368,6 +2387,28 @@ mod header_map {
             view.read_range(REL, BLCKSZ as u64 - 1, 2)?,
             Some(b"AB".to_vec())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn mapped_full_rejects_short_reads_and_zeroes_missing_pages() -> pbkfs::Result<()> {
+        let dir = tempdir()?;
+        let layer = layer(&dir.path().join("full"), FULL, FULL_CRC, false)?;
+        let view = Overlay::new_with_layers(dir.path(), dir.path().join("diff"), vec![layer])?;
+        let page = delta_fixture::dense_page(33);
+        view.write_at(REL, 0, &page)?;
+        let (_, full) = view.delta_paths(Path::new(REL));
+        let file = open_full(&full)?;
+        assert_eq!(view.read_range(REL, 0, BLCKSZ)?.unwrap(), page);
+        let offset = pbkfs::fs::delta::FULL_HEADER_SIZE;
+        file.set_len(offset + BLCKSZ as u64 - 1)?;
+        let err = view.read_range(REL, 0, BLCKSZ).unwrap_err();
+        assert!(
+            matches!(err.downcast_ref::<pbkfs::Error>(),Some(pbkfs::Error::InvalidFullFile{reason}) if reason=="short page"),
+            "{err:#}"
+        );
+        file.set_len(offset)?;
+        assert_eq!(view.read_range(REL, 0, BLCKSZ)?.unwrap(), [0; BLCKSZ]);
         Ok(())
     }
 

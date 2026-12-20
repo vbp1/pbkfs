@@ -947,7 +947,8 @@ fn dictionary_patch_rejects_corruption_on_read_and_rewrite() -> PbResult<()> {
         let overlay = mount()?;
         let read = overlay.read_range(rel, 0, PAGE_SIZE).unwrap_err();
         let write = overlay.write_at(rel, 10, b"x").unwrap_err();
-        for err in [read, write] {
+        let overwrite = overlay.write_at(rel, 0, &original).unwrap_err();
+        for err in [read, write, overwrite] {
             assert!(
                 matches!(
                     err.downcast_ref::<Error>(),
@@ -1038,6 +1039,30 @@ fn patch_format_upgrades_only_for_dictionary_slots() -> PbResult<()> {
             .to_string()
             .contains("unsupported version"));
     }
+    Ok(())
+}
+
+#[test]
+fn full_overwrite_between_partial_edges_preserves_neighbors() -> PbResult<()> {
+    let root = tempdir()?;
+    let diff = tempdir()?;
+    let rel = Path::new("base/42/16540");
+    fs::create_dir_all(root.path().join("base/42"))?;
+    let mut expected = vec![9; PAGE_SIZE * 3];
+    fs::write(root.path().join(rel), &expected)?;
+    let open = || Overlay::new(root.path(), diff.path());
+    let view = open()?;
+    let old = delta_fixture::dense_page(51);
+    view.write_at(rel, PAGE_SIZE as u64, &old)?;
+    let data = [b"abc".as_slice(), &delta_fixture::dense_page(52), b"xyz"].concat();
+    let start = PAGE_SIZE - 3;
+    expected[start..start + data.len()].copy_from_slice(&data);
+    view.write_at(rel, start as u64, &data)?;
+    drop(view);
+    assert_eq!(
+        open()?.read_range(rel, 0, expected.len())?.unwrap(),
+        expected
+    );
     Ok(())
 }
 

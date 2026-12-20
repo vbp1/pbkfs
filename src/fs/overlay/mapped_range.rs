@@ -6,8 +6,8 @@ use super::{
 };
 use crate::{
     fs::delta::{
-        apply_patch_payload, open_full, open_patch, read_full_page, read_patch_slot, BlockBitmap,
-        SlotKind, PAGE_SIZE,
+        apply_patch_payload, apply_patch_v2_in_place, open_full, open_patch, read_full_page_into,
+        read_patch_slot, BlockBitmap, SlotKind, PAGE_SIZE,
     },
     Error, Result,
 };
@@ -79,13 +79,17 @@ impl Overlay {
             }
             for patch in patches {
                 let i = patch.index * PAGE_SIZE;
-                let page = &mut batch[i..i + PAGE_SIZE];
-                let base = (&*page).try_into()?;
+                let page: &mut [u8; PAGE_SIZE] = (&mut batch[i..i + PAGE_SIZE]).try_into()?;
+                if patch.kind == SlotKind::Patch {
+                    apply_patch_v2_in_place(page, &patch.payload)?;
+                    continue;
+                }
+                // PATCH_LZ4 needs the unmodified page as its dictionary.
                 let decoded = apply_patch_payload(
                     patch.kind,
                     &patch.payload,
                     start + patch.index as u64,
-                    base,
+                    page,
                 )?;
                 page.copy_from_slice(&decoded);
             }
@@ -126,7 +130,7 @@ impl Overlay {
                         Some(file) => file,
                         None => full_file.insert(open_full(&full)?),
                     };
-                    page.copy_from_slice(&read_full_page(file, block)?);
+                    read_full_page_into(file, block, page.try_into()?)?;
                     filled[index] = true;
                 }
                 2 => {
@@ -226,12 +230,26 @@ impl Overlay {
             let pos = (entry.offset - start) as usize;
             let record =
                 &buf[pos - size_of::<BackupPageHeader>()..pos + entry.compressed_size as usize];
-            let page = self.decode_indexed_page(rel, &entry, compression, true, record)?;
+            let payload = Self::mapped_payload(&entry, record)?;
+            let block_size = self.inner.block_size.get();
             let block_offset = self.block_offset(entry.block as u64);
             let src = offset.saturating_sub(block_offset) as usize;
             let dst = block_offset.saturating_sub(offset) as usize;
-            let len = (page.len() - src).min(out.len() - dst);
-            out[dst..dst + len].copy_from_slice(&page[src..src + len]);
+            let len = (block_size - src).min(out.len() - dst);
+            let dest = &mut out[dst..dst + len];
+            if compression == Some(CompressionAlgorithm::Lz4)
+                && len == block_size
+                && payload.len() != block_size
+            {
+                let start = std::time::Instant::now();
+                let n = lz4_flex::block::decompress_into(payload, dest)
+                    .map_err(std::io::Error::other)?;
+                tracing::debug!(algo = ?CompressionAlgorithm::Lz4, compressed_size = entry.compressed_size, block_size, elapsed_us = start.elapsed().as_micros() as u64, "decompress_page");
+                self.check_page_len(rel, entry.block, n)?;
+            } else {
+                let page = self.decode_indexed_page(rel, &entry, compression, payload)?;
+                dest.copy_from_slice(&page[src..src + len]);
+            }
         }
         Ok(())
     }

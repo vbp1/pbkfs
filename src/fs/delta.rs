@@ -228,6 +228,13 @@ pub(super) fn apply_patch_payload(
 
 /// Apply a v2 PATCH payload to `base`, returning the reconstructed page.
 pub fn apply_patch_v2(base: &[u8; PAGE_SIZE], patch_bytes: &[u8]) -> Result<[u8; PAGE_SIZE]> {
+    let mut out = *base;
+    apply_patch_v2_in_place(&mut out, patch_bytes)?;
+    Ok(out)
+}
+
+/// Only use on private output: discard the entire buffer on any decode error.
+pub(super) fn apply_patch_v2_in_place(out: &mut [u8; PAGE_SIZE], patch_bytes: &[u8]) -> Result<()> {
     if patch_bytes.is_empty() {
         return Err(Error::CorruptedPatch {
             reason: "empty patch payload".into(),
@@ -235,7 +242,6 @@ pub fn apply_patch_v2(base: &[u8; PAGE_SIZE], patch_bytes: &[u8]) -> Result<[u8;
         .into());
     }
 
-    let mut out = *base;
     let mut cursor = 0usize;
     let mut pos: isize = -1;
 
@@ -277,7 +283,7 @@ pub fn apply_patch_v2(base: &[u8; PAGE_SIZE], patch_bytes: &[u8]) -> Result<[u8;
         pos = next_pos;
     }
 
-    Ok(out)
+    Ok(())
 }
 
 #[repr(C)]
@@ -593,19 +599,26 @@ pub fn create_full(path: &Path) -> Result<()> {
 /// Read a FULL page from `.full`. Missing hole returns zero page.
 pub fn read_full_page(file: &File, block_no: u64) -> Result<[u8; PAGE_SIZE]> {
     let mut buf = [0u8; PAGE_SIZE];
-    let off = full_offset(block_no);
-    let read = file.read_at(&mut buf, off)?;
-    if read == 0 {
-        // hole
-        return Ok(buf);
-    }
-    if read < PAGE_SIZE {
-        return Err(Error::InvalidFullFile {
-            reason: "short page".into(),
-        }
-        .into());
-    }
+    read_full_page_into(file, block_no, &mut buf)?;
     Ok(buf)
+}
+
+pub(super) fn read_full_page_into(
+    file: &File,
+    block_no: u64,
+    out: &mut [u8; PAGE_SIZE],
+) -> Result<()> {
+    match file.read_at(out, full_offset(block_no))? {
+        0 => out.fill(0),
+        PAGE_SIZE => (),
+        _ => {
+            return Err(Error::InvalidFullFile {
+                reason: "short page".into(),
+            }
+            .into())
+        }
+    }
+    Ok(())
 }
 
 /// Write a FULL page at deterministic offset.

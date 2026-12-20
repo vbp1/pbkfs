@@ -1653,8 +1653,23 @@ impl Overlay {
         self.inner
             .open_files
             .read_at(src, &mut buf, target.offset - prefix as u64)?;
-        self.decode_indexed_page(rel, target, compression, mapped, &buf)
+        let payload = if mapped {
+            Self::mapped_payload(target, &buf)?
+        } else {
+            &buf
+        };
+        self.decode_indexed_page(rel, target, compression, payload)
             .map(|page| Some(page.into_owned()))
+    }
+
+    fn mapped_payload<'a>(target: &BlockIndexEntry, buf: &'a [u8]) -> Result<&'a [u8]> {
+        anyhow::ensure!(
+            buf[..4] == target.block.to_le_bytes()
+                && buf[4..8] == target.compressed_size.to_le_bytes(),
+            "page header mismatch for block {}",
+            target.block
+        );
+        Ok(&buf[std::mem::size_of::<BackupPageHeader>()..])
     }
 
     fn decode_indexed_page<'a>(
@@ -1662,31 +1677,25 @@ impl Overlay {
         rel: &Path,
         target: &BlockIndexEntry,
         compression: Option<CompressionAlgorithm>,
-        mapped: bool,
-        buf: &'a [u8],
+        payload: &'a [u8],
     ) -> Result<Cow<'a, [u8]>> {
-        let payload = if mapped {
-            anyhow::ensure!(
-                buf[..4] == target.block.to_le_bytes()
-                    && buf[4..8] == target.compressed_size.to_le_bytes(),
-                "page header mismatch for block {}",
-                target.block
-            );
-            &buf[std::mem::size_of::<BackupPageHeader>()..]
-        } else {
-            buf
-        };
         let page = self.decompress_page_if_needed(compression, target.compressed_size, payload)?;
-        if page.len() != self.inner.block_size.get() {
+        self.check_page_len(rel, target.block, page.len())?;
+        Ok(page)
+    }
+
+    fn check_page_len(&self, rel: &Path, block: u32, actual: usize) -> Result<()> {
+        let expected = self.inner.block_size.get();
+        if actual != expected {
             return Err(Error::InvalidIncrementalPageSize {
                 path: rel.display().to_string(),
-                block: target.block,
-                expected: self.inner.block_size.get(),
-                actual: page.len(),
+                block,
+                expected,
+                actual,
             }
             .into());
         }
-        Ok(page)
+        Ok(())
     }
 
     fn read_plain_block(&self, path: &Path, block_idx: u64) -> Result<Option<Vec<u8>>> {
@@ -1795,10 +1804,11 @@ impl Overlay {
 
                 let base = self.read_base_block(rel, block_no, marker)?;
                 let old_kind = bitmap.get(block_no);
-                let mut new_page = match old_kind {
-                    0b00 => base,
-                    0b01 => read_full_page(&full_file, block_no)?,
-                    0b10 => read_patched_page(&patch_file, block_no, &base)?,
+                // Validate existing slots even when the write replaces the whole page.
+                let previous = match old_kind {
+                    0b00 => None,
+                    0b01 => Some(read_full_page(&full_file, block_no)?),
+                    0b10 => Some(read_patched_page(&patch_file, block_no, &base)?),
                     _ => {
                         return Err(Error::InvalidPatchFile {
                             reason: "reserved bitmap bits 11 encountered".into(),
@@ -1806,9 +1816,16 @@ impl Overlay {
                         .into())
                     }
                 };
-                new_page[within..within + chunk_len].copy_from_slice(chunk);
+                let mut merged;
+                let new_page: &[u8; PAGE_SIZE] = if within == 0 && chunk_len == PAGE_SIZE {
+                    chunk.try_into()?
+                } else {
+                    merged = previous.unwrap_or(base);
+                    merged[within..within + chunk_len].copy_from_slice(chunk);
+                    &merged
+                };
 
-                let delta = encode_delta_into(&base, &new_page, &mut scratch)?;
+                let delta = encode_delta_into(&base, new_page, &mut scratch)?;
                 match delta {
                     EncodedDelta::Empty => {
                         if old_kind != 0 {
@@ -1889,7 +1906,7 @@ impl Overlay {
                             .fetch_max(payload.len() as u64, Ordering::Relaxed);
                     }
                     EncodedDelta::Full => {
-                        write_full_page(&full_file, block_no, &new_page)?;
+                        write_full_page(&full_file, block_no, new_page)?;
                         write_full_ref_slot(&patch_file, block_no)?;
                         self.mark_dirty_path(full_path.clone());
                         self.mark_dirty_path(patch_path.clone());
