@@ -38,6 +38,15 @@ and/or `PBKFS_FS_WORKERS` to positive integers before mounting. Set
 `PBKFS_FUSE_RECEIVERS=1` for single-threaded request reception. The shared
 queue holds 32 tasks per worker unless `PBKFS_FS_QUEUE` sets its total capacity.
 
+**FUSE background requests:** PBKFS requests a limit of 64 pending background
+operations and a congestion threshold of 48. These kernel settings are separate
+from the worker queue. To tune them before mounting, set
+`PBKFS_FUSE_MAX_BACKGROUND` and/or `PBKFS_FUSE_CONGESTION_THRESHOLD` to integers
+from 1 to 65535. The threshold defaults to three quarters of the limit (rounded
+down, minimum 1) and cannot exceed it. For the previous 16/12 settings, set
+`PBKFS_FUSE_MAX_BACKGROUND=16` and leave the threshold unset. The kernel may
+cap the effective values. PBKFS does not change the kernel's readahead window.
+
 **Initial mount (requires instance and backup id when `pbk_diff` has no binding yet):**
 ```bash
 pbkfs mount \

@@ -244,6 +244,7 @@ fn resolve_under_mount(
 }
 
 pub fn execute(args: MountArgs) -> Result<()> {
+    fuse::BackgroundLimits::from_env()?;
     match args.mode() {
         MountMode::Console => {
             // Foreground: console logging only.
@@ -276,6 +277,7 @@ fn is_mounted(path: &Path) -> bool {
 /// Perform mount orchestration used by both the CLI and tests.
 #[instrument(skip(args), fields(mnt = ?args.mnt_path, diff = ?args.diff_dir, store = ?args.pbk_store))]
 pub fn mount(args: MountArgs) -> Result<MountContext> {
+    let background = fuse::BackgroundLimits::from_env()?;
     let pbk_store = args
         .pbk_store
         .ok_or_else(|| Error::Cli("pbk_store is required".into()))
@@ -477,7 +479,11 @@ pub fn mount(args: MountArgs) -> Result<MountContext> {
     // Do not write into the mount target; it will be shadowed by the FUSE mount.
 
     // Start FUSE session; surface errors to caller so tests reveal mount issues.
-    let fuse_handle = Some(fuse::spawn_overlay(overlay.clone(), &mnt_path)?);
+    let fuse_handle = Some(fuse::spawn_with_limits(
+        overlay.clone(),
+        &mnt_path,
+        background,
+    )?);
 
     info!(mount_id=%session.mount_id, "mount ready");
 

@@ -577,8 +577,51 @@ impl FsWorkerPool {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BackgroundLimits {
+    max: u16,
+    threshold: u16,
+}
+
+impl BackgroundLimits {
+    const DEFAULT: Self = Self {
+        max: 64,
+        threshold: 48,
+    };
+
+    fn new(max: u16, threshold: Option<u16>) -> Result<Self> {
+        let threshold = threshold.unwrap_or_else(|| ((u32::from(max) * 3 / 4) as u16).max(1));
+        anyhow::ensure!(
+            threshold <= max,
+            "PBKFS_FUSE_CONGESTION_THRESHOLD={threshold} exceeds PBKFS_FUSE_MAX_BACKGROUND={max}"
+        );
+        Ok(Self { max, threshold })
+    }
+
+    pub(crate) fn from_env() -> Result<Self> {
+        fn read(key: &str) -> Result<Option<u16>> {
+            let Some(value) = std::env::var_os(key) else {
+                return Ok(None);
+            };
+            let parsed = value
+                .to_str()
+                .and_then(|s| s.parse::<std::num::NonZeroU16>().ok())
+                .ok_or_else(|| {
+                    anyhow::anyhow!("{key}={value:?}: expected an integer in 1..=65535")
+                })?;
+            Ok(Some(parsed.get()))
+        }
+
+        Self::new(
+            read("PBKFS_FUSE_MAX_BACKGROUND")?.unwrap_or(Self::DEFAULT.max),
+            read("PBKFS_FUSE_CONGESTION_THRESHOLD")?,
+        )
+    }
+}
+
 pub struct OverlayFs {
     overlay: Overlay,
+    background: BackgroundLimits,
     no_wal: bool,
     paths: Mutex<HashMap<u64, PathBuf>>,  // ino -> rel path
     inodes: Mutex<HashMap<PathBuf, u64>>, // rel path -> ino
@@ -600,6 +643,10 @@ pub struct OverlayFs {
 
 impl OverlayFs {
     pub fn new(overlay: Overlay) -> (Self, MountStats) {
+        Self::with_limits(overlay, BackgroundLimits::DEFAULT)
+    }
+
+    fn with_limits(overlay: Overlay, background: BackgroundLimits) -> (Self, MountStats) {
         let mut paths = HashMap::new();
         let mut inodes = HashMap::new();
         paths.insert(1, PathBuf::from(""));
@@ -610,6 +657,7 @@ impl OverlayFs {
         let no_wal = overlay.no_wal();
         let fs = Self {
             overlay,
+            background,
             no_wal,
             paths: Mutex::new(paths),
             inodes: Mutex::new(inodes),
@@ -1213,6 +1261,26 @@ impl OverlayFs {
 }
 
 impl Filesystem for OverlayFs {
+    fn init(&mut self, _req: &Request, config: &mut fuser::KernelConfig) -> io::Result<()> {
+        config
+            .set_max_background(self.background.max)
+            .map_err(|min| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("FUSE max_background must be at least {min}"),
+                )
+            })?;
+        config
+            .set_congestion_threshold(self.background.threshold)
+            .map_err(|min| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("FUSE congestion_threshold must be at least {min}"),
+                )
+            })?;
+        Ok(())
+    }
+
     fn lookup(&self, _req: &Request, INodeNo(parent): INodeNo, name: &OsStr, reply: ReplyEntry) {
         let _namespace = self.namespace.read();
         let rel = match self.child_rel(parent, name) {
@@ -2393,7 +2461,15 @@ impl MountHandle {
 /// avoid failing in environments without /dev/fuse; callers should treat errors
 /// as non-fatal for now.
 pub fn spawn_overlay<P: AsRef<Path>>(overlay: Overlay, mountpoint: P) -> Result<MountHandle> {
-    let mountpoint = mountpoint.as_ref().to_string_lossy().to_string();
+    spawn_with_limits(overlay, mountpoint.as_ref(), BackgroundLimits::from_env()?)
+}
+
+pub(crate) fn spawn_with_limits(
+    overlay: Overlay,
+    mountpoint: &Path,
+    background: BackgroundLimits,
+) -> Result<MountHandle> {
+    let mountpoint = mountpoint.to_string_lossy().to_string();
     let mut config = Config::default();
     config.n_threads = Some(match std::env::var("PBKFS_FUSE_RECEIVERS") {
         Ok(v) => v.parse::<std::num::NonZeroUsize>()?.get(),
@@ -2406,7 +2482,7 @@ pub fn spawn_overlay<P: AsRef<Path>>(overlay: Overlay, mountpoint: P) -> Result<
     config
         .mount_options
         .push(MountOption::FSName("pbkfs".into()));
-    let (fs, stats) = OverlayFs::new(overlay.clone());
+    let (fs, stats) = OverlayFs::with_limits(overlay.clone(), background);
     match fuser::spawn_mount(fs, &mountpoint, &config) {
         Ok(session) => Ok(MountHandle {
             mountpoint,
@@ -2414,7 +2490,7 @@ pub fn spawn_overlay<P: AsRef<Path>>(overlay: Overlay, mountpoint: P) -> Result<
             stats,
         }),
         Err(e) if e.raw_os_error() == Some(libc::ENOSYS) => {
-            let (fs_fallback, stats_fallback) = OverlayFs::new(overlay);
+            let (fs_fallback, stats_fallback) = OverlayFs::with_limits(overlay, background);
             config.mount_options.clear();
             let session = fuser::spawn_mount(fs_fallback, &mountpoint, &config)?;
             Ok(MountHandle {
@@ -2425,6 +2501,18 @@ pub fn spawn_overlay<P: AsRef<Path>>(overlay: Overlay, mountpoint: P) -> Result<
         }
         Err(e) => Err(e.into()),
     }
+}
+
+#[test]
+fn background_threshold_follows_the_limit() {
+    for (max, expected) in [(1, 1), (16, 12), (64, 48), (65535, 49151)] {
+        assert_eq!(
+            BackgroundLimits::new(max, None).unwrap().threshold,
+            expected
+        );
+    }
+    assert_eq!(BackgroundLimits::new(64, Some(12)).unwrap().threshold, 12);
+    assert!(BackgroundLimits::new(16, Some(17)).is_err());
 }
 
 #[test]

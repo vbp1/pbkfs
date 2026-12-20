@@ -38,6 +38,39 @@ impl Drop for EnvGuard {
     }
 }
 
+#[test]
+fn invalid_background_limits_fail_before_creating_a_diff() {
+    let dir = tempdir().unwrap();
+    let diff = dir.path().join("diff");
+    for (max, threshold, key) in [
+        ("0", "1", "PBKFS_FUSE_MAX_BACKGROUND"),
+        ("65536", "1", "PBKFS_FUSE_MAX_BACKGROUND"),
+        ("16", "bad", "PBKFS_FUSE_CONGESTION_THRESHOLD"),
+        ("16", "0", "PBKFS_FUSE_CONGESTION_THRESHOLD"),
+        ("16", "17", "PBKFS_FUSE_CONGESTION_THRESHOLD"),
+    ] {
+        for console in [false, true] {
+            let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_pbkfs"));
+            cmd.arg("mount")
+                .arg("-B")
+                .arg(dir.path())
+                .arg("-D")
+                .arg(dir.path())
+                .arg("-d")
+                .arg(&diff)
+                .env("PBKFS_FUSE_MAX_BACKGROUND", max)
+                .env("PBKFS_FUSE_CONGESTION_THRESHOLD", threshold);
+            if console {
+                cmd.arg("--console");
+            }
+            let output = cmd.output().unwrap();
+            let err = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success() && err.contains(key), "{err}");
+            assert!(!diff.exists());
+        }
+    }
+}
+
 fn mount_guarded(args: MountArgs) -> pbkfs::Result<pbkfs::cli::mount::MountContext> {
     let _guard = pbkfs::env_lock().lock();
     pbkfs::cli::mount::mount(args)
