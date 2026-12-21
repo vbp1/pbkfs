@@ -11,7 +11,7 @@ fn put32(buf: &mut [u8], offset: usize, value: u32) {
     buf[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
 
-fn control(root: &Path, change: impl FnOnce(&mut [u8])) {
+pub(super) fn control(root: &Path, change: impl FnOnce(&mut [u8])) {
     let mut bytes = [0; 8192];
     bytes[..8].copy_from_slice(&SYSTEM.to_le_bytes());
     for (offset, value) in [
@@ -139,6 +139,40 @@ fn rejected(roots: &[PathBuf], reason: &str) {
         format!("{err:#}").contains(reason),
         "expected {reason:?}, got {err:#}"
     );
+}
+
+#[test]
+fn custom_wal_segment_crosses_log_id_independently_of_data_page() -> Result<()> {
+    let (_tmp, roots) = fixture(1);
+    let root = &roots[0];
+    control(root, |d| {
+        put32(d, 224, 4096);
+        put32(d, 228, 4 << 20);
+    });
+    let cluster = Cluster::parse(b"18\n", &fs::read(root.join(CONTROL))?)?;
+    let range = WalRange::new(cluster, 1, "0/FFC00028", "1/1000")?;
+    let mut files = HashMap::new();
+    for (name, start) in [
+        ("0000000100000000000003FF", 0xffc00000u64),
+        ("000000010000000100000000", 1 << 32),
+    ] {
+        let path = Path::new("pg_wal").join(name);
+        let mut header = [0; 40];
+        put32(&mut header, 0, 0x0002d118);
+        put32(&mut header, 4, 1);
+        header[8..16].copy_from_slice(&start.to_le_bytes());
+        header[24..32].copy_from_slice(&SYSTEM.to_le_bytes());
+        put32(&mut header, 32, 4 << 20);
+        put32(&mut header, 36, 4096);
+        let mut f = File::create(root.join(&path))?;
+        f.write_all(&header)?;
+        f.set_len(4 << 20)?;
+        files.insert(path, 4 << 20);
+    }
+    range.check_segments(&files, cluster, |path| {
+        open_input(&root.join(path)).map(Input::Plain)
+    })?;
+    Ok(())
 }
 
 #[test]
@@ -302,7 +336,8 @@ fn verify_control_crc_geometry_and_cluster_before_accepting_an_increment() {
         (48, 2, "timeline"),
         (204, 4, "maxAlign"),
         (216, 4096, "blcksz"),
-        (220, 1, "relseg_size"),
+        (220, 0, "relseg_size"),
+        (220, 1, "incompatible cluster"),
         (228, 1, "xlog_seg_size"),
         (252, 0, "incompatible cluster"),
         (252, 2, "data_checksum_version"),
@@ -544,7 +579,8 @@ fn pg19_validates_geometry_and_uses_active_checksum_setting() {
     versioned_layer(&roots[0], 1, 19, |_| {});
     for (offset, value, reason) in [
         (232, 16, "slru_pages_per_segment"),
-        (236, 4096, "xlog_blcksz"),
+        (236, 4000, "xlog_blcksz"),
+        (236, 4096, "incompatible cluster"),
         (264, 2, "data_checksum_version_init"),
         (268, 2, "data_checksum_version"),
         (268, 0, "incompatible cluster"),

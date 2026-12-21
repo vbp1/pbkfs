@@ -81,6 +81,16 @@ struct TruncateMarker {
     base_end: u64,
 }
 
+impl TruncateMarker {
+    fn encode(self) -> String {
+        if self.base_end == 0 {
+            self.len.to_string()
+        } else {
+            format!("{}:{}", self.len, self.base_end)
+        }
+    }
+}
+
 #[repr(C)]
 struct BackupPageHeader {
     block: u32,
@@ -755,6 +765,16 @@ impl Overlay {
     // Caller holds the relation lock. Concurrent page writes may grow, but
     // cannot truncate, replace or remove this relation under a shared lock.
     fn unmarked_datafile_len(&self, rel: &Path) -> Result<Option<u64>> {
+        if let Some(source) = self.native() {
+            // A delta slot is not an EOF record. Keep exact lengths, including
+            // whole-file copies written by previous native versions.
+            let base = source.len(rel);
+            return match fs::metadata(self.inner.diff.join(rel)) {
+                Ok(meta) => Ok(Some(meta.len().max(base.unwrap_or(0)))),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(base),
+                Err(e) => Err(e.into()),
+            };
+        }
         if let Some(len) = self
             .inner
             .cache
@@ -1040,6 +1060,12 @@ impl Overlay {
         if self.is_pg_datafile(rel) {
             if let Some(delta) = self.read_datafile_delta(rel, block_idx, marker)? {
                 return Ok(delta);
+            }
+            if self.native().is_some() {
+                if let Some(page) = self.legacy_native_page(rel, block_idx, marker)? {
+                    return Ok(page.to_vec());
+                }
+                return Ok(self.read_base_block(rel, block_idx, marker)?.to_vec());
             }
             if marker.is_some_and(|m| self.block_offset(block_idx) >= m.base_end) {
                 return Ok(vec![0u8; self.inner.block_size.get()]);
@@ -1586,6 +1612,9 @@ impl Overlay {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
+        if self.native().is_some() && self.is_pg_datafile(rel) {
+            return self.replace_native_relation(rel, contents);
+        }
         fs::write(path, contents)?;
         self.invalidate_cache(rel);
         Ok(())
@@ -1642,33 +1671,48 @@ impl Overlay {
         let (patch_path, full_path) = self.delta_paths(rel);
         let block_size = self.inner.block_size.get() as u64;
         let file_lock = self.file_lock(rel);
-        let shared = file_lock.read();
+        // Rollback can truncate either delta file, even for a write inside EOF.
+        // Serialize native writes per relation, not across the whole mount.
+        let native = self.native().is_some();
+        let mut exclusive = native.then(|| file_lock.write());
+        let shared = (!native).then(|| file_lock.read());
         let mut marker = self.truncate_marker(rel)?;
-        let end = offset.saturating_add(data.len() as u64);
+        let end = offset
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::EFBIG))?;
         let new_relation = marker.is_none()
             && !self.top_layer_has_datafile(rel)
             && self.matching_layers(rel).is_empty();
         // Acquire exclusive access before changing any slots if this write must
         // also publish a length. A truncate may win the lock in between.
-        let _exclusive;
         let mut first_extension = false;
+        let mut extend_inode = false;
         let extending_native = self
             .native()
             .and_then(|s| s.len(rel))
             .filter(|len| marker.is_none() && end > *len);
         if new_relation || extending_native.is_some() || marker.is_some_and(|m| end > m.len) {
-            drop(shared);
-            _exclusive = file_lock.write();
-            marker = self.truncate_marker(rel)?;
+            if exclusive.is_none() {
+                drop(shared);
+                exclusive = Some(file_lock.write());
+                marker = self.truncate_marker(rel)?;
+            }
             if let (None, Some(base_end)) = (marker, extending_native) {
-                // A zero extension has no slots. Keep the original dictionary
-                // boundary and publish the new length under the same lock.
-                self.invalidate_cache(rel);
-                let len = self.unmarked_datafile_len(rel)?.unwrap_or(base_end);
-                // A failed publication can leave a slot beyond the base. Its
-                // length is not durable once the page reverts to all zeros.
-                first_extension = true;
-                marker = Some(TruncateMarker { len, base_end });
+                if base_end % block_size != 0
+                    || self
+                        .unmarked_datafile_len(rel)?
+                        .is_some_and(|len| len > base_end)
+                {
+                    // Retain the padded original dictionary, even for the last
+                    // slot. Never force a FULL rewrite just to publish EOF.
+                    extend_inode = true;
+                } else {
+                    first_extension = true;
+                    marker = Some(TruncateMarker {
+                        len: base_end,
+                        base_end,
+                    });
+                }
             }
         }
         // A write can be the first access after a remount. Load existing slots
@@ -1679,6 +1723,81 @@ impl Overlay {
                 .open_files
                 .writers(&bitmap, &patch_path, &full_path)?;
 
+        let apply = || -> Result<()> {
+            self.write_delta_slots(
+                rel,
+                offset,
+                data,
+                marker,
+                &bitmap,
+                (&patch_file, &full_file),
+            )?;
+            // A zero-filled extension can have no slots at all.
+            if let Some(marker) = marker {
+                if first_extension || end > marker.len {
+                    let len = end.max(marker.len);
+                    let published =
+                        self.write_truncate_marker(rel, TruncateMarker { len, ..marker });
+                    // Failed publication must not let record_write suppress a retry.
+                    self.invalidate_cache(rel);
+                    published?;
+                }
+            } else if new_relation || extend_inode {
+                let file = fs::OpenOptions::new()
+                    .create(true)
+                    .truncate(false)
+                    .write(true)
+                    .open(self.inner.diff.join(rel))?;
+                if end > file.metadata()?.len() {
+                    file.set_len(end)?;
+                    self.mark_dirty_path(self.inner.diff.join(rel));
+                }
+            }
+
+            Ok(())
+        };
+        if !native {
+            return apply();
+        }
+        debug_assert!(exclusive.is_some());
+        let block = offset / block_size;
+        let count = usize::try_from(end.div_ceil(block_size) - block)?;
+        let patch = native::DeltaTail::save(
+            &patch_file,
+            (block + 1) * PATCH_SLOT_SIZE as u64,
+            count * PATCH_SLOT_SIZE,
+        )?;
+        let full = native::DeltaTail::save(
+            &full_file,
+            FULL_HEADER_SIZE + block * block_size,
+            count * PAGE_SIZE,
+        )?;
+        if let Err(error) = apply() {
+            self.inner.delta_index.invalidate(&patch_path);
+            self.invalidate_cache(rel);
+            // Do not remove a FULL reference if restoring the payload failed.
+            if let Err(rollback) = full
+                .restore(&full_file)
+                .and_then(|_| patch.restore(&patch_file))
+            {
+                anyhow::bail!("write to {rel:?} failed: {error:#}; rollback failed: {rollback}");
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn write_delta_slots(
+        &self,
+        rel: &Path,
+        offset: u64,
+        data: &[u8],
+        marker: Option<TruncateMarker>,
+        bitmap: &crate::fs::delta::BlockBitmap,
+        (patch_file, full_file): (&fs::File, &fs::File),
+    ) -> Result<()> {
+        let (patch_path, full_path) = self.delta_paths(rel);
+        let block_size = self.inner.block_size.get() as u64;
         let mut scratch = [0; ENCODE_CAPACITY];
         let mut written = 0usize;
         while written < data.len() {
@@ -1695,9 +1814,9 @@ impl Overlay {
                 let old_kind = bitmap.get(block_no);
                 // Validate existing slots even when the write replaces the whole page.
                 let previous = match old_kind {
-                    0b00 => None,
-                    0b01 => Some(read_full_page(&full_file, block_no)?),
-                    0b10 => Some(read_patched_page(&patch_file, block_no, &base)?),
+                    0b00 => self.legacy_native_page(rel, block_no, marker)?,
+                    0b01 => Some(read_full_page(full_file, block_no)?),
+                    0b10 => Some(read_patched_page(patch_file, block_no, &base)?),
                     _ => {
                         return Err(Error::InvalidPatchFile {
                             reason: "reserved bitmap bits 11 encountered".into(),
@@ -1714,18 +1833,38 @@ impl Overlay {
                     &merged
                 };
 
-                let delta = encode_delta_into(&base, new_page, &mut scratch)?;
+                // A native FULL slot may preserve a partial boundary page.
+                // Keep its reference: publishing PATCH/Empty first would leave
+                // an orphan FULL payload if hole punching is unsupported.
+                let delta = if old_kind == 0b01 && self.native().is_some() {
+                    EncodedDelta::Full
+                } else {
+                    encode_delta_into(&base, new_page, &mut scratch)?
+                };
+                // An empty slot would expose a different legacy page. Encode
+                // the original byte at offset zero as a normal v2 patch: the
+                // result equals the base, without publishing a new FULL pair.
+                let unchanged = [0, base[0]];
+                let delta = if matches!(delta, EncodedDelta::Empty)
+                    && self
+                        .legacy_native_page(rel, block_no, marker)?
+                        .is_some_and(|page| page != base)
+                {
+                    EncodedDelta::PatchV2(&unchanged)
+                } else {
+                    delta
+                };
                 match delta {
                     EncodedDelta::Empty => {
                         if old_kind != 0 {
-                            write_empty_slot(&patch_file, block_no)?;
+                            write_empty_slot(patch_file, block_no)?;
                             self.mark_dirty_path(patch_path.clone());
                             if old_kind == 0b01 {
                                 self.inner
                                     .metrics
                                     .delta_punch_holes
                                     .fetch_add(1, Ordering::Relaxed);
-                                if let Err(err) = punch_full_hole(&full_file, block_no) {
+                                if let Err(err) = punch_full_hole(full_file, block_no) {
                                     self.inner
                                         .metrics
                                         .delta_punch_hole_failures
@@ -1744,9 +1883,9 @@ impl Overlay {
                     }
                     EncodedDelta::PatchV2(payload) | EncodedDelta::PatchLz4(payload) => {
                         if matches!(delta, EncodedDelta::PatchLz4(_)) {
-                            bitmap.write_lz4_slot(&patch_file, block_no, payload)?;
+                            bitmap.write_lz4_slot(patch_file, block_no, payload)?;
                         } else {
-                            write_patch_slot(&patch_file, block_no, payload)?;
+                            write_patch_slot(patch_file, block_no, payload)?;
                         }
                         self.mark_dirty_path(patch_path.clone());
                         if old_kind == 0b01 {
@@ -1754,7 +1893,7 @@ impl Overlay {
                                 .metrics
                                 .delta_punch_holes
                                 .fetch_add(1, Ordering::Relaxed);
-                            let punch_res = punch_full_hole(&full_file, block_no);
+                            let punch_res = punch_full_hole(full_file, block_no);
                             if let Err(err) = &punch_res {
                                 self.inner
                                     .metrics
@@ -1770,7 +1909,7 @@ impl Overlay {
                             // If punch succeeded, try to shrink tail if this was the highest block.
                             if punch_res.is_ok() {
                                 let _tail = bitmap.open_writers.lock();
-                                if let Err(err) = shrink_full_tail(&full_file, block_no) {
+                                if let Err(err) = shrink_full_tail(full_file, block_no) {
                                     warn!(
                                         path = %rel.display(),
                                         block = block_no,
@@ -1798,8 +1937,8 @@ impl Overlay {
                     EncodedDelta::Full => {
                         // Do not race a tail size check followed by ftruncate.
                         let _tail = bitmap.open_writers.lock();
-                        write_full_page(&full_file, block_no, new_page)?;
-                        write_full_ref_slot(&patch_file, block_no)?;
+                        write_full_page(full_file, block_no, new_page)?;
+                        write_full_ref_slot(patch_file, block_no)?;
                         self.mark_dirty_path(full_path.clone());
                         self.mark_dirty_path(patch_path.clone());
                         bitmap.set(block_no, 0b01);
@@ -1814,26 +1953,6 @@ impl Overlay {
             // Avoid treating datafile blocks as fully materialized diff entries.
             self.record_write(rel, absolute, chunk_len);
             written += chunk_len;
-        }
-
-        // A zero-filled extension can have no slots at all.
-        if let Some(marker) = marker {
-            if first_extension || end > marker.len {
-                let len = end.max(marker.len);
-                let published = self.write_truncate_marker(rel, TruncateMarker { len, ..marker });
-                // Failed publication must not let record_write suppress a retry.
-                self.invalidate_cache(rel);
-                published?;
-            }
-        } else if new_relation {
-            let file = fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(self.inner.diff.join(rel))?;
-            if end > file.metadata()?.len() {
-                file.set_len(end)?;
-            }
         }
 
         Ok(())
@@ -2116,6 +2235,16 @@ impl Overlay {
         };
         if let Some(parent) = diff_path.parent() {
             fs::create_dir_all(parent)?;
+        }
+        if let Some(page) = partial.as_ref().filter(|_| self.native().is_some()) {
+            return self.truncate_native_partial(
+                rel,
+                TruncateMarker {
+                    len: size,
+                    base_end,
+                },
+                page,
+            );
         }
         self.inner.open_files.forget_pair(&patch_path, &full_path);
         self.inner.delta_index.invalidate(&patch_path);
@@ -2467,11 +2596,7 @@ impl Overlay {
 
     fn write_truncate_marker(&self, rel: &Path, marker: TruncateMarker) -> Result<()> {
         let path = self.truncate_marker_path(rel);
-        let value = if marker.base_end == 0 {
-            marker.len.to_string()
-        } else {
-            format!("{}:{}", marker.len, marker.base_end)
-        };
+        let value = marker.encode();
         // Concurrent stat calls must never observe a partially written marker.
         let temp = path.with_file_name(format!(".pbkfs-truncate-{}", uuid::Uuid::new_v4()));
         if let Err(err) = fs::write(&temp, value).and_then(|_| fs::rename(&temp, &path)) {
@@ -3422,7 +3547,11 @@ impl Overlay {
         let stem = if let Some((left, right)) = fname.rsplit_once('.') {
             if right.is_empty()
                 || right.starts_with('0')
-                || right.len() > MAX_SEGMENT_DIGITS
+                || if self.native().is_some() {
+                    right.parse::<u32>().is_err()
+                } else {
+                    right.len() > MAX_SEGMENT_DIGITS
+                }
                 || !right.bytes().all(|c| c.is_ascii_digit())
             {
                 return false;

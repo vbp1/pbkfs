@@ -68,23 +68,21 @@ impl DetachedRelation {
         let base = || overlay.read_base_block(&self.rel, block, self.marker);
         match self.bitmap.get(block) {
             0 => {
-                let file = self.backing.as_ref();
+                let file = self
+                    .backing
+                    .as_ref()
+                    .filter(|_| !overlay.length_only(&self.rel));
                 if self.marker.is_some_and(|m| offset >= m.base_end) {
                     return Ok(page);
                 }
-                if let Some(file) = file {
-                    let len = file.metadata()?.len();
-                    if offset < len && !overlay.is_sparse_hole(file, offset)? {
-                        file.read_exact_at(
-                            &mut page[..(len - offset).min(BLOCK) as usize],
-                            offset,
-                        )?;
-                    } else {
-                        page = base()?;
-                    }
-                } else {
-                    page = base()?;
-                }
+                let backing = file
+                    .map(|file| overlay.backing_page(file, offset))
+                    .transpose()?
+                    .flatten();
+                page = match backing {
+                    Some(data) => data,
+                    None => base()?,
+                };
             }
             1 => {
                 page = read_full_page(

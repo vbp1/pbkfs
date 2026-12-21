@@ -244,6 +244,7 @@ impl Layer {
 }
 
 struct Inventory {
+    geometry: postgres::Geometry,
     files: HashMap<PathBuf, u64>,
     dirs: HashSet<PathBuf>,
     label: Vec<u8>,
@@ -391,7 +392,17 @@ impl Inventory {
                 dirs.insert(PathBuf::from(SPACES));
             }
         }
-        Ok((Self { files, dirs, label }, layer, links, archive))
+        Ok((
+            Self {
+                files,
+                dirs,
+                label,
+                geometry: cluster.geometry,
+            },
+            layer,
+            links,
+            archive,
+        ))
     }
 }
 

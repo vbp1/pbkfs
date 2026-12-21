@@ -21,6 +21,7 @@ from time import monotonic, sleep
 
 PBKFS = Path(os.environ.get("PBKFS_BIN", ""))
 BLOCK = 8192
+WAL_MIB = 16
 MANIFEST = Path("backup_manifest")
 
 
@@ -116,7 +117,7 @@ def stop_pg(pg, immediate=False):
 
 def primary(data):
     run("initdb", "-D", data, "-U", "postgres", "--locale=C", "-E", "UTF8",
-        "--data-checksums", "--auth=trust")
+        "--data-checksums", "--auth=trust", f"--wal-segsize={WAL_MIB}")
     with (data / "postgresql.conf").open("a") as config:
         config.write("""
 wal_level = replica
@@ -142,6 +143,7 @@ def make_chain(chain, foreign, large, promote):
     full, i1, i2 = chain
     base = ["pg_basebackup", "-Fp", "-Xs", "-c", "fast", "-D"]
     pg = primary(Path.cwd() / "primary")
+    require(sql("SELECT current_setting('block_size')::int") == str(BLOCK), "wrong block size")
     rows = 1_000_000 if large else 210_000
     print(f"Generating FULL -> I1 -> I2, bulk rows={rows}")
     sql(f"""
@@ -197,6 +199,8 @@ def make_chain(chain, foreign, large, promote):
                 "expected timeline 1 -> 2")
         print("Promoted standby before I1:", (i1 / "pg_wal/00000002.history").read_text())
     sql("""
+        -- Keep a changed page in segment zero even on small-segment builds.
+        UPDATE hot SET v=1 WHERE id=100;
         UPDATE hot SET v=2 WHERE id IN (20000,32000);
         INSERT INTO tail SELECT i,repeat('r',600) FROM generate_series(6001,8000)i;
         UPDATE bulk SET p=repeat('s',1000) WHERE i IN (60000,917505);
@@ -520,6 +524,8 @@ def measure(mode, data, chain, large, mount=None):
 
 
 def check_write(expected):
+    size = int(sql("SELECT pg_relation_size('local_change')"))
+    require(size == BLOCK, f"one-page local relation: expected {BLOCK} bytes, got {size}")
     value = sql("SELECT hot.v,local_change.v,pg_is_in_recovery() FROM hot,local_change WHERE hot.id=20000")
     require(value == f"{expected}|123|f", f"expected {expected}|123|f after restart, got {value}")
     print(f"Recovered local changes: {value}")
@@ -618,12 +624,15 @@ def interrupted(sig, frame):
 
 
 def main():
-    global EXPECTED_MAJOR
+    global EXPECTED_MAJOR, BLOCK, WAL_MIB
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--promote", action="store_true", help="take I1 and I2 on a promoted standby")
     parser.add_argument("--large", action="store_true", help="1M rows, update both sides of the 1 GiB boundary")
     parser.add_argument("--major", choices=("17", "18", "19"), default="18", help="expected PostgreSQL major version")
+    parser.add_argument("--block-kib", type=int, choices=(1, 2, 4, 8, 16, 32), default=8)
+    parser.add_argument("--wal-mib", type=int, choices=[2 ** n for n in range(11)], default=16)
     args = parser.parse_args()
+    BLOCK, WAL_MIB = args.block_kib * 1024, args.wal_mib
     EXPECTED_MAJOR = args.major
     require(sys.platform == "linux" and os.geteuid() != 0, "requires a non-root Linux user")
     require(sys.version_info >= (3, 9), "requires Python 3.9+")

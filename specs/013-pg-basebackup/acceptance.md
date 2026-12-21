@@ -1,4 +1,10 @@
-# PostgreSQL 18 plain backup acceptance
+# Native PostgreSQL backup acceptance
+
+See [version, timeline, tablespace and archive qualification](qualification.md),
+[MinIO and transport measurements](#optional-s3-transport) and
+[nonstandard builds](#nonstandard-geometry).
+
+## PostgreSQL 18 plain backup baseline
 
 Tested the source through `cabb8ea` on 2026-12-21 on Linux x86-64 offload,
 Rust 1.85.1, release profile, PostgreSQL 18.6, real FUSE. Run as a non-root
@@ -73,17 +79,79 @@ FUSE. The client does not use either test executable.
 PostgreSQL 18.6 passed all five variants with both fetched and streamed WAL,
 including byte comparison, existing tablespace, SQL, writes, file modes,
 remount, rejection of a changed URI or index and unchanged S3 contents.
-Before the file-mode fix, 17.11 passed tar and Zstandard and 19.0 passed tar
-and LZ4. A concurrent run hit the process limit on PostgreSQL startup; the
+17.11 passed tar and Zstandard and 19.0 passed tar and LZ4. The Zstandard
+and LZ4 runs were repeated after the file-mode and native EOF fixes, including
+both WAL modes. A concurrent run hit the process limit on PostgreSQL startup; the
 isolated repeat passed. The HTTP tests check connection reuse and reject
 malformed responses. This does not qualify AWS, credential rotation, TLS
-deployment or performance relative to the Enterprise research prototype.
+deployment or end-to-end performance against Enterprise.
+
+### S3 transport comparison
+
+A separate loopback MinIO run read the same 64 MiB object sequentially
+through the shared client and the Enterprise prototype (`client.rs` SHA-256
+`239dac1128d8adda42c6f41cbedf5c8282bccfc218f1cae2e9a8547f2ccfabec`).
+Seven passes per client per range size, alternating order. Each timed pass
+included byte comparison against the in-memory original. Median milliseconds:
+
+| Range | Shared | Enterprise |
+| --- | ---: | ---: |
+| 256 KiB | 347.192 | 355.305 |
+| 1 MiB | 119.879 | 121.315 |
+| 4 MiB | 75.347 | 76.103 |
+
+The small differences do not establish a throughput advantage. This omits
+index generation, FUSE, decompression, PostgreSQL and WAN latency.
+
+## Nonstandard geometry
+
+PostgreSQL 18.6 on x86-64, plain FULL → I1 → I2. The custom builds used
+128 pages per relation segment and matched the WAL page to the data page.
+The middle row is the standard build. Run `pg_basebackup_e2e.py` with the
+corresponding `--block-kib` and `--wal-mib` and matching server and tools.
+
+| Data / WAL page (KiB) | Relation segment (pages) | WAL segment (MiB) | FULL files | Combined files | Unchanged source entries |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 128 | 4 | 1123 | 1119 | 4449 |
+| 8 | 131072 | 16 | 999 | 996 | 4072 |
+| 16 | 128 | 32 | 1123 | 1119 | 4437 |
+
+All three matched the original FULL and `pg_combinebackup` byte for byte
+except the manifest. SQL, COPY, exact one-page relation length, restart,
+remount, recovery after interruption and source SHA-256 checks passed.
+The geometry changes passed rustfmt, Clippy with warnings denied (with and
+without S3), and 224 targeted tests: 74 native, 4 transport, 90 Overlay,
+21 binding and 35 CLI, including the separately isolated bind mount test.
+Unit tests cover WAL naming across 4 GiB, partial slots, a detached handle,
+empty and nonempty legacy whole-file diffs, retry after failed marker
+publication, rollback of an overlapping PATCH-to-FULL write and a failed
+extension followed by a sparse write. Denied whole-file replacement preserved
+prior data with a read-only file or an unreadable parent directory. Reverting
+one byte on a legacy page left the FULL file at header size. A Linux memfd
+seal forced a FULL_REF write to fail after a FULL write; the relation was
+readable on reopen. For synthetic 2 KiB pages, sealed memfd patch files
+reproduced the two in-place truncate failures before the fix. Staging now
+rejects the symlink to the memfd before replacement. The original bytes
+survive, and retrying with a regular file then regrowing returns zeros.
+A separate child process limited file size to force EFBIG during preparation
+of the boundary page, then verified the original data, retried and checked
+that PATCH, PATCH_LZ4 and FULL slots survived the shrink and regrowth.
+Child processes also checked whole-file replacement with umask 0177 and
+reopening after EMFILE with only two free descriptors. With RLIMIT_FSIZE set
+to 12,289 bytes, a one-byte write into the second FULL page followed by
+EFBIG preserved both original pages on rollback, including the untouched
+first byte. A diff root of 4,042 bytes remained usable after a replacement
+failed because a staging path was too long. Another rollback test checked
+allocation on a sparse file. These checks do not simulate a full
+disk or a second error during rollback. The runs do not cover every accepted
+dimension, mismatched data and WAL page sizes, or power failure.
 
 ## Limits
 
 The final external filesystem review confirmed the fix for a failed length
 marker followed by PATCH removal. The bind-mount alias regression passed in a
 private namespace, but the external follow-up review of binding and CLI did not
-return a report. Recheck before release. A process crash during a multi-file
-relation rename requires a consistent saved diff or a fresh one; the test
-checks refusal with a leftover staging directory, not power-loss durability.
+return a report. Recheck before release. If an interrupted relation rename,
+whole-file replacement or partial-block truncate leaves a staging directory,
+restore a consistent saved diff or start with a fresh one. The test checks
+refusal with a leftover staging directory, not power-loss durability.

@@ -1,4 +1,4 @@
-//! On-disk offsets for PostgreSQL 17–19, x86-64, default build geometry.
+//! On-disk offsets for PostgreSQL 17–19, x86-64, variable data and WAL block sizes.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -7,9 +7,55 @@ use anyhow::{ensure, Context, Result};
 
 use super::{crc32c::crc32c, Input};
 
-pub(super) const BLOCK: u32 = 8192;
-pub(super) const SEGMENT_BLOCKS: u32 = 131072;
-const WAL_SEGMENT: u64 = 16 * 1024 * 1024;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Geometry {
+    pub page: u64,
+    pub segment_blocks: u32,
+    wal_page: u32,
+    wal_segment: u64,
+}
+
+impl Geometry {
+    fn parse(data: &[u8], align: usize, wal: usize) -> Result<Self> {
+        let block = word(data, align + 12);
+        let segment_blocks = word(data, align + 16);
+        let wal_page = word(data, wal);
+        let wal_segment = word(data, wal + 4);
+        ensure!(
+            block.is_power_of_two() && (1024..=32768).contains(&block),
+            "invalid blcksz {block}"
+        );
+        // Bound per-relation map allocations, including developer builds
+        // configured with --with-segsize-blocks.
+        ensure!(
+            (1..=16_777_216).contains(&segment_blocks),
+            "unsupported relseg_size {segment_blocks}"
+        );
+        ensure!(
+            wal_page.is_power_of_two() && (1024..=65536).contains(&wal_page),
+            "invalid xlog_blcksz {wal_page}"
+        );
+        ensure!(
+            wal_segment.is_power_of_two() && (1 << 20..=1 << 30).contains(&wal_segment),
+            "invalid xlog_seg_size {wal_segment}"
+        );
+        // On x86-64 TOAST fits four tuples per page; LOBLKSIZE is BLCKSZ / 4.
+        ensure!(
+            word(data, wal + 16) == block / 4 - 52,
+            "toast_max_chunk_size disagrees with blcksz {block}"
+        );
+        ensure!(
+            word(data, wal + 20) == block / 4,
+            "loblksize disagrees with blcksz {block}"
+        );
+        Ok(Self {
+            page: block.into(),
+            segment_blocks,
+            wal_page,
+            wal_segment: wal_segment.into(),
+        })
+    }
+}
 
 // Callers read/check the complete fixed-size structure first.
 fn word(data: &[u8], offset: usize) -> u32 {
@@ -74,6 +120,7 @@ impl Layout {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Cluster {
     layout: Layout,
+    pub geometry: Geometry,
     pub system_id: u64,
     pub timeline: u32,
     checksum_version: u32,
@@ -110,14 +157,8 @@ impl Cluster {
             (8, "pg_control_version", layout.control),
             (12, "catalog_version_no", layout.catalog),
             (align, "maxAlign", 8),
-            (align + 12, "blcksz", BLOCK),
-            (align + 16, "relseg_size", SEGMENT_BLOCKS),
-            (wal, "xlog_blcksz", BLOCK),
-            (wal + 4, "xlog_seg_size", WAL_SEGMENT as u32),
             (wal + 8, "nameDataLen", 64),
             (wal + 12, "indexMaxKeys", 32),
-            (wal + 16, "toast_max_chunk_size", 1996),
-            (wal + 20, "loblksize", 2048),
         ] {
             let actual = word(data, offset);
             ensure!(
@@ -156,6 +197,7 @@ impl Cluster {
         );
         Ok(Self {
             layout,
+            geometry: Geometry::parse(data, align, wal)?,
             system_id,
             timeline,
             checksum_version,
@@ -187,6 +229,7 @@ fn lsn(text: &str) -> Result<u64> {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct WalRange {
     pub start: Position,
+    segment: u64,
     end: u64,
 }
 
@@ -298,16 +341,21 @@ impl WalRange {
         };
         let end = lsn(end)?;
         ensure!(start.lsn < end, "invalid WAL range {start:?} to {end}");
-        Ok(Self { start, end })
+        Ok(Self {
+            start,
+            end,
+            segment: cluster.geometry.wal_segment,
+        })
     }
 
     fn filename(&self, seg: u64) -> String {
-        // access/xlog_internal.h: XLogFileName, 256 segments per log id.
+        // access/xlog_internal.h: XLogFileName uses a 4 GiB log id.
+        let per_log = (1u64 << 32) / self.segment;
         format!(
             "{:08X}{:08X}{:08X}",
             self.start.timeline,
-            seg / 256,
-            seg % 256
+            seg / per_log,
+            seg % per_log
         )
     }
 
@@ -317,14 +365,15 @@ impl WalRange {
         cluster: Cluster,
         open: impl Fn(&Path) -> std::io::Result<Input<'a>>,
     ) -> Result<()> {
-        for seg in self.start.lsn / WAL_SEGMENT..=(self.end - 1) / WAL_SEGMENT {
+        for seg in self.start.lsn / self.segment..=(self.end - 1) / self.segment {
             let path = Path::new("pg_wal").join(self.filename(seg));
             let size = files
                 .get(&path)
                 .with_context(|| format!("missing required WAL {path:?}"))?;
             ensure!(
-                *size == WAL_SEGMENT,
-                "invalid WAL size {size} for {path:?}, expected {WAL_SEGMENT}"
+                *size == self.segment,
+                "invalid WAL size {size} for {path:?}, expected {}",
+                self.segment
             );
             // XLogLongPageHeaderData identifies a segment without scanning its records.
             let mut h = [0; 40];
@@ -336,26 +385,27 @@ impl WalRange {
                 cluster.layout.valid_page_header(&h)
                     && info & 0x0002 != 0 // XLP_LONG_HEADER
                     && (1..=cluster.timeline).contains(&word(&h, 4))
-                    && long(&h, 8) == seg * WAL_SEGMENT
+                    && long(&h, 8) == seg * self.segment
                     && long(&h, 24) == cluster.system_id
-                    && word(&h, 32) as u64 == WAL_SEGMENT
-                    && word(&h, 36) == BLOCK,
+                    && word(&h, 32) as u64 == self.segment
+                    && word(&h, 36) == cluster.geometry.wal_page,
                 "invalid PostgreSQL WAL header {path:?}"
             );
             // A promotion copies the old segment prefix. A standby backup does
             // not force a switch. Only bytes before the required range may
             // belong to that older timeline (xlog.c, XLogFileCopy).
             if word(&h, 4) != cluster.timeline {
-                let page = self.start.lsn / u64::from(BLOCK) * u64::from(BLOCK);
+                let block = u64::from(cluster.geometry.wal_page);
+                let page = self.start.lsn / block * block;
                 // The switch can also fall inside a page. Its original header
                 // survives, but must precede the first required record.
-                let first_segment = seg * WAL_SEGMENT;
+                let first_segment = seg * self.segment;
                 ensure!(
                     page >= first_segment && self.start.lsn > first_segment + 40,
                     "unexpected timeline in WAL header {path:?}"
                 );
                 let mut first = [0; 24];
-                file.read_exact_at(&mut first, page % WAL_SEGMENT)?;
+                file.read_exact_at(&mut first, page % self.segment)?;
                 ensure!(
                     cluster.layout.valid_page_header(&first)
                         && (word(&h, 4)..=cluster.timeline).contains(&word(&first, 4))
@@ -390,7 +440,7 @@ pub(super) fn check_label(raw: &[u8], wal: WalRange) -> Result<Option<Position>>
     ensure!(
         lsn(location)? == wal.start.lsn
             && filename.strip_suffix(')')
-                == Some(wal.filename(wal.start.lsn / WAL_SEGMENT).as_str()),
+                == Some(wal.filename(wal.start.lsn / wal.segment).as_str()),
         "START WAL LOCATION {start:?} disagrees with WAL range"
     );
     let checkpoint = lsn(field("CHECKPOINT LOCATION: ")?)?;

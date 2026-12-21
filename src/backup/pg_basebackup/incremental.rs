@@ -4,11 +4,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
 
-use super::super::postgres::{BLOCK, SEGMENT_BLOCKS};
+use super::super::postgres::Geometry;
 use super::super::{Chain, Input, SPACES};
 
 const MAGIC: u32 = 0xd3ae1f0d;
-const PAGE: u64 = BLOCK as u64;
 const PREFIX: &str = "INCREMENTAL.";
 
 fn number(s: &str) -> bool {
@@ -30,7 +29,11 @@ fn relation_name(name: &str) -> bool {
 
 /// Only global and database directories can contain incremental files.
 /// In particular an INCREMENTAL.config at the root is just a regular file.
-pub(super) fn logical_path(physical: &Path, size: u64) -> Result<Option<PathBuf>> {
+pub(super) fn logical_path(
+    physical: &Path,
+    size: u64,
+    geometry: Geometry,
+) -> Result<Option<PathBuf>> {
     let parent = physical.parent().context("missing parent directory")?;
     let global = parent == Path::new("global");
     let space = parent.starts_with(SPACES);
@@ -67,7 +70,7 @@ pub(super) fn logical_path(physical: &Path, size: u64) -> Result<Option<PathBuf>
     }
     if eligible && relation_name(filename) {
         ensure!(
-            size % PAGE == 0 && size / PAGE <= u64::from(SEGMENT_BLOCKS),
+            size % geometry.page == 0 && size / geometry.page <= u64::from(geometry.segment_blocks),
             "invalid full relation size {size} for {physical:?}"
         );
     }
@@ -89,7 +92,7 @@ struct Increment {
 }
 
 impl Increment {
-    fn load(file: Input<'_>, size: u64) -> Result<Self> {
+    fn load(file: Input<'_>, size: u64, geometry: Geometry) -> Result<Self> {
         let mut fixed = [0; 12];
         file.read_exact_at(&mut fixed, 0)?;
         let magic = u32::from_le_bytes(fixed[..4].try_into().unwrap());
@@ -97,16 +100,17 @@ impl Increment {
         let limit = u32::from_le_bytes(fixed[8..].try_into().unwrap());
         ensure!(magic == MAGIC, "bad incremental magic {magic:#x}");
         ensure!(
-            count <= SEGMENT_BLOCKS && limit <= SEGMENT_BLOCKS,
-            "incremental count {count} or limit {limit} exceeds {SEGMENT_BLOCKS}"
+            count <= geometry.segment_blocks && limit <= geometry.segment_blocks,
+            "incremental count {count} or limit {limit} exceeds {}",
+            geometry.segment_blocks
         );
         // GetIncrementalHeaderSize: empty maps are exactly 12 bytes.
         let header = if count == 0 {
             12
         } else {
-            (12 + 4 * u64::from(count)).next_multiple_of(PAGE)
+            (12 + 4 * u64::from(count)).next_multiple_of(geometry.page)
         };
-        let expected = header + u64::from(count) * PAGE;
+        let expected = header + u64::from(count) * geometry.page;
         let actual = file.len()?;
         ensure!(
             size == expected && actual == expected,
@@ -122,7 +126,10 @@ impl Increment {
         let mut blocks = Vec::with_capacity(count as usize);
         for chunk in map.chunks_exact(4) {
             let block = u32::from_le_bytes(chunk.try_into().unwrap());
-            ensure!(block < SEGMENT_BLOCKS, "out-of-range block {block}");
+            ensure!(
+                block < geometry.segment_blocks,
+                "out-of-range block {block}"
+            );
             if let Some(&last) = blocks.last() {
                 ensure!(block > last, "block {block} does not follow {last}");
             }
@@ -139,6 +146,7 @@ impl Increment {
 /// Slot zero is the nearest plain file. The remaining slots correspond to
 /// consecutive layers, oldest first. Only changed block numbers are stored.
 pub(super) struct Relation {
+    geometry: Geometry,
     base_blocks: u32,
     increments: Vec<Increment>,
 }
@@ -150,15 +158,16 @@ struct Span {
 }
 
 impl Relation {
-    pub fn from_plain(size: u64) -> Self {
+    pub fn from_plain(size: u64, geometry: Geometry) -> Self {
         Self {
-            base_blocks: (size / PAGE) as u32,
+            geometry,
+            base_blocks: (size / geometry.page) as u32,
             increments: Vec::new(),
         }
     }
 
     pub fn append(&mut self, path: &Path, file: Input<'_>, size: u64) -> Result<()> {
-        let increment = Increment::load(file, size)
+        let increment = Increment::load(file, size, self.geometry)
             .with_context(|| format!("invalid incremental {}", path.display()))?;
         self.increments.push(increment);
         Ok(())
@@ -167,7 +176,7 @@ impl Relation {
     pub fn len(&self) -> u64 {
         let latest = self.increments.last().unwrap();
         let blocks = latest.limit.max(latest.blocks.last().map_or(0, |b| b + 1));
-        u64::from(blocks) * PAGE
+        u64::from(blocks) * self.geometry.page
     }
 
     // A miss can extend only to the next change in this layer. Critically,
@@ -182,7 +191,7 @@ impl Relation {
                     }
                     return Span {
                         end: stop,
-                        source: Some((index + 1, inc.header + i as u64 * PAGE)),
+                        source: Some((index + 1, inc.header + i as u64 * self.geometry.page)),
                     };
                 }
                 Err(i) => {
@@ -201,7 +210,7 @@ impl Relation {
         if first < self.base_blocks {
             Span {
                 end: end.min(self.base_blocks),
-                source: Some((0, u64::from(first) * PAGE)),
+                source: Some((0, u64::from(first) * self.geometry.page)),
             }
         } else {
             Span { end, source: None }
@@ -220,12 +229,12 @@ impl Relation {
         let first = chain.roots().len() - self.increments.len() - 1;
         let roots = &chain.roots()[first..];
         let mut files: Vec<Option<Input<'_>>> = (0..roots.len()).map(|_| None).collect();
-        let end = (offset + out.len() as u64).div_ceil(PAGE) as u32;
+        let end = (offset + out.len() as u64).div_ceil(self.geometry.page) as u32;
         while !out.is_empty() {
-            let span = self.span((offset / PAGE) as u32, end);
+            let span = self.span((offset / self.geometry.page) as u32, end);
             let length = out
                 .len()
-                .min((u64::from(span.end) * PAGE - offset) as usize);
+                .min((u64::from(span.end) * self.geometry.page - offset) as usize);
             let (run, rest) = out.split_at_mut(length);
             if let Some((slot, position)) = span.source {
                 if files[slot].is_none() {
@@ -238,7 +247,7 @@ impl Relation {
                         format!("open {} in {}", name.display(), roots[slot].display())
                     })?);
                 }
-                let physical = position + offset % PAGE;
+                let physical = position + offset % self.geometry.page;
                 files[slot]
                     .as_ref()
                     .unwrap()

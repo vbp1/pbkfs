@@ -158,11 +158,11 @@ pub fn write_index(root: &Path, mut out: impl Write) -> Result<()> {
     };
     let version = open(Path::new(VERSION))?;
     ensure!(version.len()? <= 3, "invalid PG_VERSION");
-    let _cluster = Cluster::parse(
+    let cluster = Cluster::parse(
         &version.read_all(version.len()?)?,
         &open(Path::new(CONTROL))?.read_all(8192)?,
     )?;
-    let block = u64::from(postgres::BLOCK);
+    let block = cluster.geometry.page;
     // Visit a compressed archive in decoded order rather than hash-map order.
     let mut ordered = Vec::new();
     for (rel, size) in files {

@@ -61,9 +61,10 @@ impl Source {
             let root = &chain.roots[i];
             let mut next = HashMap::with_capacity(layer.files.len());
             for (physical, size) in layer.files {
-                let (rel, entry) = if let Some(rel) = logical_path(&physical, size)? {
+                let (rel, entry) = if let Some(rel) = logical_path(&physical, size, layer.geometry)?
+                {
                     let mut relation = match files.remove(&rel) {
-                        Some(Entry::Plain(len)) => Relation::from_plain(len),
+                        Some(Entry::Plain(len)) => Relation::from_plain(len, layer.geometry),
                         Some(Entry::Incremental(parent)) => parent,
                         _ => bail!(
                             "missing full-file ancestry for {}",

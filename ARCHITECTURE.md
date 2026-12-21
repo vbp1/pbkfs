@@ -140,15 +140,18 @@ Sync a unique temporary file in the diff, rename it over the binding, then
 sync the directory before publishing the mount marker and starting FUSE.
 An interrupted replacement leaves the old or new binding authoritative;
 ignore temporary files. A missing binding is not inferred from those files.
-Formats 2, 3 and 4 accept both patch versions and both forms of the truncate
+Formats 2 through 5 accept both patch versions and both forms of the truncate
 marker. Mount checks path identities; PBKFS validates delta headers on open.
 
-**Native relation rename (directory versions 3 and 4).** Under both relation locks,
-build a self-contained pair of delta files and a zero-base length marker in
-`pbk_diff/.pbkfs-rename-<uuid>`. This operation can temporarily require space
-for the whole relation segment. Sync the files and staging directory before
-replacing the names. Keep the old files for rollback until FUSE publishes the
-new name and retires any old destination inode. Sync the affected directories
+**Native relation staging (directory versions 3–5).** Under the affected
+relation locks, build the new delta pair and length marker in a private
+`pbk_diff/.pbkfs-rename-<uuid>` directory. Renames and whole-file replacements
+use a zero-base marker and can temporarily require space for the whole
+relation segment. Truncating inside a slot keeps the inherited prefix and
+requires space for retained delta slots and the new boundary page only.
+Sync the files and staging directory before
+replacing the names. Keep the old files for rollback through publication,
+including inode retirement on FUSE rename. Sync the affected directories
 before removing the staging area. This group of renames is not crash-atomic.
 A surviving staging directory blocks native reuse before binding publication;
 there is no automatic replay of a partially published pair.
@@ -199,6 +202,15 @@ cluster identity, immediate parent start LSN and non-overlapping WAL ranges.
 WAL magic and flag mask in `postgres.rs`. PostgreSQL 19 adds SLRU geometry and
 separates the initial and current checksum settings. Both are validated; the
 current setting must match across the chain. Mixing major versions is rejected.
+All layers must agree on the data page size (1–32 KiB), relation segment
+length (1–16,777,216 pages), WAL page size (1–64 KiB) and WAL segment size
+(1–1024 MiB). Page sizes and WAL segment sizes must be powers of two. These
+are reader limits, not a list of qualified builds. Check TOAST and large
+object sizes against the data page size. Use data pages for incremental
+header alignment, block maps, S3 index prefixes and byte ranges. For WAL,
+derive the number of segments per 4 GiB log ID from the segment size and
+verify long page headers against the same geometry.
+
 The last layer must contain the required WAL segments. A segment or page header
 copied from an earlier timeline before the start record is allowed. Each layer
 has one WAL range. A promotion between layers requires the exact parent TLI and
@@ -376,7 +388,41 @@ copy in a parent backup must not extend the size of an ordinary file.
 ### PostgreSQL datafiles: delta storage (`.patch` + `.full`)
 Datafiles are optimized to avoid whole-file copy-up and to keep diffs compact.
 
-PBKFS splits writes at 8 KiB page boundaries and stores a delta per page:
+PBKFS splits writes at 8 KiB boundaries independently of native `BLCKSZ`.
+Only the bytes beyond a confirmed source EOF are zero-padded in a partial
+slot. Its dictionary remains the padded original on extension. An unmarked
+native relation with a partial source slot uses the greater of source length
+and sparse backing file length. New relations use the backing file length.
+An aligned native source normally uses a marker for extensions. Older
+`Overlay::write` calls could leave a whole file in the diff. Keep reading
+its allocated pages below the surviving boundary, including through a
+detached handle, and preserve any longer backing file. A legacy empty
+whole-file copy masks inherited pages with zeros, without changing the
+original logical length. A missing file does not. Sources ending in a
+partial slot were never supported by those writers: their sparse backing
+file supplies only a length. Never infer EOF from the slot count.
+Rewrites keep native FULL slots as FULL, avoiding reliance on hole punching.
+Whole-file replacements stage the complete relation and its marker under the
+same exclusive lock and rollback protocol as native renames. When reverting
+a legacy page would expose a different backing file, a v2 PATCH writes the
+original first byte at offset zero and leaves all other base bytes intact.
+Native writes take an exclusive per-relation lock, including in-place writes
+that can grow the FULL file. The writer saves both delta file lengths and all
+existing slots overlapped by the write. If writing slots or publishing EOF
+fails, it invalidates the bitmap and restores lengths and changed regions,
+leaving untouched holes sparse. It restores FULL before PATCH. Rollback
+errors are reported. This does not make a multi-page write or a power loss
+atomic.
+
+When a truncate needs a partial boundary page, stage the retained slots
+with their original patch header, a zero-padded FULL boundary page and its
+FULL_REF. Publish both files and the marker together under the relation lock.
+An existing backing inode stays open; resize it last, preserving an empty
+legacy mask. If preparation fails, no live slot has changed. If publication
+fails before the resize commits, restore the original names in reverse order.
+No binding, marker or delta format changes are required.
+
+PBKFS stores a delta per 8 KiB page:
 - It computes the “base page” by reading from backup layers only (ignoring any diff copy) to ensure deltas are relative to immutable backup data.
 - It applies the write chunk to the base page and computes a delta:
   - **Empty** (no changes): slot is cleared.
@@ -398,7 +444,7 @@ The patch file is a sparse, fixed-slot index keyed by PostgreSQL block number (`
 - `magic` (8 bytes): `PBKPATCH`
 - `version` (u16 LE): `2` for legacy slots only, `3` to allow `PATCH_LZ4` alongside all legacy kinds
 - `flags` (u16 LE): currently `0`
-- `page_size` (u32 LE): `8192` (PostgreSQL `BLCKSZ`)
+- `page_size` (u32 LE): `8192` (PBKFS delta page size, independent of native `BLCKSZ`)
 - `slot_size` (u32 LE): `512`
 - remaining bytes: reserved/zero
 

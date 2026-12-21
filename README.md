@@ -58,8 +58,12 @@ cap the effective values. PBKFS does not change the kernel's readahead window.
 
 Use local or [S3](#s3-for-pg_basebackup), immutable, trusted `pg_basebackup` directories on Linux x86-64:
 a FULL, then its direct incremental descendants in order. Use the same
-cluster, checksum setting, 8 KiB pages, 1 GiB relation segments and
-16 MiB WAL segments. Keep the manifest in each directory and all required WAL
+cluster, checksum setting, page sizes and segment sizes throughout the chain.
+PBKFS reads data and WAL geometry from `global/pg_control`. Start PostgreSQL
+with a matching build. Real-server tests cover data and WAL pages of 4, 8
+and 16 KiB, 128-page and standard 1 GiB relation segments, and 4, 16 and
+32 MiB WAL segments. See [format limits](ARCHITECTURE.md#native-postgresql-1719-source).
+Keep the manifest in each directory and all required WAL
 in the last one. Use plain or tar directories, including PostgreSQL gzip, LZ4
 and Zstandard compression.
 Use one PostgreSQL major version throughout the chain, including the server
@@ -296,7 +300,8 @@ binary and the same backup chain. It will not include later writes.
   and syncs its directory before mounting. After interruption only the published
   binding counts. Never promote a leftover temporary file. `--force` cannot
   override an incompatible format or a source mismatch.
-- **Interrupted native relation rename:** A `.pbkfs-rename-*` directory in
+- **Interrupted native relation rename, replacement or partial-block truncate:**
+  A `.pbkfs-rename-*` directory in
   the root of a v3, v4 or v5 diff blocks remount, including with `--force`. Keep the
   entire diff for investigation. Restore a known consistent copy of the diff
   or start with a fresh one; a fresh diff will not contain your local writes.

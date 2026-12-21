@@ -152,12 +152,6 @@ impl BackupSource<'_> {
     }
 
     pub(super) fn relation_len(&self, rel: &Path) -> Result<Option<RelationLength>> {
-        if let Some(source) = self.0.native() {
-            return Ok(source.len(rel).map(|len| RelationLength {
-                blocks: Some(len / PAGE_SIZE as u64),
-                bytes: Some(len),
-            }));
-        }
         let Some(meta) = self.0.top_layer_datafile_meta(rel) else {
             return Ok(None);
         };
@@ -266,13 +260,19 @@ impl BackupSource<'_> {
         let overlay = self.0;
         if let Some(native) = overlay.native() {
             let offset = overlay.block_offset(block_idx);
-            if native.len(rel).is_none_or(|len| offset >= len) {
+            let len = native.len(rel).unwrap_or(0);
+            if offset >= len {
                 return Ok([0; PAGE_SIZE]);
             }
             let page = native
                 .read_range(rel, offset, PAGE_SIZE)?
                 .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
-            return Ok(page.as_slice().try_into()?);
+            // Only bytes beyond the known logical EOF are zero padding.
+            anyhow::ensure!(
+                page.len() as u64 == (len - offset).min(PAGE_SIZE as u64),
+                "short native page {rel:?} at {offset}"
+            );
+            return Ok(overlay.pad_block(&page));
         }
         for source in self.page_sources(rel)?.iter() {
             let layer = &overlay.inner.layers[source.layer];
