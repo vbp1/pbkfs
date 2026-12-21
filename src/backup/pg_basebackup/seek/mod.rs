@@ -44,7 +44,7 @@ struct Budget {
 impl Budget {
     fn reserve(&self, n: u64) -> bool {
         self.available
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_sub(n))
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_sub(n))
             .is_ok()
     }
     fn check(&self) -> io::Result<()> {

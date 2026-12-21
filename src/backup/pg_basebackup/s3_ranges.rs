@@ -21,7 +21,7 @@ impl Ranges {
     }
     pub(super) fn restore(file: &File, total: u64) -> io::Result<Self> {
         let len = file.metadata()?.len() - HASH;
-        if len % WIDTH != 0 {
+        if !len.is_multiple_of(WIDTH) {
             return Err(invalid("truncated range slot"));
         }
         let mut r = Self::default();

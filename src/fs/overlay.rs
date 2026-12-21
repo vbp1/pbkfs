@@ -840,7 +840,7 @@ impl Overlay {
                     && patch % slot == 0
                     && patch / slot - 1 <= blocks
                     && full >= FULL_HEADER_SIZE
-                    && (full - FULL_HEADER_SIZE) % page == 0
+                    && (full - FULL_HEADER_SIZE).is_multiple_of(page)
                     && (full - FULL_HEADER_SIZE) / page <= blocks
             }
             _ => false,

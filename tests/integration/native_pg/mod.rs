@@ -383,8 +383,9 @@ pub fn suite(gate: &str, remote: bool) -> Result<()> {
         if libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0 {
             return Err(io::Error::last_os_error().into());
         }
+        let handler = interrupt as *const () as libc::sighandler_t;
         for sig in [libc::SIGINT, libc::SIGHUP, libc::SIGTERM] {
-            if libc::signal(sig, interrupt as libc::sighandler_t) == libc::SIG_ERR {
+            if libc::signal(sig, handler) == libc::SIG_ERR {
                 return Err(io::Error::last_os_error().into());
             }
         }

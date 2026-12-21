@@ -113,7 +113,7 @@ impl FsWorkerMetricsInner {
             .store(latency_us, Ordering::Relaxed);
 
         let total = self.tasks_total.load(Ordering::Relaxed);
-        if !ok || total % 1000 == 0 {
+        if !ok || total.is_multiple_of(1000) {
             let snapshot = self.snapshot();
             crate::logging::log_fs_worker_pool_metrics(
                 crate::logging::FsWorkerPoolSnapshot {

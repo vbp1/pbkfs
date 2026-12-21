@@ -7,16 +7,6 @@ on:
       - main
 
 jobs:
-  msrv:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.85.1
-      - name: Check minimum supported Rust version
-        run: cargo +1.85.1 check --locked --all-targets --all-features
-
   build:
     runs-on: ubuntu-latest
     steps:

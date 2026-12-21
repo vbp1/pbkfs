@@ -14,14 +14,14 @@ pub(crate) fn crc32c(data: &[u8]) -> u32 {
 unsafe fn sse42(data: &[u8]) -> u32 {
     use std::arch::x86_64::{_mm_crc32_u64, _mm_crc32_u8};
 
-    let mut words = data.chunks_exact(8);
+    let (words, tail) = data.as_chunks::<8>();
     let mut crc = u64::from(!0u32);
-    for word in &mut words {
-        let value = u64::from_le_bytes(word.try_into().unwrap());
+    for &word in words {
+        let value = u64::from_le_bytes(word);
         crc = _mm_crc32_u64(crc, value);
     }
     let mut crc = crc as u32;
-    for &byte in words.remainder() {
+    for &byte in tail {
         crc = _mm_crc32_u8(crc, byte);
     }
     !crc

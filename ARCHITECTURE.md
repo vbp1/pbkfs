@@ -13,7 +13,7 @@ pbkfs is a Rust FUSE filesystem that exposes a `pg_probackup` or PostgreSQL 17â€
 - Acting as a general purpose overlay filesystem (pbkfs is tuned to PostgreSQL + pg_probackup layouts).
 
 ## Tech stack
-- Language/runtime: Rust 1.100.1 (edition 2021). CI also checks the minimum supported Rust version (`rust-version = "1.85.1"`).
+- Language/runtime: Rust 1.100.1 (edition 2021). The pinned toolchain and minimum supported Rust version match.
 - CLI: `clap` v4 (derive).
 - FUSE: `fuser` v0.20 (multiple receivers sharing one FUSE descriptor).
 - Logging/metrics: `tracing` + `tracing-subscriber` (text/json).

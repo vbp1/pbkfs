@@ -154,7 +154,7 @@ impl DetachedRelation {
 
     pub(crate) fn truncate(&mut self, overlay: &Overlay, len: u64) -> Result<()> {
         let block = len / BLOCK;
-        if len % BLOCK != 0 && self.changed.contains(&block) {
+        if !len.is_multiple_of(BLOCK) && self.changed.contains(&block) {
             self.write(overlay, len, &[0; PAGE_SIZE][(len % BLOCK) as usize..])?;
         }
         self.changed.split_off(&len.div_ceil(BLOCK));

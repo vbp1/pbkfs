@@ -110,7 +110,7 @@ impl Overlay {
         let mut patch_file = None;
         let mut full_file = None;
         let mut patches = Vec::new();
-        for (index, page) in out.chunks_exact_mut(PAGE_SIZE).enumerate() {
+        for (index, page) in out.as_chunks_mut::<PAGE_SIZE>().0.iter_mut().enumerate() {
             let block = first + index as u64;
             if bitmap.get(block) == 0 {
                 continue;
@@ -125,7 +125,7 @@ impl Overlay {
                         Some(file) => file,
                         None => full_file.insert(self.full_reader(&full)?),
                     };
-                    read_full_page_into(file, block, page.try_into()?)?;
+                    read_full_page_into(file, block, page)?;
                     filled[index] = true;
                 }
                 2 => {

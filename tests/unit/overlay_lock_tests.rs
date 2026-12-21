@@ -16,7 +16,7 @@ fn range_io_releases_every_key() -> crate::Result<()> {
     let rel = Path::new("12345");
     let mut data = vec![0; 128 * PAGE_SIZE];
     fs::write(base.path().join(rel), &data)?;
-    for page in data.chunks_exact_mut(PAGE_SIZE) {
+    for page in data.as_chunks_mut::<PAGE_SIZE>().0 {
         page[7] = 42;
     }
     overlay.write_at(rel, 0, &data)?;

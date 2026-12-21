@@ -2284,7 +2284,7 @@ mod header_map {
                     start.wait();
                     let bytes = overlay.read_range(REL, 0, 130 * BLCKSZ).unwrap().unwrap();
                     assert_eq!(bytes.len(), 130 * BLCKSZ);
-                    for (i, page) in bytes.chunks_exact(BLCKSZ).enumerate() {
+                    for (i, page) in bytes.as_chunks::<BLCKSZ>().0.iter().enumerate() {
                         assert!(page.iter().all(|b| *b == b'A' + i as u8));
                     }
                 });

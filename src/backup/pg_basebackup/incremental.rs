@@ -70,7 +70,8 @@ pub(super) fn logical_path(
     }
     if eligible && relation_name(filename) {
         ensure!(
-            size % geometry.page == 0 && size / geometry.page <= u64::from(geometry.segment_blocks),
+            size.is_multiple_of(geometry.page)
+                && size / geometry.page <= u64::from(geometry.segment_blocks),
             "invalid full relation size {size} for {physical:?}"
         );
     }
@@ -124,8 +125,8 @@ impl Increment {
             "nonzero incremental header padding"
         );
         let mut blocks = Vec::with_capacity(count as usize);
-        for chunk in map.chunks_exact(4) {
-            let block = u32::from_le_bytes(chunk.try_into().unwrap());
+        for &chunk in map.as_chunks::<4>().0 {
+            let block = u32::from_le_bytes(chunk);
             ensure!(
                 block < geometry.segment_blocks,
                 "out-of-range block {block}"

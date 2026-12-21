@@ -66,11 +66,8 @@ impl Entry {
     }
     fn header(self) -> [u8; 32] {
         let mut bytes = [0; 32];
-        for (b, n) in
-            bytes
-                .chunks_exact_mut(8)
-                .zip([self.logical, self.compressed, self.packed, self.pages])
-        {
+        let fields = [self.logical, self.compressed, self.packed, self.pages];
+        for (b, n) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(fields) {
             b.copy_from_slice(&n.to_le_bytes());
         }
         bytes

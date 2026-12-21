@@ -14,7 +14,7 @@ pub(super) struct Slot(Arc<AtomicU64>, u64);
 impl Slot {
     pub(super) fn take(counter: &Arc<AtomicU64>, n: u64) -> Option<Self> {
         counter
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_sub(n))
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_sub(n))
             .ok()
             .map(|_| Self(counter.clone(), n))
     }
