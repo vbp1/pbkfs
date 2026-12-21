@@ -1,4 +1,4 @@
-"""Real plain PostgreSQL 18 backup chain vs. pbkfs, with private PGDATA and socket."""
+"""Real plain PostgreSQL 17–19 backup chain vs. pbkfs, with private PGDATA and socket."""
 
 import argparse
 import ctypes
@@ -298,7 +298,7 @@ class Mount:
             self.process = None
             run(*args)
         require(self.target in mounts(self.root), f"not mounted on return: {args}")
-        require((self.target / "PG_VERSION").read_bytes() == b"18\n", "wrong PG_VERSION")
+        require((self.target / "PG_VERSION").read_bytes() == f"{EXPECTED_MAJOR}\n".encode(), "wrong PG_VERSION")
         record = json.loads((self.target / ".pbkfs/worker.pid").read_bytes())
         self.pid = record["pid"]
         require(self.pid in children() and record["diff_dir"] == str(self.diff), record)
@@ -589,9 +589,12 @@ def interrupted(sig, frame):
 
 
 def main():
+    global EXPECTED_MAJOR
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--large", action="store_true", help="1M rows, update both sides of the 1 GiB boundary")
+    parser.add_argument("--major", choices=("17", "18", "19"), default="18", help="expected PostgreSQL major version")
     args = parser.parse_args()
+    EXPECTED_MAJOR = args.major
     require(sys.platform == "linux" and os.geteuid() != 0, "requires a non-root Linux user")
     require(sys.version_info >= (3, 9), "requires Python 3.9+")
     require(PBKFS.is_absolute() and PBKFS.is_file() and os.access(PBKFS, os.X_OK),
@@ -607,7 +610,7 @@ def main():
     os.environ["LC_ALL"] = "C"
     for tool in ("postgres", "initdb", "psql", "pg_basebackup", "pg_combinebackup", "pg_verifybackup", "pg_waldump"):
         version = run(tool, "--version", stdout=sp.PIPE, text=True).stdout.strip()
-        require(re.search(r"\(PostgreSQL\) 18\b", version), f"need PostgreSQL 18, got {version}")
+        require(re.search(rf"\(PostgreSQL\) {EXPECTED_MAJOR}\b", version), f"need PostgreSQL {EXPECTED_MAJOR}, got {version}")
         print(version)
     help_text = run(PBKFS, "mount", "--help", stdout=sp.PIPE).stdout
     require(b"--pg-basebackup" in help_text, f"{PBKFS} lacks mount --pg-basebackup")
@@ -619,7 +622,7 @@ def main():
     parent = Path(os.environ.get("TMPDIR", "/tmp")).resolve(strict=True)
     require(re.fullmatch(r"/[a-zA-Z0-9_./-]*", str(parent)), f"need a simple TMPDIR path: {parent}")
     os.umask(0o077)
-    root = Path(tempfile.mkdtemp(prefix="pbkfs-pg18-", dir=parent))
+    root = Path(tempfile.mkdtemp(prefix=f"pbkfs-pg{EXPECTED_MAJOR}-", dir=parent))
     signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
     try:
         for sig in signals:

@@ -6,7 +6,7 @@ See [acceptance results](acceptance.md) for test coverage, measured timings and 
 
 ## Goal and accepted scope
 
-Mount an existing local PostgreSQL 18 plain FULL, optionally followed by one or more incremental backups, as writable PGDATA without running pg_probackup, combining the chain on disk or modifying any input. Use one timeline, 8192-byte blocks, standard 1 GiB segments, consistent data checksums and the WAL supplied by the final backup. Do not infer the parent from directory names. Defer PG17/19 qualification, archive formats, object storage, nonstandard layouts, external tablespaces and symlinks.
+Mount an existing local PostgreSQL 17, 18 or 19 plain FULL, optionally followed by one or more incremental backups, as writable PGDATA without running pg_probackup, combining the chain on disk or modifying any input. Use one timeline, 8192-byte blocks, standard 1 GiB segments, consistent data checksums and the WAL supplied by the final backup. Do not infer the parent from directory names. Defer archive formats, object storage, nonstandard layouts, external tablespaces and symlinks.
 
 The first mount accepts repeated `--pg-basebackup` paths from oldest to newest instead of `--pbk-store`, `--instance` and `--backup-id`. The target and diff options stay unchanged. On reuse, require the same source identity. Validate structure and chain membership every time; run full data verification separately with the matching pg_verifybackup. Use trusted, previously verified immutable inputs. Never treat a successful mount as a data integrity check.
 
@@ -14,7 +14,7 @@ The separate experiment in the primary checkout (`specs/research/pg-basebackup-e
 
 ## 1. Establish the compatibility baseline
 
-- Pin source and compiler using the branch, Cargo.lock and rust-toolchain.toml. Keep build and test work on the offload host, isolated from ongoing measurements. Use the existing PostgreSQL 18 image for isolated synthetic chains. Do not reuse a running database or write into an existing backup store.
+- Pin source and compiler using the branch, Cargo.lock and rust-toolchain.toml. Keep build and test work on the offload host, isolated from ongoing measurements. Use separate matching PostgreSQL images for isolated synthetic chains. See [version qualification](qualification.md). Do not reuse a running database or write into an existing backup store.
 - Capture the release profile `unit_fs_overlay_tests` and `integration_mount_perf_tests` before changes. The latter is a smoke check, not a throughput benchmark. Preserve the source input hashes and output in `logs/`. Compare identical workloads after extraction. Require the real pg_probackup e2e separately for the completed adapter.
 - Characterize the current FUSE projection via `tests/unit/backup_namespace_tests.rs` before moving it: metadata-only empty relations, obsolete relations and forks, top-layer WAL, hidden database_map, diff precedence and whiteouts. Instantiate the existing FUSE adapter without requiring a kernel mount for this unit check.
 

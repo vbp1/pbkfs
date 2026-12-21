@@ -1,4 +1,4 @@
-//! On-disk offsets for PostgreSQL 18, x86-64, default build geometry.
+//! On-disk offsets for PostgreSQL 17–19, x86-64, default build geometry.
 
 use std::collections::HashMap;
 use std::os::unix::fs::FileExt;
@@ -21,38 +21,96 @@ fn long(data: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(data[offset..offset + 8].try_into().unwrap())
 }
 
+// catalog/pg_control.h, catalog/catversion.h and access/xlog_internal.h.
+// The control file has no field offsets on disk. Select the layout from
+// PG_VERSION, never by trying several CRC positions until one matches.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Layout {
+    control: u32,
+    catalog: u32,
+    crc: usize,
+    align: usize,
+    wal_magic: u16,
+    wal_flags: u16,
+}
+
+impl Layout {
+    fn for_version(version: &[u8]) -> Result<Self> {
+        Ok(match version {
+            b"17\n" => Self {
+                control: 1700,
+                catalog: 202406281,
+                crc: 288,
+                align: 204,
+                wal_magic: 0xd116,
+                wal_flags: 0xf,
+            },
+            b"18\n" => Self {
+                control: 1800,
+                catalog: 202506291,
+                crc: 292,
+                align: 204,
+                wal_magic: 0xd118,
+                wal_flags: 0xf,
+            },
+            b"19\n" => Self {
+                control: 1905,
+                catalog: 202610061,
+                crc: 308,
+                align: 212,
+                wal_magic: 0xd122,
+                wal_flags: 0x7,
+            },
+            _ => anyhow::bail!("expected PG_VERSION 17, 18 or 19, got {version:?}"),
+        })
+    }
+
+    fn valid_page_header(self, page: &[u8]) -> bool {
+        let magic = u16::from_le_bytes([page[0], page[1]]);
+        let flags = u16::from_le_bytes([page[2], page[3]]);
+        magic == self.wal_magic && flags & !self.wal_flags == 0
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Cluster {
+    layout: Layout,
     pub system_id: u64,
     pub timeline: u32,
     checksum_version: u32,
 }
 
 impl Cluster {
-    pub fn parse(data: &[u8]) -> Result<Self> {
+    pub fn parse(version: &[u8], data: &[u8]) -> Result<Self> {
         // catalog/pg_control.h: ControlFileData, through offsetof(crc).
         ensure!(
             data.len() == 8192,
             "pg_control length {}, expected 8192",
             data.len()
         );
-        let crc = crc32c(&data[..292]);
+        let layout = Layout::for_version(version)?;
+        let crc = crc32c(&data[..layout.crc]);
         ensure!(
-            word(data, 292) == crc,
-            "pg_control CRC32C mismatch, computed {crc:08x}"
+            word(data, layout.crc) == crc,
+            "pg_control CRC32C mismatch for PG_VERSION {version:?}, computed {crc:08x}"
         );
+        let align = layout.align;
+        let pg19 = version == b"19\n";
+        // PG19 adds slru_pages_per_segment before xlog_blcksz and a
+        // separate initial checksum state before the active version.
+        let wal = align + if pg19 { 24 } else { 20 };
         for (offset, field, expected) in [
-            (8, "pg_control_version", 1800),
-            (12, "catalog_version_no", 202506291),
-            (204, "maxAlign", 8),
-            (216, "blcksz", BLOCK),
-            (220, "relseg_size", SEGMENT_BLOCKS),
-            (224, "xlog_blcksz", BLOCK),
-            (228, "xlog_seg_size", WAL_SEGMENT as u32),
-            (232, "nameDataLen", 64),
-            (236, "indexMaxKeys", 32),
-            (240, "toast_max_chunk_size", 1996),
-            (244, "loblksize", 2048),
+            (8, "pg_control_version", layout.control),
+            (12, "catalog_version_no", layout.catalog),
+            (align, "maxAlign", 8),
+            (align + 12, "blcksz", BLOCK),
+            (align + 16, "relseg_size", SEGMENT_BLOCKS),
+            (wal, "xlog_blcksz", BLOCK),
+            (wal + 4, "xlog_seg_size", WAL_SEGMENT as u32),
+            (wal + 8, "nameDataLen", 64),
+            (wal + 12, "indexMaxKeys", 32),
+            (wal + 16, "toast_max_chunk_size", 1996),
+            (wal + 20, "loblksize", 2048),
         ] {
             let actual = word(data, offset);
             ensure!(
@@ -61,12 +119,26 @@ impl Cluster {
             );
         }
         ensure!(
-            long(data, 208) == 1234567.0f64.to_bits() && data[248] == 1,
+            long(data, align + 4) == 1234567.0f64.to_bits() && data[wal + 24] == 1,
             "expected x86-64 floatFormat and float8ByVal"
         );
         let system_id = long(data, 0);
         let timeline = word(data, 48); // checkPointCopy.ThisTimeLineID
-        let checksum_version = word(data, 252);
+        let checksum_version = if pg19 {
+            let slru = word(data, align + 20);
+            ensure!(
+                slru == 32,
+                "unsupported slru_pages_per_segment {slru}, expected 32"
+            );
+            let initial = word(data, wal + 28);
+            ensure!(
+                initial <= 1,
+                "unsupported data_checksum_version_init {initial}"
+            );
+            word(data, wal + 32)
+        } else {
+            word(data, wal + 28)
+        };
         ensure!(
             system_id != 0 && timeline != 0,
             "invalid system identifier {system_id} or timeline {timeline}"
@@ -76,6 +148,7 @@ impl Cluster {
             "unsupported data_checksum_version {checksum_version}"
         );
         Ok(Self {
+            layout,
             system_id,
             timeline,
             checksum_version,
@@ -160,18 +233,16 @@ impl WalRange {
             let file = open_input(&root.join(&path))?;
             file.read_exact_at(&mut h, 0)
                 .with_context(|| format!("read WAL header {path:?}"))?;
-            let magic = u16::from_le_bytes([h[0], h[1]]);
             let info = u16::from_le_bytes([h[2], h[3]]);
             ensure!(
-                magic == 0xd118
+                cluster.layout.valid_page_header(&h)
                     && info & 0x0002 != 0 // XLP_LONG_HEADER
-                    && info & !0x000f == 0 // XLP_ALL_FLAGS
                     && (1..=cluster.timeline).contains(&word(&h, 4))
                     && long(&h, 8) == seg * WAL_SEGMENT
                     && long(&h, 24) == cluster.system_id
                     && word(&h, 32) as u64 == WAL_SEGMENT
                     && word(&h, 36) == BLOCK,
-                "invalid PostgreSQL 18 WAL header {path:?}"
+                "invalid PostgreSQL WAL header {path:?}"
             );
             // A promotion copies the old segment prefix. A standby backup does
             // not force a switch. Only bytes before the required range may
@@ -188,7 +259,7 @@ impl WalRange {
                 let mut first = [0; 24];
                 file.read_exact_at(&mut first, page % WAL_SEGMENT)?;
                 ensure!(
-                    word(&first, 0) & 0xffff == 0xd118
+                    cluster.layout.valid_page_header(&first)
                         && (word(&h, 4)..=cluster.timeline).contains(&word(&first, 4))
                         && (word(&first, 4) == cluster.timeline || self.start.lsn > page + 24)
                         && long(&first, 8) == page,

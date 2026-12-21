@@ -1,10 +1,10 @@
-//! PostgreSQL 18 plain backups, ordered FULL first. Inputs must be immutable
+//! PostgreSQL 17–19 plain backups, ordered FULL first. Inputs must be immutable
 //! and independently verified with pg_verifybackup: loading checks structure
 //! and recovery metadata, not relation contents or WAL records.
 
 use crate::fs::crc32c;
 mod manifest;
-mod pg18;
+mod postgres;
 mod source;
 pub use source::Source;
 
@@ -18,7 +18,7 @@ use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use walkdir::WalkDir;
 
-use pg18::{Cluster, WalRange};
+use postgres::{Cluster, WalRange};
 
 const MANIFEST: &str = "backup_manifest";
 const LABEL: &str = "backup_label";
@@ -158,17 +158,13 @@ impl Inventory {
             Ok(data)
         };
         let version = read(VERSION, 3).context(VERSION)?;
-        ensure!(
-            version == b"18\n",
-            "expected PG_VERSION 18, got {version:?}"
-        );
         let control = read(CONTROL, 8192).context(CONTROL)?;
-        let cluster = Cluster::parse(&control).context(CONTROL)?;
+        let cluster = Cluster::parse(&version, &control).context(CONTROL)?;
         let label = read(LABEL, 11024).context(LABEL)?;
         let manifest = read(MANIFEST, isize::MAX as u64).context(MANIFEST)?;
         let wal = manifest::validate(&manifest, &files, cluster, &version, &control, &label)
             .context(MANIFEST)?;
-        let parent = pg18::check_label(&label, wal).context(LABEL)?;
+        let parent = postgres::check_label(&label, wal).context(LABEL)?;
         ensure!(parent == previous.map(|(_, range)| range.start),
             "expected FULL then incremental backups in order: parent {parent:?}, previous {previous:?}");
         if let Some((expected, range)) = previous {

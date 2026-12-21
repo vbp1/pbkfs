@@ -1,6 +1,6 @@
 # pbkfs architecture
 
-pbkfs is a Rust FUSE filesystem that exposes a `pg_probackup` or PostgreSQL 18 plain backup chain as a PostgreSQL-ready data directory. The original backup store stays immutable; all modifications are redirected into a writable *diff* directory via a copy-on-write overlay.
+pbkfs is a Rust FUSE filesystem that exposes a `pg_probackup` or PostgreSQL 17–19 plain backup chain as a PostgreSQL-ready data directory. The original backup store stays immutable; all modifications are redirected into a writable *diff* directory via a copy-on-write overlay.
 
 ## Goals
 - Mount `pg_probackup` and plain `pg_basebackup` FULL + incremental chains as a readable PostgreSQL data directory.
@@ -131,12 +131,16 @@ does not prove they can read every file. See the
 - Writes go to `pbk_diff` only.
 - The overlay exposes a PostgreSQL-shaped directory tree at the mountpoint.
 
-### Native PostgreSQL 18 source
+### Native PostgreSQL 17–19 source
 
 `src/backup/pg_basebackup/` is the native reader. Before creating worker files,
 `Chain::load` inventories each plain directory and checks the manifest v2
 checksum, `PG_VERSION`, `backup_label`, `global/pg_control` CRC and geometry,
 cluster identity, immediate parent start LSN and non-overlapping WAL ranges.
+`PG_VERSION` selects the x86-64 control layout, catalog version, CRC offset,
+WAL magic and flag mask in `postgres.rs`. PostgreSQL 19 adds SLRU geometry and
+separates the initial and current checksum settings. Both are validated; the
+current setting must match across the chain. Mixing major versions is rejected.
 The last layer must contain the required WAL segments. A segment or page header
 copied from an earlier timeline before the start record is allowed; the chain
 itself must stay on one timeline. The per-layer binding fingerprint covers the

@@ -1,4 +1,4 @@
-//! PG18 pg_combinebackup/reconstruct.c semantics without a dense source map.
+//! PG17–19 pg_combinebackup/reconstruct.c semantics without a dense source map.
 
 use std::fs::File;
 use std::io::Read;
@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{ensure, Context, Result};
 
 use super::super::open_input;
-use super::super::pg18::{BLOCK, SEGMENT_BLOCKS};
+use super::super::postgres::{BLOCK, SEGMENT_BLOCKS};
 
 const MAGIC: u32 = 0xd3ae1f0d;
 const PAGE: u64 = BLOCK as u64;

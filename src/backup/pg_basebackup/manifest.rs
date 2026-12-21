@@ -7,7 +7,7 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
 use sha2::{Digest, Sha224, Sha256, Sha384, Sha512};
 
-use super::pg18::{Cluster, WalRange};
+use super::postgres::{Cluster, WalRange};
 use super::{crc32c::crc32c, CONTROL, LABEL, MANIFEST, VERSION};
 
 #[derive(Deserialize)]

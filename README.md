@@ -1,10 +1,10 @@
 # pbkfs
 
-pbkfs is a Rust FUSE filesystem that mounts pg_probackup or plain PostgreSQL 18 pg_basebackup backups as a PostgreSQL-ready data directory with copy-on-write diffs. Source directories stay immutable; all writes flow to a writable `pbk_diff`, enabling fast analysis or recovery drills without restoring full copies.
+pbkfs is a Rust FUSE filesystem that mounts pg_probackup or plain PostgreSQL 17–19 pg_basebackup backups as a PostgreSQL-ready data directory with copy-on-write diffs. Source directories stay immutable; all writes flow to a writable `pbk_diff`, enabling fast analysis or recovery drills without restoring full copies.
 
 ## Current Status
 - CLI commands implemented: `mount`, `unmount`, `cleanup`, `stat`.
-- Supports FULL and incremental chains from pg_probackup (including mixed compression) or PostgreSQL 18 plain backups. Each diff belongs to one source chain and one live mount at a time.
+- Supports FULL and incremental chains from pg_probackup (including mixed compression) or PostgreSQL 17–19 plain backups. Each diff belongs to one source chain and one live mount at a time.
 - Target platform: Linux with libfuse3-compatible tooling.
 
 ## Prerequisites
@@ -12,7 +12,7 @@ pbkfs is a Rust FUSE filesystem that mounts pg_probackup or plain PostgreSQL 18 
   The minimum supported Rust version is 1.85.1.
 - libfuse3 / FUSE userspace tools installed.
 - For a pg_probackup store: pg_probackup ≥ 2.5 with a populated `pbk_store`; PostgreSQL 14–17 for validation.
-- For native backups: matching PostgreSQL 18 tools for verification and recovery. See [native acceptance tests](specs/013-pg-basebackup/acceptance.md).
+- For native backups: matching PostgreSQL 17–19 tools for verification and recovery. See [native acceptance tests](specs/013-pg-basebackup/acceptance.md).
 
 ## Build & Validate
 
@@ -54,7 +54,7 @@ down, minimum 1) and cannot exceed it. For the previous 16/12 settings, set
 `PBKFS_FUSE_MAX_BACKGROUND=16` and leave the threshold unset. The kernel may
 cap the effective values. PBKFS does not change the kernel's readahead window.
 
-### PostgreSQL 18 plain backups
+### PostgreSQL 17–19 plain backups
 
 Use local, immutable, trusted `pg_basebackup` directories on Linux x86-64:
 a FULL, then its direct incremental descendants in order. Use the same
@@ -62,7 +62,8 @@ cluster, timeline, checksum setting, 8 KiB pages, 1 GiB relation segments and
 16 MiB WAL segments. Keep the manifest in each directory and all required WAL
 in the last one. External tablespaces, symlinks, archives, compressed backups,
 remote storage and timeline changes within the chain are outside this scope.
-PostgreSQL 17 and 19 have not been qualified. No `pg_probackup` is needed.
+Use one PostgreSQL major version throughout the chain, including the server
+used to start the mount. No `pg_probackup` is needed.
 
 Verify **each** backup with the matching PostgreSQL tools before use. Mount
 validates metadata and structure, not all page bytes or WAL records. A matching

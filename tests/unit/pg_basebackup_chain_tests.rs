@@ -222,7 +222,7 @@ fn verify_control_crc_geometry_and_cluster_before_accepting_an_increment() {
         refresh(&roots);
         rejected(&roots, reason);
     }
-    fs::write(root.join(VERSION), "17\n").unwrap();
+    fs::write(root.join(VERSION), "20\n").unwrap();
     rejected(&roots, "PG_VERSION");
 }
 
@@ -371,12 +371,106 @@ fn recovery_settings_are_bound_after_client_side_changes() {
     );
 }
 
+fn versioned_layer(root: &Path, number: u32, major: u32, change: impl FnOnce(&mut [u8])) {
+    use std::os::unix::fs::FileExt;
+    control(root, |_| {});
+    let mut bytes = fs::read(root.join(CONTROL)).unwrap();
+    let (crc_offset, magic) = match major {
+        17 => {
+            put32(&mut bytes, 8, 1700);
+            put32(&mut bytes, 12, 202406281);
+            (288, 0xd116u16)
+        }
+        19 => {
+            put32(&mut bytes, 8, 1905);
+            put32(&mut bytes, 12, 202610061);
+            bytes[204..].fill(0);
+            for (offset, value) in [
+                (212, 8),
+                (224, 8192),
+                (228, 131072),
+                (232, 32),
+                (236, 8192),
+                (240, WAL_SIZE as u32),
+                (244, 64),
+                (248, 32),
+                (252, 1996),
+                (256, 2048),
+                (260, 1),
+                (264, 0),
+                (268, 1),
+                (272, 1),
+            ] {
+                put32(&mut bytes, offset, value);
+            }
+            bytes[216..224].copy_from_slice(&1234567.0f64.to_le_bytes());
+            (308, 0xd122u16)
+        }
+        _ => panic!("unexpected major {major}"),
+    };
+    change(&mut bytes);
+    let crc = crc32c::crc32c(&bytes[..crc_offset]);
+    put32(&mut bytes, crc_offset, crc);
+    fs::write(root.join(CONTROL), bytes).unwrap();
+    fs::write(root.join(VERSION), format!("{major}\n")).unwrap();
+    File::options()
+        .write(true)
+        .open(wal(root, number))
+        .unwrap()
+        .write_all_at(&magic.to_le_bytes(), 0)
+        .unwrap();
+    manifest(root, number, |_| {});
+}
+
+#[test]
+fn version_selects_control_and_wal_layout_for_every_layer() {
+    use std::os::unix::fs::FileExt;
+    for major in [17, 19] {
+        let (_tmp, roots) = fixture(2);
+        versioned_layer(&roots[0], 1, major, |_| {});
+        Chain::load(&roots[..1]).unwrap();
+        rejected(&roots, "incompatible cluster");
+        versioned_layer(&roots[1], 2, major, |_| {});
+        Chain::load(&roots).unwrap();
+        let path = wal(&roots[1], 2); // PG18 magic
+        rejected(&roots, "WAL header");
+        if major == 19 {
+            File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .write_all_at(&0x000ad122u32.to_le_bytes(), 0)
+                .unwrap();
+            rejected(&roots, "WAL header");
+        }
+        fs::write(roots[1].join(VERSION), "18\n").unwrap();
+        refresh(&roots);
+        rejected(&roots, "pg_control CRC32C");
+    }
+}
+
+#[test]
+fn pg19_validates_geometry_and_uses_active_checksum_setting() {
+    let (_tmp, roots) = fixture(2);
+    versioned_layer(&roots[0], 1, 19, |_| {});
+    for (offset, value, reason) in [
+        (232, 16, "slru_pages_per_segment"),
+        (236, 4096, "xlog_blcksz"),
+        (264, 2, "data_checksum_version_init"),
+        (268, 2, "data_checksum_version"),
+        (268, 0, "incompatible cluster"),
+    ] {
+        versioned_layer(&roots[1], 2, 19, |bytes| put32(bytes, offset, value));
+        rejected(&roots, reason);
+    }
+}
+
 #[test]
 fn first_wal_segment_may_have_a_prefix_from_an_older_timeline() -> anyhow::Result<()> {
     use std::os::unix::fs::FileExt;
     let (_tmp, roots) = fixture(1);
     let root = &roots[0];
-    let mut cluster = pg18::Cluster::parse(&fs::read(root.join(CONTROL))?)?;
+    let mut cluster = Cluster::parse(b"18\n", &fs::read(root.join(CONTROL))?)?;
     cluster.timeline = 2;
     let wal_range = WalRange::new(cluster, 2, "0/1002018", "0/1004000")?;
     let rel = PathBuf::from("pg_wal/000000020000000000000001");
