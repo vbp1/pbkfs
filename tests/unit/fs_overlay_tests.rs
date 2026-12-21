@@ -424,7 +424,28 @@ fn delta_truncate_to_zero_clears_patch_and_full() {
 }
 
 #[test]
-fn delta_writers_revalidate_both_headers_after_reuse() -> pbkfs::Result<()> {
+fn first_delta_after_clean_reads_is_visible_without_remount() -> pbkfs::Result<()> {
+    let base = tempdir()?;
+    let diff = tempdir()?;
+    let rel = Path::new("base/1/16402");
+    fs::create_dir_all(base.path().join("base/1"))?;
+    fs::write(base.path().join(rel), [0; BLCKSZ])?;
+    let view = Overlay::new(base.path(), diff.path())?;
+    for _ in 0..3 {
+        assert_eq!(view.read_range(rel, 0, 3)?.unwrap(), [0; 3]);
+    }
+    let (patch, full) = view.delta_paths(rel);
+    assert!(!patch.try_exists()? && !full.try_exists()?);
+    view.write_at(rel, 0, b"abc")?;
+    assert_eq!(view.read_range(rel, 0, 3)?.unwrap(), b"abc");
+    view.truncate_pg_datafile(rel, 0)?;
+    view.write_at(rel, 1, b"d")?;
+    assert_eq!(view.read_range(rel, 0, 2)?.unwrap(), [0, b'd']);
+    Ok(())
+}
+
+#[test]
+fn delta_writers_revalidate_both_headers_on_reopen() -> pbkfs::Result<()> {
     let base = tempdir()?;
     let diff = tempdir()?;
     let rel = Path::new("base/1/16402");
@@ -433,10 +454,12 @@ fn delta_writers_revalidate_both_headers_after_reuse() -> pbkfs::Result<()> {
     let overlay = Overlay::new(base.path(), diff.path())?;
     overlay.write_at(rel, 0, b"old")?;
     let (patch, full) = overlay.delta_paths(rel);
+    drop(overlay);
     for path in [patch, full] {
         let original = fs::read(&path)?;
         let file = fs::OpenOptions::new().write(true).open(&path)?;
         file.write_all_at(b"?", 0)?;
+        let overlay = Overlay::new(base.path(), diff.path())?;
         let error = overlay.write_at(rel, 0, b"bad").unwrap_err();
         assert!(error.to_string().contains("bad magic"), "{error}");
         file.write_all_at(&original[..1], 0)?;

@@ -308,9 +308,17 @@ pub fn open_patch(path: &Path) -> Result<File> {
 }
 
 fn open_versioned_patch(path: &Path) -> Result<(File, u16)> {
-    if !path.exists() {
+    if !path.try_exists()? {
         create_patch(path)?;
     }
+    existing_versioned_patch(path)
+}
+
+pub(super) fn existing_patch(path: &Path) -> Result<File> {
+    Ok(existing_versioned_patch(path)?.0)
+}
+
+fn existing_versioned_patch(path: &Path) -> Result<(File, u16)> {
     let mut file = OpenOptions::new().read(true).write(true).open(path)?;
     let mut buf = [0u8; PATCH_SLOT_SIZE];
     if let Err(e) = file.read_exact(&mut buf) {
@@ -530,9 +538,13 @@ pub fn write_empty_slot(file: &File, block_no: u64) -> Result<()> {
 
 /// Create or open a `.full` file with validated header.
 pub fn open_full(path: &Path) -> Result<File> {
-    if !path.exists() {
+    if !path.try_exists()? {
         create_full(path)?;
     }
+    existing_full(path)
+}
+
+pub(super) fn existing_full(path: &Path) -> Result<File> {
     let mut file = OpenOptions::new().read(true).write(true).open(path)?;
     let mut hdr = [0u8; FULL_HEADER_SIZE as usize];
     if let Err(e) = file.read_exact(&mut hdr) {

@@ -161,19 +161,29 @@ filters for each relation, not the mutable contents or length of the diff.
 Failed filesystem probes do not publish a partial layer list. The backup must
 remain immutable for the lifetime of the mount.
 
-Backup page streams and delta writers share one mount-local LRU cache keyed
-by physical path. Its capacity is one quarter of the process's soft
-`RLIMIT_NOFILE` at mount time, rounded down and capped at 8192 descriptors.
-A soft limit below four disables retention. Positional I/O keeps in-flight
-operations valid across eviction. The cache is separate from FUSE open
-handles and never stores WAL files or ordinary diff copies.
+Backup streams and delta readers and writers share a mount-local LRU cache
+keyed by physical path. Its limit is one quarter of the soft `RLIMIT_NOFILE`,
+rounded down and capped at 8192. A limit below four disables LRU retention.
+Eviction does not interrupt positional I/O on pinned descriptors.
 
-Writers open `.patch` and `.full` under a per-segment initialization lock
-once the bitmap is loaded. Reuse checks the device, inode and both headers
-before writing. Truncate, unlink and rename evict the affected descriptors
-before changing the files, including both sides of a rename. A failed write
-evicts the pair and propagates the error. Reads of mutable deltas and fsync
-still open their own descriptors. No on-disk format changes are required.
+PBKFS has exclusive ownership of a mounted diff. Each physical open of a
+cached `.patch` or `.full` validates its header and verifies the device and
+inode against the path before insertion. Cache hits do not repeat those
+checks. External replacement or header corruption can go undetected until
+reopen. Slot CRC32C and short-read checks still apply. A read never creates a
+missing delta. Readers share the writer bitmap even before the first change.
+Truncate, unlink and rename evict affected pairs (both names for rename).
+Failed delta I/O evicts the pair and returns the error. Sync uses separate
+file descriptors. The on-disk format is unchanged.
+
+Ordinary file writes use the writable diff handle pinned for the request.
+A separate one-entry cache retains a read-only `pg_xact` diff handle across
+FUSE releases. On a hit the same live inode can keep its kernel page cache;
+namespace mutations and writes invalidate the entry. The next open must
+revalidate the name and does not request `FOPEN_KEEP_CACHE`. Pending write
+barriers and detached inode handling still apply. Directory listings collect
+whiteouts once under the namespace lock. Single-source lookups stop at the
+newest matching backup; reconstruction still consults the required layers.
 
 For block-level reads, the overlay walks layers from newest → oldest:
 - If a layer is **incremental** and has a `.pagemap`, the pagemap acts as an existence filter:

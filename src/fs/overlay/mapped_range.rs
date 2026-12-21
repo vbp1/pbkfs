@@ -6,8 +6,8 @@ use super::{
 };
 use crate::{
     fs::delta::{
-        apply_patch_payload, apply_patch_v2_in_place, open_full, open_patch, read_full_page_into,
-        read_patch_slot, BlockBitmap, SlotKind, PAGE_SIZE,
+        apply_patch_payload, apply_patch_v2_in_place, read_full_page_into, read_patch_slot,
+        BlockBitmap, SlotKind, PAGE_SIZE,
     },
     Error, Result,
 };
@@ -33,7 +33,7 @@ impl Overlay {
     ) -> Result<Option<Vec<u8>>> {
         // A plain diff copy may contain sparse holes. Only the regular reader
         // knows which of its pages have been materialized.
-        if self.diff_root().join(rel).try_exists()? {
+        if self.plain_diff_present(rel)? {
             return Ok(None);
         }
         let block_size = self.inner.block_size.get() as u64;
@@ -42,14 +42,9 @@ impl Overlay {
         if last > u32::MAX as u64 {
             return Ok(None);
         }
-        let (patch, full) = self.delta_paths(rel);
+        let (patch, _) = self.delta_paths(rel);
         let mut out = vec![0; (end - offset) as usize];
-        if !patch.try_exists()? && !full.try_exists()? {
-            let mut filled = vec![false; (last - first + 1) as usize];
-            return Ok(self
-                .fill_mapped(rel, layers, offset, &mut out, &mut filled)?
-                .then_some(out));
-        }
+        // A clean relation and its first writer share the same bitmap.
         if block_size != PAGE_SIZE as u64 {
             return Ok(None);
         }
@@ -128,7 +123,7 @@ impl Overlay {
                 1 => {
                     let file = match &full_file {
                         Some(file) => file,
-                        None => full_file.insert(open_full(&full)?),
+                        None => full_file.insert(self.full_reader(&full)?),
                     };
                     read_full_page_into(file, block, page.try_into()?)?;
                     filled[index] = true;
@@ -136,7 +131,7 @@ impl Overlay {
                 2 => {
                     let file = match &patch_file {
                         Some(file) => file,
-                        None => patch_file.insert(open_patch(&patch)?),
+                        None => patch_file.insert(self.patch_reader(&patch)?),
                     };
                     let (kind, _, payload) = read_patch_slot(file, block)?;
                     patches.push(PendingPatch {

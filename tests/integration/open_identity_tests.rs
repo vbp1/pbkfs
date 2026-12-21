@@ -372,3 +372,73 @@ fn rename_cannot_change_relation_storage_kind() -> pbkfs::Result<()> {
     remounted.unmount();
     Ok(())
 }
+
+#[test]
+fn xact_reopen_after_mutation() -> pbkfs::Result<()> {
+    if !fuse_available()? {
+        return Ok(());
+    }
+    let base = tempdir()?;
+    let diff = tempdir()?;
+    let target = tempdir()?;
+    fs::create_dir(base.path().join("pg_xact"))?;
+    let rel = "pg_xact/000000000007";
+    fs::write(base.path().join(rel), [7; 8192])?;
+    let mount = || spawn_overlay(Overlay::new(base.path(), diff.path())?, target.path());
+    let mounted = mount()?;
+    let path = target.path().join(rel);
+    let tmp = target.path().join("pg_xact/000000000008");
+    let check = |b, n| -> io::Result<()> {
+        for _ in 0..3 {
+            let bytes = fs::read(&path)?;
+            assert_eq!(bytes.len(), n);
+            assert!(bytes.iter().all(|x| *x == b));
+        }
+        Ok(())
+    };
+    check(7, 8192)?;
+    let writer = OpenOptions::new().write(true).open(&path)?;
+    writer.write_all_at(&[8; 8192], 0)?;
+    writer.sync_all()?;
+    check(8, 8192)?;
+    thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| check(8, 8192).unwrap());
+        }
+    });
+    thread::scope(|scope| {
+        for page in 0..4 {
+            let writer = &writer;
+            scope.spawn(move || writer.write_all_at(&[9; 2048], page * 2048).unwrap());
+        }
+    });
+    writer.sync_data()?;
+    check(9, 8192)?;
+    writer.set_len(1024)?;
+    check(9, 1024)?;
+    drop(writer);
+    let pinned = File::open(&path)?;
+    fs::write(&tmp, [10; 1024])?;
+    fs::rename(&tmp, &path)?;
+    check(10, 1024)?;
+    let mut buf = [0; 1024];
+    pinned.read_exact_at(&mut buf, 0)?;
+    assert_eq!(buf, [9; 1024]);
+    drop(pinned);
+    let pinned = File::open(&path)?;
+    fs::remove_file(&path)?;
+    assert_eq!(
+        File::open(&path).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    fs::write(&path, [11; 1024])?;
+    pinned.read_exact_at(&mut buf, 0)?;
+    assert_eq!(buf, [10; 1024]);
+    drop(pinned);
+    check(11, 1024)?;
+    mounted.unmount();
+    let remounted = mount()?;
+    check(11, 1024)?;
+    remounted.unmount();
+    Ok(())
+}

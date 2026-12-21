@@ -1,8 +1,5 @@
-//! Mount-local descriptor budget shared by backup streams and delta writers.
-use crate::fs::delta::{
-    open_full, open_patch, validate_full_header, validate_patch_header, BlockBitmap,
-    FULL_HEADER_SIZE, PATCH_SLOT_SIZE,
-};
+//! Mount-local descriptor budget shared by backup streams and delta files.
+use crate::fs::delta::{open_full, open_patch, BlockBitmap};
 use parking_lot::Mutex;
 use std::{
     collections::HashMap,
@@ -119,20 +116,28 @@ impl OpenFiles {
         Ok(handle.file)
     }
 
-    fn writer(
+    // The mounted diff is exclusively owned by PBKFS. Validate on each
+    // physical open, before another reader or writer can observe the entry.
+    pub(super) fn delta(
         &self,
         path: &Path,
         open: fn(&Path) -> crate::Result<File>,
-    ) -> crate::Result<(Arc<File>, bool)> {
-        let (handle, reused) = match self.cached(path) {
-            Some(entry) => (entry, true),
-            None => (self.retain(path, Handle::writer(open(path)?)?), false),
+    ) -> crate::Result<Arc<File>> {
+        let handle = match self.cached(path) {
+            Some(entry) => entry,
+            None => {
+                let entry = Handle::writer(open(path)?)?;
+                let meta = std::fs::metadata(path)?;
+                if entry.identity != Some((meta.dev(), meta.ino())) {
+                    return Err(io::Error::from_raw_os_error(libc::ESTALE).into());
+                }
+                self.retain(path, entry)
+            }
         };
-        let meta = std::fs::metadata(path)?;
-        if handle.identity != Some((meta.dev(), meta.ino())) {
+        if handle.identity.is_none() {
             return Err(io::Error::from_raw_os_error(libc::ESTALE).into());
         }
-        Ok((handle.file, reused))
+        Ok(handle.file)
     }
 
     // Caller holds the relation lock and has already loaded the bitmap.
@@ -143,19 +148,7 @@ impl OpenFiles {
         full: &Path,
     ) -> crate::Result<(Arc<File>, Arc<File>)> {
         let _init = bitmap.open_writers.lock();
-        let (p, reuse_patch) = self.writer(patch, open_patch)?;
-        if reuse_patch {
-            let mut header = [0; PATCH_SLOT_SIZE];
-            p.read_exact_at(&mut header, 0)?;
-            validate_patch_header(&header)?;
-        }
-        let (f, reuse_full) = self.writer(full, open_full)?;
-        if reuse_full {
-            let mut header = [0; FULL_HEADER_SIZE as usize];
-            f.read_exact_at(&mut header, 0)?;
-            validate_full_header(&header)?;
-        }
-        Ok((p, f))
+        Ok((self.delta(patch, open_patch)?, self.delta(full, open_full)?))
     }
 
     pub(super) fn forget_pair(&self, patch: &Path, full: &Path) {
@@ -186,6 +179,65 @@ impl OpenFiles {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn cache_reuses_pair_and_validates_after_eviction() -> crate::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let files = OpenFiles::with_soft_limit(8);
+        let bitmap = BlockBitmap::default();
+        let patch = dir.path().join("1.patch");
+        let full = dir.path().join("1.full");
+        let (p, f) = files.writers(&bitmap, &patch, &full)?;
+        let pair = [
+            (
+                &patch,
+                &p,
+                crate::fs::delta::existing_patch as fn(&Path) -> crate::Result<File>,
+            ),
+            (&full, &f, crate::fs::delta::existing_full),
+        ];
+        for (path, handle, existing) in pair {
+            let read = files.delta(path, existing)?;
+            assert!(Arc::ptr_eq(handle, &read));
+        }
+        for (path, handle, existing) in pair {
+            let mut magic = [0];
+            handle.read_exact_at(&mut magic, 0)?;
+            handle.write_all_at(b"?", 0)?;
+            for i in 0..files.capacity {
+                let other = path.with_extension(format!("{}-{i}", magic[0]));
+                fs::write(&other, b"unused")?;
+                files.open(&other)?;
+            }
+            assert!(files.cached(path).is_none());
+            assert!(files
+                .delta(path, existing)
+                .unwrap_err()
+                .to_string()
+                .contains("bad magic"));
+            assert!(files.cached(path).is_none());
+            handle.write_all_at(&magic, 0)?;
+            let reopened = files.delta(path, existing)?;
+            assert!(!Arc::ptr_eq(handle, &reopened));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn delta_read_does_not_recreate_a_missing_delta() -> crate::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let files = OpenFiles::with_soft_limit(8);
+        let path = dir.path().join("1.full");
+        let err = files
+            .delta(&path, crate::fs::delta::existing_full)
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert!(!path.try_exists()?);
+        Ok(())
+    }
 
     #[test]
     fn capacity_uses_a_quarter_of_the_soft_limit() {
@@ -233,24 +285,49 @@ mod tests {
     }
 
     #[test]
-    fn stale_writer_is_rejected_before_mutation() -> crate::Result<()> {
+    fn invalidation_reopens_replaced_delta_inodes() -> crate::Result<()> {
         let tmp = tempfile::tempdir()?;
         let files = OpenFiles::with_soft_limit(8);
         let patch = tmp.path().join("delta.patch");
         let full = tmp.path().join("delta.full");
         let bitmap = BlockBitmap::default();
         for path in [&patch, &full] {
-            let _pair = files.writers(&bitmap, &patch, &full)?;
+            let pair = files.writers(&bitmap, &patch, &full)?;
+            files.forget_pair(&patch, &full);
             let replacement = tmp.path().join("replacement");
             fs::copy(path, &replacement)?;
             fs::rename(replacement, path)?;
-            let err = files.writers(&bitmap, &patch, &full).unwrap_err();
-            assert_eq!(
-                err.downcast_ref::<io::Error>().unwrap().raw_os_error(),
-                Some(libc::ESTALE)
-            );
+            let reopened = files.writers(&bitmap, &patch, &full)?;
+            let (before, after) = if path == &patch {
+                (pair.0, reopened.0)
+            } else {
+                (pair.1, reopened.1)
+            };
+            assert_ne!(before.metadata()?.ino(), after.metadata()?.ino());
+            assert_eq!(fs::metadata(path)?.ino(), after.metadata()?.ino());
             files.forget_pair(&patch, &full);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn replaced_during_open_is_rejected_before_caching() -> crate::Result<()> {
+        fn replace(path: &Path) -> crate::Result<File> {
+            let file = open_patch(path)?;
+            let tmp = path.with_extension("replacement");
+            fs::copy(path, &tmp)?;
+            fs::rename(tmp, path)?;
+            Ok(file)
+        }
+        let tmp = tempfile::tempdir()?;
+        let files = OpenFiles::with_soft_limit(8);
+        let patch = tmp.path().join("delta.patch");
+        let err = files.delta(&patch, replace).unwrap_err();
+        assert!(files.cached(&patch).is_none());
+        assert_eq!(
+            err.downcast_ref::<io::Error>().unwrap().raw_os_error(),
+            Some(libc::ESTALE)
+        );
         Ok(())
     }
 

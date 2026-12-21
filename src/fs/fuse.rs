@@ -261,6 +261,7 @@ enum FsTask {
         size: usize,
         reply: ReplyData,
         handle: Option<Arc<File>>,
+        xact_reader: Option<Arc<XactReader>>,
         wal_state: Option<WalFileState>, // Some(state) for WAL under --no-wal
     },
     Write {
@@ -270,7 +271,7 @@ enum FsTask {
         offset: u64,
         data: Vec<u8>,
         reply: ReplyWrite,
-        _handle: Option<Arc<File>>, // reserved for future direct-diff writes
+        handle: Option<Arc<File>>,
     },
     WalWrite {
         ticket: Mutation,
@@ -318,6 +319,7 @@ impl FsTask {
                 size,
                 reply,
                 handle,
+                xact_reader,
                 wal_state,
             } => {
                 let is_wal = overlay.no_wal() && OverlayFs::is_pg_wal_child(&rel);
@@ -395,6 +397,9 @@ impl FsTask {
                             reply.data(&buf);
                         }
                         Err(err) => {
+                            if let Some(x) = xact_reader {
+                                x.invalidate(&rel);
+                            }
                             error!(operation="read_handle", path=%rel.display(), offset, size, errno=err.raw_os_error().unwrap_or(EIO), error=%err, "fs_worker_task_failed");
                             ok = false;
                             reply.error(err.into());
@@ -423,13 +428,14 @@ impl FsTask {
                 offset,
                 data,
                 reply,
-                _handle: _,
+                handle,
             } => {
                 // Wait for all preceding writes to complete (FIFO order)
                 ticket.wait();
 
                 let start_off = offset;
-                if let Err(err) = overlay.write_at(&rel, start_off, &data) {
+                if let Err(err) = overlay.write_at_handle(&rel, start_off, &data, handle.as_deref())
+                {
                     error!(
                         operation = "write",
                         error = %format_args!("{err:#}"),
@@ -619,7 +625,75 @@ impl BackgroundLimits {
     }
 }
 
+type StatEntry = (FileAttr, bool, Option<(u64, u64)>);
+
+// One read-only diff descriptor per mount. The namespace guard orders
+// reuse against replacement; the first open after invalidation never sets
+// KEEP_CACHE. The kernel owns the page cache, not transaction visibility.
+#[derive(Default)]
+struct XactReader {
+    slot: parking_lot::Mutex<Option<(u64, Arc<File>)>>,
+}
+impl XactReader {
+    fn eligible(rel: &Path) -> bool {
+        rel.parent() == Some(Path::new("pg_xact"))
+    }
+    fn reuse(&self, rel: &Path, ino: u64) -> Option<Arc<File>> {
+        if !Self::eligible(rel) {
+            return None;
+        }
+        self.slot
+            .lock()
+            .as_ref()
+            .filter(|(id, _)| *id == ino)
+            .map(|(_, file)| file.clone())
+    }
+    fn invalidate(&self, rel: &Path) {
+        if rel.starts_with("pg_xact") {
+            self.slot.lock().take();
+        }
+    }
+    fn open(&self, path: &Path, ino: u64, id: (u64, u64)) -> io::Result<Arc<File>> {
+        let file = Arc::new(File::open(path)?);
+        let meta = file.metadata()?;
+        if (meta.dev(), meta.ino()) != id {
+            return Err(io::Error::from_raw_os_error(libc::ESTALE));
+        }
+        *self.slot.lock() = Some((ino, file.clone()));
+        Ok(file)
+    }
+}
+
+#[test]
+fn xact_cache_only_reuses_live_diff_readers() -> io::Result<()> {
+    let d = tempfile::tempdir()?;
+    let p = d.path().join("data");
+    let rel = Path::new("pg_xact/ABC");
+    let cache = XactReader::default();
+    fs::write(&p, b"old")?;
+    let meta = fs::metadata(&p)?;
+    let old = (meta.dev(), meta.ino());
+    let reader = cache.open(&p, 42, old)?;
+    assert!(Arc::ptr_eq(&reader, &cache.reuse(rel, 42).unwrap()));
+    assert!(cache.reuse(rel, 43).is_none());
+    assert!(cache.reuse(Path::new("pg_xact/dir/ABC"), 42).is_none());
+    assert!(cache.reuse(Path::new("pg_wal/ABC"), 42).is_none());
+    cache.invalidate(rel);
+    fs::remove_file(&p)?;
+    fs::write(&p, b"new")?;
+    assert_eq!(
+        cache.open(&p, 42, old).unwrap_err().raw_os_error(),
+        Some(libc::ESTALE)
+    );
+    assert!(cache.reuse(rel, 42).is_none());
+    let mut buf = [0; 3];
+    reader.read_exact_at(&mut buf, 0)?;
+    assert_eq!(&buf, b"old");
+    Ok(())
+}
+
 pub struct OverlayFs {
+    xact_reader: Arc<XactReader>,
     overlay: Overlay,
     background: BackgroundLimits,
     no_wal: bool,
@@ -656,6 +730,7 @@ impl OverlayFs {
         let stats = MountStats::new(worker_pool.metrics.clone());
         let no_wal = overlay.no_wal();
         let fs = Self {
+            xact_reader: Arc::new(XactReader::default()),
             overlay,
             background,
             no_wal,
@@ -820,7 +895,9 @@ impl OverlayFs {
     // A live relation was checked at open/create. Unlink and rename take the
     // write lock and retire or move its inode before hiding the old name.
     fn hidden_for_io(&self, ino: u64, rel: &Path, is_relation: bool) -> bool {
-        if is_relation && self.open_counts.lock().unwrap().contains_key(&ino) {
+        if (is_relation || XactReader::eligible(rel))
+            && self.open_counts.lock().unwrap().contains_key(&ino)
+        {
             return false;
         }
         self.is_whiteouted(rel)
@@ -1058,12 +1135,22 @@ impl OverlayFs {
     fn visible_dir_entries(&self, rel: &Path) -> io::Result<Vec<String>> {
         let mut names = HashSet::new();
         let diff_dir = self.overlay.diff_root().join(rel);
-        if let Ok(read_dir) = fs::read_dir(&diff_dir) {
-            for entry in read_dir.flatten() {
-                names.insert(entry.file_name().to_string_lossy().into_owned());
+        // Both directory operations hold namespace.read() throughout enumeration.
+        let mut hidden = HashSet::new();
+        match fs::read_dir(&diff_dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    let name = entry?.file_name().to_string_lossy().into_owned();
+                    if let Some(target) = name.strip_prefix(".wh.") {
+                        hidden.insert(target.to_owned());
+                    } else {
+                        names.insert(name);
+                    }
+                }
             }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
         }
-
         let layer_roots = self.overlay.layer_roots();
         for (idx, (root, _)) in layer_roots.iter().enumerate() {
             let base_dir = root.join(rel);
@@ -1101,9 +1188,6 @@ impl OverlayFs {
                         {
                             continue;
                         }
-                    }
-                    if self.is_whiteouted(&child_rel) {
-                        continue;
                     }
                     names.insert(name);
                 }
@@ -1144,7 +1228,7 @@ impl OverlayFs {
 
         let mut sorted: Vec<String> = names
             .into_iter()
-            .filter(|name| !self.is_private_name(rel, OsStr::new(name)))
+            .filter(|name| !hidden.contains(name) && !self.is_private_name(rel, OsStr::new(name)))
             .collect();
         sorted.sort();
         Ok(sorted)
@@ -1155,7 +1239,16 @@ impl OverlayFs {
     }
 
     fn stat_path(&self, rel: &Path) -> Option<(FileAttr, bool)> {
-        if self.is_whiteouted(rel) {
+        self.stat_details(rel).map(|(attr, diff, _)| (attr, diff))
+    }
+    fn stat_details(&self, rel: &Path) -> Option<StatEntry> {
+        self.stat_entry(rel, false)
+    }
+    fn listed_attr(&self, rel: &Path) -> Option<FileAttr> {
+        self.stat_entry(rel, true).map(|(attr, _, _)| attr)
+    }
+    fn stat_entry(&self, rel: &Path, checked_whiteout: bool) -> Option<StatEntry> {
+        if !checked_whiteout && self.is_whiteouted(rel) {
             return None;
         }
 
@@ -1176,7 +1269,7 @@ impl OverlayFs {
                     return None;
                 }
                 let attr = self.wal_attr_from_state(rel, &state);
-                return Some((attr, false));
+                return Some((attr, false, None));
             }
         }
 
@@ -1256,7 +1349,9 @@ impl OverlayFs {
             blksize: meta.blksize() as u32,
             flags: 0,
         };
-        Some((attr, from_diff))
+        let id = (from_diff && file_type.is_file() && XactReader::eligible(rel))
+            .then(|| (meta.dev(), meta.ino()));
+        Some((attr, from_diff, id))
     }
 }
 
@@ -1349,9 +1444,10 @@ impl Filesystem for OverlayFs {
         let _exclusive;
         let virtual_wal = self.no_wal && Self::is_pg_wal_child(&rel);
         if write_intent
-            && !self.overlay.is_pg_datafile(&rel)
-            && !virtual_wal
-            && !self.overlay.diff_root().join(&rel).exists()
+            && (XactReader::eligible(&rel)
+                || (!self.overlay.is_pg_datafile(&rel)
+                    && !virtual_wal
+                    && !self.overlay.diff_root().join(&rel).exists()))
         {
             drop(shared);
             _exclusive = self.namespace.write();
@@ -1361,11 +1457,26 @@ impl Filesystem for OverlayFs {
             };
             rel = current;
         }
-        if self.stat_path(&rel).is_none() {
+        if write_intent {
+            self.xact_reader.invalidate(&rel);
+        }
+        // Do not skip the pending-write barrier, logical handle registration
+        // or the detached-inode checks. Only the pathname probes are elided.
+        let reused = if write_intent {
+            None
+        } else {
+            self.xact_reader.reuse(&rel, ino)
+        };
+        let identity = if reused.is_some() {
+            None
+        } else if let Some((_, _, id)) = self.stat_details(&rel) {
+            id
+        } else {
+            self.xact_reader.invalidate(&rel);
             reply.error(Errno::ENOENT);
             return;
-        }
-
+        };
+        let mut open_flags = FopenFlags::empty();
         // Wait for pending writes to complete before opening the file
         debug!(path = %rel.display(), ino, flags, "OPEN wait_barrier start");
         let barrier = self.pending_ops.wait_barrier(ino);
@@ -1375,7 +1486,11 @@ impl Filesystem for OverlayFs {
         let mut from_diff = false;
         let is_wal = self.no_wal && Self::is_pg_wal_child(&rel);
 
-        if is_wal {
+        if let Some(reader) = reused {
+            file = Some(reader);
+            from_diff = true;
+            open_flags = FopenFlags::FOPEN_KEEP_CACHE;
+        } else if is_wal {
             // Virtual WAL: never copy up or open backing handles.
         } else if write_intent {
             if let Err(err) = self.ensure_diff_copy(&rel) {
@@ -1402,14 +1517,35 @@ impl Filesystem for OverlayFs {
             // Only ordinary files use a direct read handle. Relations always
             // read through the overlay, including sparse and inherited pages.
             let diff_path = self.overlay.diff_root().join(&rel);
-            if diff_path.exists() {
+            if let Some(id) = identity {
+                match self.xact_reader.open(&diff_path, ino, id) {
+                    Ok(reader) => {
+                        file = Some(reader);
+                        from_diff = true;
+                    }
+                    Err(err) => {
+                        self.xact_reader.invalidate(&rel);
+                        reply.error(Self::err_code(err));
+                        return;
+                    }
+                }
+            } else if diff_path.exists() {
                 if let Ok(f) = File::open(&diff_path) {
                     file = Some(Arc::new(f));
                     from_diff = true;
                 }
-            } else if let Some((base_path, _, _)) = self.overlay.find_layer_path(&rel) {
-                if let Ok(f) = File::open(&base_path) {
-                    file = Some(Arc::new(f));
+            } else {
+                match self.overlay.try_layer_path(&rel) {
+                    Ok(Some((base_path, _, _))) => {
+                        if let Ok(f) = File::open(base_path) {
+                            file = Some(Arc::new(f));
+                        }
+                    }
+                    Ok(None) => (),
+                    Err(err) => {
+                        reply.error(Self::err_code(err));
+                        return;
+                    }
                 }
             }
         }
@@ -1417,7 +1553,7 @@ impl Filesystem for OverlayFs {
         let fh = self.alloc_fh();
         self.insert_handle(ino, fh, OpenHandle { file, from_diff });
 
-        reply.opened(FileHandle(fh), FopenFlags::empty());
+        reply.opened(FileHandle(fh), open_flags);
     }
 
     fn read(
@@ -1495,6 +1631,7 @@ impl Filesystem for OverlayFs {
             size: size as usize,
             reply,
             handle,
+            xact_reader: XactReader::eligible(&rel).then(|| self.xact_reader.clone()),
             wal_state,
         };
         self.worker_pool.submit(task);
@@ -1512,7 +1649,16 @@ impl Filesystem for OverlayFs {
         _lock_owner: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        let _namespace = self.namespace.read();
+        let shared = self.namespace.read();
+        let _exclusive;
+        let mut current = self.rel_for(ino);
+        // A writer must invalidate the slot before any subsequent open can
+        // reuse it. Keep this exclusion through publication of its ticket.
+        if current.as_deref().is_some_and(XactReader::eligible) {
+            drop(shared);
+            _exclusive = self.namespace.write();
+            current = self.rel_for(ino);
+        }
         if let Some(old) = self.detached.lock().unwrap().get_mut(&ino) {
             match old.write(&self.overlay, offset, data) {
                 Ok(()) => reply.written(data.len() as u32),
@@ -1520,13 +1666,14 @@ impl Filesystem for OverlayFs {
             }
             return;
         }
-        let rel = match self.rel_for(ino) {
+        let rel = match current {
             Some(p) => p,
             None => {
                 reply.error(Errno::ENOENT);
                 return;
             }
         };
+        self.xact_reader.invalidate(&rel);
         let is_datafile = self.overlay.is_pg_datafile(&rel);
         if self.hidden_for_io(ino, &rel, is_datafile) {
             reply.error(Errno::ENOENT);
@@ -1578,7 +1725,7 @@ impl Filesystem for OverlayFs {
             } else {
                 debug!(path = %rel.display(), ino, seq=ticket.seq, offset, len = data.len(), "WRITE increment");
                 FsTask::Write { ticket, overlay:self.overlay.clone(), rel, offset,
-                    data: data.to_vec(), reply, _handle: handle_arc }
+                    data: data.to_vec(), reply, handle: handle_arc }
             };
             self.worker_pool.submit(task);
         });
@@ -1640,7 +1787,7 @@ impl Filesystem for OverlayFs {
             } else {
                 rel.join(&name)
             };
-            if let Some((attr, _)) = self.stat_path(&child_rel) {
+            if let Some(attr) = self.listed_attr(&child_rel) {
                 entries.push((attr.ino.0, attr.kind, name));
             }
         }
@@ -1690,7 +1837,7 @@ impl Filesystem for OverlayFs {
             }
         }
         let children = names.into_iter().filter_map(|name| {
-            let (attr, _) = self.stat_path(&rel.join(&name))?;
+            let attr = self.listed_attr(&rel.join(&name))?;
             Some((name, attr))
         });
         for (i, (name, attr)) in children.enumerate().skip(offset.saturating_sub(2) as usize) {
@@ -1721,6 +1868,7 @@ impl Filesystem for OverlayFs {
                 return;
             }
         };
+        self.xact_reader.invalidate(&rel);
 
         if let Err(err) = self.create_new_name(&rel) {
             reply.error(Self::err_code(err));
@@ -1815,6 +1963,7 @@ impl Filesystem for OverlayFs {
                 return;
             }
         };
+        self.xact_reader.invalidate(&rel);
 
         if let Err(err) = self.create_new_name(&rel) {
             reply.error(Self::err_code(err));
@@ -1869,6 +2018,7 @@ impl Filesystem for OverlayFs {
                 return;
             }
         };
+        self.xact_reader.invalidate(&rel);
 
         if let Err(err) = self.clear_whiteout(&rel) {
             reply.error(Self::err_code(err));
@@ -1906,6 +2056,7 @@ impl Filesystem for OverlayFs {
                 return;
             }
         };
+        self.xact_reader.invalidate(&rel);
 
         if self.is_whiteouted(&rel) {
             reply.ok();
@@ -1991,6 +2142,7 @@ impl Filesystem for OverlayFs {
                 return;
             }
         };
+        self.xact_reader.invalidate(&rel);
 
         if self.is_whiteouted(&rel) {
             reply.ok();
@@ -2058,6 +2210,8 @@ impl Filesystem for OverlayFs {
                 return;
             }
         };
+        self.xact_reader.invalidate(&src_rel);
+        self.xact_reader.invalidate(&dst_rel);
 
         if self.is_whiteouted(&src_rel) {
             reply.error(Errno::ENOENT);
@@ -2234,6 +2388,7 @@ impl Filesystem for OverlayFs {
                 return;
             }
         };
+        self.xact_reader.invalidate(&rel);
         if self.is_whiteouted(&rel) {
             reply.error(Errno::ENOENT);
             return;
@@ -2407,6 +2562,7 @@ impl Filesystem for OverlayFs {
                 return;
             }
         };
+        self.xact_reader.invalidate(&rel);
         if self.is_whiteouted(&rel) {
             reply.error(Errno::ENOENT);
             return;

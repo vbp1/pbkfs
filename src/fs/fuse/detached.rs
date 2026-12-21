@@ -85,7 +85,7 @@ impl OverlayFs {
         } else {
             let (path, _, _) = self
                 .overlay
-                .find_layer_path(rel)
+                .try_layer_path(rel)?
                 .ok_or_else(|| io::Error::from_raw_os_error(ENOENT))?;
             Contents::Regular(File::open(path)?)
         };

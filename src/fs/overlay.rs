@@ -227,6 +227,7 @@ struct BlockCacheEntry {
     max_written_end: Option<u64>,
     // Only cache absence: an existing marker must still be parsed and validated.
     marker_absent: bool,
+    plain_diff: Option<bool>,
     // Backup-backed EOF, including extensions. Reset by destructive operations.
     logical_len: Option<u64>,
 }
@@ -406,7 +407,7 @@ impl Overlay {
             return Ok(Some(fs::read(diff_path)?));
         }
 
-        let (base_path, compression, incremental) = match self.find_layer_path(rel) {
+        let (base_path, compression, incremental) = match self.try_layer_path(rel)? {
             Some(v) => v,
             None => return Ok(None),
         };
@@ -551,11 +552,21 @@ impl Overlay {
 
         if !should_materialize {
             if let Some(layers) = sources.filter(|_| !has_truncate_marker && end_offset > offset) {
-                if let Some(bytes) = self.read_mapped_range(rel, offset, end_offset, &layers)? {
+                let mapped = self.read_mapped_range(rel, offset, end_offset, &layers);
+                if mapped.is_err() {
+                    let (patch, full) = self.delta_paths(rel);
+                    self.inner.open_files.forget_pair(&patch, &full);
+                }
+                if let Some(bytes) = mapped? {
                     return Ok(Some(bytes));
                 }
             }
-            return self.read_range_nonmaterializing(rel, offset, end_offset, size, marker);
+            let result = self.read_range_nonmaterializing(rel, offset, end_offset, size, marker);
+            if is_datafile && result.is_err() {
+                let (patch, full) = self.delta_paths(rel);
+                self.inner.open_files.forget_pair(&patch, &full);
+            }
+            return result;
         }
 
         if let Some(parent) = diff_path.parent() {
@@ -1728,7 +1739,17 @@ impl Overlay {
     /// Ensures the diff copy exists, then writes the provided slice at
     /// `offset` without truncating the file.
     pub fn write_at(&self, relative: impl AsRef<Path>, offset: u64, data: &[u8]) -> Result<()> {
-        let rel = relative.as_ref();
+        self.write_at_handle(relative.as_ref(), offset, data, None)
+    }
+
+    pub(super) fn write_at_handle(
+        &self,
+        relative: &Path,
+        offset: u64,
+        data: &[u8],
+        handle: Option<&fs::File>,
+    ) -> Result<()> {
+        let rel = relative;
         if data.is_empty() {
             return Ok(());
         }
@@ -1742,23 +1763,20 @@ impl Overlay {
             return result;
         }
 
-        self.ensure_copy_up(rel)?;
-
+        // FUSE already pins a writable diff descriptor for ordinary files.
         let path = self.inner.diff.join(rel);
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&path)?;
-
-        file.write_all_at(data, offset)?;
-
-        let needed_len = offset.saturating_add(data.len() as u64);
-        if file.metadata()?.len() < needed_len {
-            file.set_len(needed_len)?;
+        if let Some(file) = handle {
+            file.write_all_at(data, offset)?;
+        } else {
+            self.ensure_copy_up(rel)?;
+            fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(&path)?
+                .write_all_at(data, offset)?;
         }
-
         self.mark_dirty_path(path);
         self.record_write(rel, offset, data.len());
         Ok(())
@@ -1982,6 +2000,40 @@ impl Overlay {
         self.inner.metrics.reset();
     }
 
+    // Only used under the relation lock on immutable backup-backed ranges.
+    fn plain_diff_present(&self, rel: &Path) -> io::Result<bool> {
+        if let Some(present) = self
+            .inner
+            .cache
+            .lock()
+            .unwrap()
+            .get(rel)
+            .and_then(|c| c.plain_diff)
+        {
+            return Ok(present);
+        }
+        let present = self.diff_root().join(rel).try_exists()?;
+        self.inner
+            .cache
+            .lock()
+            .unwrap()
+            .entry(rel.to_owned())
+            .or_default()
+            .plain_diff = Some(present);
+        Ok(present)
+    }
+
+    fn patch_reader(&self, path: &Path) -> Result<Arc<fs::File>> {
+        self.inner
+            .open_files
+            .delta(path, crate::fs::delta::existing_patch)
+    }
+    fn full_reader(&self, path: &Path) -> Result<Arc<fs::File>> {
+        self.inner
+            .open_files
+            .delta(path, crate::fs::delta::existing_full)
+    }
+
     pub fn perf_unsafe(&self) -> bool {
         self.inner.perf_unsafe
     }
@@ -2067,7 +2119,7 @@ impl Overlay {
             if diff_path.exists() {
                 Some(diff_path)
             } else {
-                self.find_layer_path(rel).map(|(p, _, _)| p)
+                self.try_layer_path(rel)?.map(|(p, _, _)| p)
             }
         };
 
@@ -2394,20 +2446,17 @@ impl Overlay {
         marker: Option<TruncateMarker>,
     ) -> Result<Option<Vec<u8>>> {
         let (patch_path, full_path) = self.delta_paths(rel);
-        if !patch_path.exists() && !full_path.exists() {
-            return Ok(None);
-        }
         let block_lock = self.block_lock(rel, block_idx);
 
         let _block_guard = block_lock.read();
         let bitmap = self.delta_bitmap(&patch_path)?;
         match bitmap.get(block_idx) {
             0b01 => {
-                let full = open_full(&full_path)?;
+                let full = self.full_reader(&full_path)?;
                 Ok(Some(read_full_page(&full, block_idx)?.to_vec()))
             }
             0b10 => {
-                let patch_file = open_patch(&patch_path)?;
+                let patch_file = self.patch_reader(&patch_path)?;
                 let base = self.read_base_block(rel, block_idx, marker)?;
                 Ok(Some(
                     read_patched_page(&patch_file, block_idx, &base)?.to_vec(),
@@ -2904,12 +2953,10 @@ impl Overlay {
         let lock = (!self.is_pg_datafile(rel)).then(|| self.file_lock(rel));
         let _guard = lock.as_ref().map(|lock| lock.write());
         let diff_path = self.inner.diff.join(rel);
-        if diff_path.exists() {
+        if diff_path.try_exists()? {
             return Ok(());
         }
-
-        let matches = self.matching_layers(rel);
-        if matches.is_empty() {
+        let Some((ref top_idx, ref top_path)) = self.first_layer(rel)? else {
             // If this looks like a main-fork relation file (datafile) but is
             // absent from all layers, it may represent either:
             //   - a relation that existed but had no pages at backup time
@@ -2933,9 +2980,7 @@ impl Overlay {
             }
 
             return Err(io::Error::from(io::ErrorKind::NotFound).into());
-        }
-
-        let (top_idx, top_path) = &matches[0];
+        };
         let top_layer = &self.inner.layers[*top_idx];
         let meta = fs::symlink_metadata(top_path)?;
 
@@ -2977,6 +3022,13 @@ impl Overlay {
                 return Ok(());
             }
 
+            let mut matches = vec![(*top_idx, top_path.clone())];
+            for (idx, layer) in self.inner.layers.iter().enumerate().skip(*top_idx + 1) {
+                let path = layer.root.join(rel);
+                if path.try_exists()? {
+                    matches.push((idx, path));
+                }
+            }
             return self.materialize_incremental_chain(rel, &diff_path, matches);
         }
 
@@ -3669,13 +3721,30 @@ impl Overlay {
         &self,
         rel: &Path,
     ) -> Option<(PathBuf, Option<CompressionAlgorithm>, bool)> {
-        self.matching_layers(rel)
-            .into_iter()
-            .next()
-            .map(|(idx, candidate)| {
-                let layer = &self.inner.layers[idx];
-                (candidate, layer.compression, layer.incremental)
-            })
+        self.try_layer_path(rel).unwrap_or_else(|err| {
+            warn!(path = %rel.display(), error = %err, "layer_path_probe_failed");
+            None
+        })
+    }
+
+    fn first_layer(&self, rel: &Path) -> io::Result<Option<(usize, PathBuf)>> {
+        for (idx, layer) in self.inner.layers.iter().enumerate() {
+            let candidate = layer.root.join(rel);
+            if candidate.try_exists()? {
+                return Ok(Some((idx, candidate)));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(super) fn try_layer_path(
+        &self,
+        rel: &Path,
+    ) -> io::Result<Option<(PathBuf, Option<CompressionAlgorithm>, bool)>> {
+        Ok(self.first_layer(rel)?.map(|(idx, path)| {
+            let layer = &self.inner.layers[idx];
+            (path, layer.compression, layer.incremental)
+        }))
     }
 
     fn wait_for_existing(&self, diff_path: &Path) -> Result<()> {
