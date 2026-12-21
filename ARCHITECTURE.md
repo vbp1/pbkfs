@@ -59,6 +59,9 @@ flowchart TD
     Source --> Pro[pg_probackup]
     Source --> Native[pg_basebackup]
     Pro --> Store[(Local pbk_store)]
+    Pro -->|Enterprise catalog and WAL| Remote
+    Pro -->|Enterprise page streams| Cache[Per-mount range cache]
+    Cache --> Remote
     Native -->|Plain files or tar| Local[(Local backup directories)]
     Native -->|Read-only objects| Remote[Optional S3 client]
     Remote -->|LIST and Range GET| Bucket[(S3 prefixes)]
@@ -67,8 +70,9 @@ flowchart TD
 `BackupSource` is a borrowed view of the overlay. It selects the format
 reader. The native reader handles manifests, archives and incremental block
 maps. The [storage interface](src/storage/mod.rs) reads physical bytes;
-it does not interpret PostgreSQL pages. S3 in this branch is available for
-`pg_basebackup` only.
+it does not interpret PostgreSQL pages. Both Enterprise and native sources
+implement the [logical PGDATA view](src/backup/logical.rs) and share the
+copy-on-write path. Neither reader needs a second FUSE mount.
 
 ## Data directories and on-disk metadata
 pbkfs operates with three sets of paths:
@@ -94,9 +98,10 @@ control compatibility. Each delta file has its own version in its header.
 
 | Object | Accepted versions | When the version changes |
 | --- | --- | --- |
-| pg_probackup binding | 1 (also if absent), 2 | Mount writes 2 before FUSE starts. |
+| Local pg_probackup binding | 1 (or absent), 2 | Write 2 before FUSE starts. |
 | Local pg_basebackup binding | 3, 4 | Write 4 for external targets, otherwise 3. Reuse keeps the version. |
 | S3 pg_basebackup binding | 5 | Write 5 on first mount only; no transition to or from local storage. |
+| S3 pg_probackup binding | 6 | Enterprise only. No conversion. |
 | Optional S3 layer index | 1 | Build locally; publish last at a new prefix. |
 | Local S3 tar header cache | 1 | Versioned name. Rebuild, never upgrade. |
 | Local S3 validation records | 1 | Direct compressed layers only. Disposable. |
@@ -116,6 +121,49 @@ and `identity` holds one SHA256 hex string per root in the same order. Check
 both arrays on every remount. The required legacy fields are absent so that
 pg_probackup-only readers cannot mistake v3 for a legacy binding. There is no
 upgrade or downgrade between source types.
+
+### Enterprise S3 catalog and binding v6
+
+After fork the worker lists `backups/<instance>/<id>/` for the target and
+follows `parent-backup-id` to FULL. The [catalog](src/fs/overlay/enterprise.rs)
+checks `backup.control`, the CRC32C of `backup_content.control`, cluster
+geometry and WAL headers before binding. For archive backups it filters the
+instance WAL listing to segments covering `[start-lsn, stop-lsn)`. Unrelated
+backups and later archived WAL are not part of the identity. There is no
+additional index object or preparation pass.
+
+The [binding](src/binding/enterprise.rs) has `source.type = pg_probackup_s3`,
+`store` (exact URI), `instance`, `chain` (target first, FULL last) and
+`sha256`. Hash the concatenated compact JSON arrays of endpoint, layer ID
+(or `wal`), relative key, size and quoted ETag, sorted by key per layer in
+chain order, then required archived WAL. This identifies a trusted inventory,
+not the contents of unread pages. Protect the source outside PBKFS. Do not
+store credentials, cache settings or cache data in the binding.
+
+Validate the source against the published binding before mutating the diff.
+Recheck the binding under lock. Publish v6 atomically before starting the
+worker or writing overlay data. Ignore unpublished temporary bindings;
+reject unbound data, interrupted native operations, incompatible source
+schemas and unknown versions. Never convert v6 in place. Earlier readers
+must reject it; offline cleanup understands v6 even without S3. Neither
+mount nor cleanup accepts `--force` for this source. Patch and full file
+formats are unchanged.
+
+Only target paths are visible. Resolve inheritance newest first without
+crossing a deletion or truncation. On first access to a relation, validate
+its slice of `page_header_map` and retain the block positions. Validate
+page headers before copying or decompressing a page. Unresolved pages and
+failed reads are errors. WAL and regular files use direct conditional GETs.
+
+The [range cache](src/storage/cache.rs) keys compressed bytes by stream,
+offset and length. A hash table indexes entries; ordered sets track demand
+and speculative eviction independently. Reserve up to four windows per
+configured prefetch slot, capped at half of RAM slots. Both limits include
+in-flight requests. Identical concurrent misses join a single fill. No
+network I/O holds the cache mutex. Only demand can evict demand data. The
+optional CRC32C-checked disk ring stores aligned evictions in an anonymous
+file. It cannot be reused across mounts. The RAM budget excludes page maps
+and active I/O buffers.
 
 ### S3 index publication and reuse
 
@@ -265,10 +313,12 @@ files stores PostgreSQL changes.
 
 `src/storage` exposes positional reads and strict exact reads independently
 of FUSE. The optional S3 client creates a Tokio runtime **after** fork, pools
-HTTP/1 connections per bucket, limits concurrent GETs to eight and disables
-retries. Require a quoted LIST ETag, If-Match, 206, matching ETag, range,
-object size and body length. Each indexed or directly compressed layer retains one physical chunk (up to 1 MiB)
-independently of the shared decoded cache. Format adapters own metadata,
+HTTP/1 connections per bucket and limits concurrent GETs to eight.
+Native backups disable retries. Enterprise allows one retry for transient
+failures with the same range and version conditions. Require a quoted LIST
+ETag, If-Match, 206, matching ETag, range, object size and body length. Each
+indexed or directly compressed native layer retains one physical chunk (up to
+1 MiB) independently of the shared decoded cache. Format adapters own metadata,
 logical file reconstruction and checksum policy, not the transport.
 
 ### Native tar inputs

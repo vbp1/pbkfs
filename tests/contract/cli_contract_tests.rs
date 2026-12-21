@@ -436,6 +436,16 @@ fn help_matches_s3_build() {
         cfg!(feature = "s3")
     );
     assert!(top.contains("pg_probackup") && top.contains("pg_basebackup"));
+    for option in [
+        "--s3-cache-memory",
+        "--s3-cache-disk",
+        "--s3-cache-dir",
+        "--s3-read-window",
+        "--s3-prefetch-depth",
+        "-B s3://",
+    ] {
+        assert_eq!(mount.contains(option), cfg!(feature = "s3"), "{option}");
+    }
     if cfg!(feature = "s3") {
         assert!(top.contains("pg-index"));
         assert!(mount.contains("--pg-basebackup s3://"));
@@ -552,6 +562,7 @@ fn mount_errors_for_unknown_store_layout() {
         pg_external: vec![],
         #[cfg(feature = "s3")]
         s3_compressed_cache: None,
+        s3_cache: Default::default(),
         pbk_store: Some(store.path().to_path_buf()),
         mnt_path: Some(target.path().to_path_buf()),
         diff_dir: Some(diff.path().to_path_buf()),
@@ -594,6 +605,7 @@ fn mount_sets_and_enforces_no_wal_binding_flag() {
         pg_external: vec![],
         #[cfg(feature = "s3")]
         s3_compressed_cache: None,
+        s3_cache: Default::default(),
         pbk_store: Some(store.path().to_path_buf()),
         mnt_path: Some(target.path().to_path_buf()),
         diff_dir: Some(diff.path().to_path_buf()),
@@ -630,6 +642,7 @@ fn mount_sets_and_enforces_no_wal_binding_flag() {
         pg_external: vec![],
         #[cfg(feature = "s3")]
         s3_compressed_cache: None,
+        s3_cache: Default::default(),
         pbk_store: Some(store.path().to_path_buf()),
         mnt_path: Some(target.path().to_path_buf()),
         diff_dir: Some(diff.path().to_path_buf()),
@@ -711,6 +724,7 @@ JSON
             pg_external: vec![],
             #[cfg(feature = "s3")]
             s3_compressed_cache: None,
+            s3_cache: Default::default(),
             pbk_store: Some(store.path().to_path_buf()),
             mnt_path: Some(target.path().to_path_buf()),
             diff_dir: Some(diff.path().to_path_buf()),
@@ -798,6 +812,7 @@ JSON
         pg_external: vec![],
         #[cfg(feature = "s3")]
         s3_compressed_cache: None,
+        s3_cache: Default::default(),
         pbk_store: Some(store.path().to_path_buf()),
         mnt_path: Some(target.path().to_path_buf()),
         diff_dir: Some(diff.path().to_path_buf()),
@@ -960,6 +975,7 @@ fn mount_reuses_binding_with_diff_only_arguments() -> pbkfs::Result<()> {
             pg_external: vec![],
             #[cfg(feature = "s3")]
             s3_compressed_cache: None,
+            s3_cache: Default::default(),
             pbk_store: Some(store.path().to_path_buf()),
             mnt_path: Some(target.path().to_path_buf()),
             diff_dir: Some(diff.path().to_path_buf()),
@@ -1028,6 +1044,7 @@ fn mount_rejects_binding_mismatch_when_instance_differs() {
         pg_external: vec![],
         #[cfg(feature = "s3")]
         s3_compressed_cache: None,
+        s3_cache: Default::default(),
         pbk_store: Some(store.path().to_path_buf()),
         mnt_path: Some(target.path().to_path_buf()),
         diff_dir: Some(diff.path().to_path_buf()),
@@ -1078,6 +1095,7 @@ fn mount_rejects_binding_mismatch_when_backup_differs() {
         pg_external: vec![],
         #[cfg(feature = "s3")]
         s3_compressed_cache: None,
+        s3_cache: Default::default(),
         pbk_store: Some(store.path().to_path_buf()),
         mnt_path: Some(target.path().to_path_buf()),
         diff_dir: Some(diff.path().to_path_buf()),
@@ -1131,6 +1149,7 @@ fn mount_rejects_binding_mismatch_when_store_differs() {
         pg_external: vec![],
         #[cfg(feature = "s3")]
         s3_compressed_cache: None,
+        s3_cache: Default::default(),
         pbk_store: Some(store_actual.path().to_path_buf()),
         mnt_path: Some(target.path().to_path_buf()),
         diff_dir: Some(diff.path().to_path_buf()),
@@ -1294,6 +1313,7 @@ fn mount_rejects_corrupt_chain_without_force() {
             pg_external: vec![],
             #[cfg(feature = "s3")]
             s3_compressed_cache: None,
+            s3_cache: Default::default(),
             pbk_store: Some(store.path().to_path_buf()),
             mnt_path: Some(target.path().to_path_buf()),
             diff_dir: Some(diff.path().to_path_buf()),
@@ -1340,6 +1360,7 @@ fn mount_allows_corrupt_chain_with_force() -> pbkfs::Result<()> {
             pg_external: vec![],
             #[cfg(feature = "s3")]
             s3_compressed_cache: None,
+            s3_cache: Default::default(),
             pbk_store: Some(store.path().to_path_buf()),
             mnt_path: Some(target.path().to_path_buf()),
             diff_dir: Some(diff.path().to_path_buf()),

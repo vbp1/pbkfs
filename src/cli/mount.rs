@@ -101,7 +101,13 @@ fn compressed_limit(raw: &str) -> std::result::Result<u64, String> {
 
 #[derive(Debug, Clone, Args, Default)]
 pub struct MountArgs {
-    /// Path to pg_probackup backup store (pbk_store)
+    #[command(flatten)]
+    pub s3_cache: super::enterprise::CacheArgs,
+    /// Path to the pg_probackup backup store (pbk_store)
+    #[cfg_attr(
+        feature = "s3",
+        arg(help = "Local pg_probackup backup store or Enterprise s3://bucket/prefix")
+    )]
     #[arg(short = 'B', long = "pbk-store")]
     pub pbk_store: Option<PathBuf>,
 
@@ -300,10 +306,11 @@ pub fn execute(args: MountArgs) -> Result<()> {
     let background = args.mode() == MountMode::Background;
     // Never fork after starting Tokio. Determine the source from the very
     // same binding snapshot that the worker will validate under the diff lock.
-    let remote = args
-        .pg_basebackup
-        .iter()
-        .any(|root| crate::backup::pg_basebackup::is_remote(root))
+    let remote = super::enterprise::selected(&args, &previous)
+        || args
+            .pg_basebackup
+            .iter()
+            .any(|root| crate::backup::pg_basebackup::is_remote(root))
         || matches!(&previous, Some(Binding::PgBasebackup(b)) if b.source.roots.iter().any(|p| crate::backup::pg_basebackup::is_remote(p)));
     let preflight = move || prepare(args, diff, previous);
     if !background {
@@ -342,7 +349,12 @@ struct Prepared {
     limits: fuse::BackgroundLimits,
 }
 
-enum Selection {
+pub(super) enum Selection {
+    #[cfg(feature = "s3")]
+    Enterprise(
+        crate::binding::EnterpriseBinding,
+        Box<crate::fs::overlay::enterprise::Catalog>,
+    ),
     PgProbackup(BindingRecord),
     PgBasebackup(NativeBinding, Box<Source>),
 }
@@ -384,7 +396,14 @@ fn prepare(mut args: MountArgs, diff: PathBuf, previous: Option<Binding>) -> Res
         args.s3_compressed_cache.is_none() || native,
         "--s3-compressed-cache requires pg_basebackup on S3"
     );
-    let selection = if native {
+    let enterprise = super::enterprise::selected(&args, &previous);
+    ensure!(
+        enterprise || args.s3_cache == Default::default(),
+        "S3 cache options require a pg_probackup_s3 source"
+    );
+    let selection = if enterprise {
+        super::enterprise::prepare(&args, previous.as_ref(), &target, &diff)?
+    } else if native {
         ensure!(
             args.pbk_store.is_none() && args.instance.is_none() && args.backup_id.is_none(),
             "pg_basebackup cannot be combined with --pbk-store, --instance or --backup-id"
@@ -392,7 +411,7 @@ fn prepare(mut args: MountArgs, diff: PathBuf, previous: Option<Binding>) -> Res
         ensure!(!args.no_wal, "--no-wal is not supported for pg_basebackup");
         let existing = match &previous {
             Some(Binding::PgBasebackup(b)) => Some(b),
-            Some(Binding::PgProbackup(_)) => {
+            Some(Binding::PgProbackup(_) | Binding::PgProbackupS3(_)) => {
                 anyhow::bail!("cannot use --pg-basebackup with a pg_probackup diff")
             }
             None => None,
@@ -500,6 +519,8 @@ fn prepare(mut args: MountArgs, diff: PathBuf, previous: Option<Binding>) -> Res
         Selection::PgProbackup(binding)
     };
     let inputs = match &selection {
+        #[cfg(feature = "s3")]
+        Selection::Enterprise(..) => vec![],
         Selection::PgProbackup(b) => vec![b.pbk_store_path.clone()],
         Selection::PgBasebackup(b, _) => b.source.inputs().cloned().collect(),
     };
@@ -578,7 +599,7 @@ fn start(
 ) -> Result<MountContext> {
     let diff_dir = DiffDir::new(&prepared.diff)?;
     let locked = diff_dir.lock()?;
-    if matches!(&prepared.selection, Selection::PgBasebackup(..)) {
+    if !matches!(&prepared.selection, Selection::PgProbackup(..)) {
         Overlay::check_native_diff(&prepared.diff)?;
     }
     locked.check_available(prepared.previous.as_ref())?;
@@ -641,6 +662,22 @@ fn start(
                     Overlay::new_with_layers(&store.path, &diff_dir.path, layers)
                 })?;
                 (binding, overlay, Some(store), Some(chain))
+            }
+            #[cfg(feature = "s3")]
+            Selection::Enterprise(mut b, source) => {
+                ensure!(
+                    previous.is_some() || !diff_dir.path.join("data").try_exists()?,
+                    "unbound diff contains data; use a fresh diff for pg_probackup_s3"
+                );
+                b.header.refresh_for_reuse(&target, pid, host);
+                let root = PathBuf::from(&b.source.store);
+                let binding = Binding::PgProbackupS3(b);
+                locked.write_binding(&binding)?;
+                start_worker()?;
+                let overlay = with_overlay_options(&args, || {
+                    Overlay::new_enterprise(root, &diff_dir.path, source)
+                })?;
+                (binding, overlay, None, None)
             }
             Selection::PgBasebackup(mut b, source) => {
                 // Do not adopt old data without an identity. Publish the binding before
@@ -1142,6 +1179,12 @@ fn hold_mount(
                     if let Binding::PgBasebackup(b) = &ctx.binding {
                         stats["source"] = serde_json::to_value(&b.source)?;
                     }
+                    if let Binding::PgProbackupS3(b) = &ctx.binding {
+                        stats["source"] = serde_json::to_value(&b.source)?;
+                    }
+                    if let Some(s3) = ctx.overlay.storage_stats() {
+                        stats["s3"] = s3;
+                    }
                     // A failed stat request must not tear down the running database.
                     if let Err(err) =
                         fs::write(&defaults.stat_diff, serde_json::to_vec_pretty(&stats)?)
@@ -1153,6 +1196,7 @@ fn hold_mount(
                     if sig == libc::SIGUSR2 {
                         // Reset counters after dumping.
                         ctx.overlay.reset_metrics();
+                        ctx.overlay.reset_storage_stats();
                         handle.reset_counters();
                     }
                 }

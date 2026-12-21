@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use super::paths::ProtectedTrees;
+use super::{enterprise, paths::ProtectedTrees, EnterpriseBinding};
 use crate::{backup::pg_basebackup::validate_s3_root, fs::overlay, Error, Result};
 
 pub const BINDING_FILE: &str = ".pbkfs-binding.json";
@@ -336,6 +336,7 @@ impl NativeBinding {
 pub enum Binding {
     PgProbackup(BindingRecord),
     PgBasebackup(NativeBinding),
+    PgProbackupS3(EnterpriseBinding),
 }
 
 impl Deref for BindingRecord {
@@ -357,6 +358,7 @@ impl Deref for Binding {
         match self {
             Self::PgProbackup(b) => &b.header,
             Self::PgBasebackup(b) => &b.header,
+            Self::PgProbackupS3(b) => &b.header,
         }
     }
 }
@@ -389,6 +391,12 @@ impl Binding {
             1..=PROBACKUP_VERSION if !fields.contains_key("source") => {
                 Self::PgProbackup(serde_json::from_slice(&bytes)?)
             }
+            enterprise::VERSION if !["instance_name", "backup_id", "pbk_store_path", "no_wal_used"]
+                .iter().any(|key| fields.contains_key(*key)) => {
+                let binding: EnterpriseBinding = serde_json::from_slice(&bytes)?;
+                binding.validate()?;
+                Self::PgProbackupS3(binding)
+            }
             BASEBACKUP_VERSION | BASEBACKUP_EXTERNAL_VERSION | BASEBACKUP_S3_VERSION if !["instance_name", "backup_id", "pbk_store_path", "no_wal_used"]
                 .iter().any(|key| fields.contains_key(*key)) => {
                 let native: NativeBinding = serde_json::from_slice(&bytes)
@@ -397,7 +405,7 @@ impl Binding {
                 Self::PgBasebackup(native)
             }
             v => return Err(Error::Cli(format!(
-                "unsupported diff format version {v} in {} for this source (pg_probackup: 1/2, pg_basebackup: 3/4, pg_basebackup_s3: 5); use a compatible PBKFS binary",
+                "unsupported diff format version {v} in {} for this source (pg_probackup: 1/2, pg_basebackup: 3/4, pg_basebackup_s3: 5, pg_probackup_s3: 6); use a compatible PBKFS binary",
                 dir.display()
             )).into()),
         };
@@ -411,6 +419,7 @@ impl Binding {
                 "pg_probackup writes require diff format version 2"
             ),
             Self::PgBasebackup(b) => b.validate()?,
+            Self::PgProbackupS3(b) => b.validate()?,
         }
         if let Some(old) = previous {
             ensure!(
@@ -425,6 +434,9 @@ impl Binding {
                         !a.no_wal_used || b.no_wal_used,
                         "cannot clear --no-wal history"
                     );
+                }
+                (Self::PgProbackupS3(a), Self::PgProbackupS3(b)) => {
+                    ensure!(a.source == b.source, "pg_probackup_s3 identity changed")
                 }
                 (Self::PgBasebackup(a), Self::PgBasebackup(b)) => {
                     ensure!(
@@ -632,6 +644,10 @@ pub fn cleanup_diff_dir(diff_dir: &DiffDir, force: bool) -> Result<()> {
     if let Some(Binding::PgBasebackup(b)) = &binding {
         b.source.kind.validate_force(force)?;
     }
+    ensure!(
+        !force || !matches!(binding, Some(Binding::PgProbackupS3(_))),
+        "--force is not supported for pg_probackup_s3"
+    );
     let active_pid = binding.as_ref().and_then(|b| {
         if b.is_owner_alive() {
             Some(b.owner_pid)
@@ -664,6 +680,7 @@ pub fn cleanup_diff_dir(diff_dir: &DiffDir, force: bool) -> Result<()> {
         let sources = match binding {
             Binding::PgBasebackup(b) => b.source.inputs().map(PathBuf::as_path).collect(),
             Binding::PgProbackup(b) => vec![b.pbk_store_path.as_path()],
+            Binding::PgProbackupS3(_) => vec![],
         };
         ProtectedTrees::check_diff(&diff_dir.path, sources, true)?;
     }
@@ -691,9 +708,9 @@ impl BindingRecord {
         match Binding::load(dir)? {
             None => Ok(None),
             Some(Binding::PgProbackup(record)) => Ok(Some(record)),
-            Some(Binding::PgBasebackup(b)) => Err(Error::Cli(format!(
+            Some(b) => Err(Error::Cli(format!(
                 "unsupported diff format version {} for pg_probackup",
-                b.header.diff_format_version
+                b.diff_format_version
             ))
             .into()),
         }
@@ -775,7 +792,7 @@ impl BindingRecord {
 }
 
 impl BindingHeader {
-    fn new(
+    pub(super) fn new(
         diff_format_version: u32,
         pbk_target_path: PathBuf,
         owner_pid: i32,

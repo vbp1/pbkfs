@@ -24,7 +24,14 @@ use tokio::{
     runtime::{Builder, Runtime},
     sync::Semaphore,
 };
+mod metrics;
 const CONNECTIONS: usize = 8;
+#[derive(Clone, Copy)]
+pub(crate) enum Category {
+    Metadata,
+    Data,
+    Wal,
+}
 
 fn valid_label(s: &str) -> bool {
     (1..=63).contains(&s.len())
@@ -63,6 +70,11 @@ fn valid_origin(origin: &str) -> bool {
 struct Pool {
     rt: Runtime,
     slots: Semaphore,
+    attempts: Arc<metrics::Attempts>,
+    retries: usize,
+    categories: [AtomicU64; 3],
+    elapsed_us: AtomicU64,
+    errors: AtomicU64,
     requests: AtomicU64,
     bytes: AtomicU64,
 }
@@ -79,8 +91,53 @@ impl Drop for Pool {
 pub(crate) struct Clients {
     buckets: BTreeMap<String, Arc<Client>>,
     pool: Option<Arc<Pool>>,
+    retries: usize,
+}
+impl std::fmt::Debug for Clients {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("S3 clients")
+    }
 }
 impl Clients {
+    pub fn with_one_retry() -> Self {
+        Self {
+            retries: 1,
+            ..Default::default()
+        }
+    }
+    pub fn stats(&self) -> serde_json::Value {
+        let Some(p) = &self.pool else {
+            return serde_json::Value::Null;
+        };
+        let get = p.attempts.get.load(Ordering::Relaxed);
+        serde_json::json!({
+            "list":p.attempts.list.load(Ordering::Relaxed), "head":p.attempts.head.load(Ordering::Relaxed),
+            "get":get,"get_retries":get.saturating_sub(p.requests.load(Ordering::Relaxed)),
+            "bytes":p.bytes.load(Ordering::Relaxed),"get_errors":p.errors.load(Ordering::Relaxed),
+            "data_bytes":p.categories[Category::Data as usize].load(Ordering::Relaxed),
+            "metadata_bytes":p.categories[Category::Metadata as usize].load(Ordering::Relaxed),
+            "wal_bytes":p.categories[Category::Wal as usize].load(Ordering::Relaxed),
+            "get_us":p.elapsed_us.load(Ordering::Relaxed),"active":CONNECTIONS-p.slots.available_permits()
+        })
+    }
+    pub fn reset(&self) {
+        if let Some(p) = &self.pool {
+            for field in [
+                &p.requests,
+                &p.attempts.list,
+                &p.attempts.get,
+                &p.attempts.head,
+                &p.bytes,
+                &p.errors,
+                &p.elapsed_us,
+            ]
+            .into_iter()
+            .chain(&p.categories)
+            {
+                field.store(0, Ordering::Relaxed);
+            }
+        }
+    }
     pub(crate) fn inventory(&mut self, root: &Path) -> Result<Inventory> {
         self.inventory_matching(root, |_| true)
     }
@@ -88,7 +145,7 @@ impl Clients {
     pub(crate) fn inventory_matching(
         &mut self,
         root: &Path,
-        include: fn(&str) -> bool,
+        include: impl Fn(&str) -> bool,
     ) -> Result<Inventory> {
         let (bucket, prefix) = root_path(root)?
             .split_once('/')
@@ -100,6 +157,11 @@ impl Clients {
                     .enable_all()
                     .build()?,
                 slots: Semaphore::new(CONNECTIONS),
+                attempts: Default::default(),
+                retries: self.retries,
+                categories: Default::default(),
+                elapsed_us: AtomicU64::new(0),
+                errors: AtomicU64::new(0),
                 requests: AtomicU64::new(0),
                 bytes: AtomicU64::new(0),
             }));
@@ -127,6 +189,7 @@ pub(crate) struct Object {
     key: Key,
     len: u64,
     etag: String,
+    pub(crate) category: Category,
 }
 impl std::fmt::Debug for Object {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -172,8 +235,9 @@ impl Client {
             .with_access_key_id(credential("AWS_ACCESS_KEY_ID")?)
             .with_secret_access_key(credential("AWS_SECRET_ACCESS_KEY")?)
             .with_client_options(opts)
+            .with_http_connector(metrics::Meter(pool.attempts.clone()))
             .with_retry(RetryConfig {
-                max_retries: 0,
+                max_retries: pool.retries,
                 ..Default::default()
             });
         if !matches!(get("AWS_SESSION_TOKEN"), Err(env::VarError::NotPresent)) {
@@ -185,7 +249,11 @@ impl Client {
             endpoint,
         })
     }
-    fn inventory(self: &Arc<Self>, prefix: &str, include: fn(&str) -> bool) -> Result<Inventory> {
+    fn inventory(
+        self: &Arc<Self>,
+        prefix: &str,
+        include: impl Fn(&str) -> bool,
+    ) -> Result<Inventory> {
         let prefix = Key::parse(prefix)?;
         self.pool.rt.block_on(async {
             let mut list = self.store.list(Some(&prefix));
@@ -214,6 +282,7 @@ impl Client {
                 let object = Object {
                     client: self.clone(),
                     key: meta.location,
+                    category: Category::Metadata,
                     len: meta.size,
                     etag,
                 };
@@ -236,7 +305,8 @@ impl Object {
             .context("S3 offset overflow")?;
         ensure!(len > 0 && end <= self.len, "invalid S3 range");
         let pool = &self.client.pool;
-        pool.rt.block_on(async {
+        let start_time = std::time::Instant::now();
+        let result = pool.rt.block_on(async {
             let _slot = pool.slots.acquire().await?;
             let opts = GetOptions::new()
                 .with_range(Some(start..end))
@@ -255,6 +325,8 @@ impl Object {
             let mut stream = response.into_stream();
             while let Some(chunk) = stream.try_next().await? {
                 pool.bytes.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                pool.categories[self.category as usize]
+                    .fetch_add(chunk.len() as u64, Ordering::Relaxed);
                 ensure!(chunk.len() <= len - bytes.len(), "excess S3 response bytes");
                 bytes.extend_from_slice(&chunk);
             }
@@ -264,7 +336,13 @@ impl Object {
                 bytes.len()
             );
             Ok(bytes)
-        })
+        });
+        pool.elapsed_us
+            .fetch_add(start_time.elapsed().as_micros() as u64, Ordering::Relaxed);
+        if result.is_err() {
+            pool.errors.fetch_add(1, Ordering::Relaxed);
+        }
+        result
     }
 }
 impl Storage for Object {

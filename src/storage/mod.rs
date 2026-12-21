@@ -3,6 +3,8 @@ use anyhow::{Context, Result};
 use std::{fs::File, io, path::Path};
 
 #[cfg(feature = "s3")]
+pub(crate) mod cache;
+#[cfg(feature = "s3")]
 pub(crate) mod s3;
 
 pub(crate) trait Storage: Send + Sync + std::fmt::Debug {

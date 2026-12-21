@@ -6,6 +6,7 @@ use crate::Result;
 
 pub mod cleanup;
 pub mod daemon;
+mod enterprise;
 pub mod mount;
 mod paths;
 pub mod pid;
@@ -118,7 +119,10 @@ fn mount_examples() -> String {
   On remount, budget 2 GiB for seek indexes, spill and compressed data:
     pbkfs mount --wait --s3-compressed-cache 2GiB -D /mnt/pgdata -d /data/s3-diff
 
-S3 needs only LIST and GET. No upload is required. pbkfs-index.json is optional.
+  Use existing pg_probackup Enterprise 2.8.5 metadata directly:
+    pbkfs mount --wait -B s3://bucket/repo -I main -i SBOL94 -D /mnt/main -d /data/diff-main
+
+S3 needs only LIST and GET. No upload is required. For pg_basebackup, pbkfs-index.json is optional.
 Without it, no per-range SHA-256 check is available. Compressed tar requires a full initial scan.
 Do not mix local and S3 layers or use --pg-external, --perf-unsafe or --force with S3."
     } else {

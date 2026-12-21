@@ -46,6 +46,9 @@ jobs:
       - name: Cargo test
         run: cargo test
 
+      - name: Test S3 support without external services
+        run: cargo test --locked --features s3
+
       - name: Cargo deny (advisories)
         uses: EmbarkStudios/cargo-deny-action@v2
         with:

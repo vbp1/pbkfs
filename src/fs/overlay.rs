@@ -2,6 +2,8 @@
 
 mod block_index;
 pub(super) mod detached;
+#[cfg(feature = "s3")]
+pub(crate) mod enterprise;
 mod header_map;
 #[cfg(test)]
 #[path = "../../tests/unit/overlay_lock_tests.rs"]
@@ -278,7 +280,7 @@ struct OverlayInner {
     diff: PathBuf,
     open_files: open_files::OpenFiles,
     layers: Vec<Layer>, // newest -> oldest
-    native: Option<crate::backup::pg_basebackup::Source>,
+    native: Option<Box<dyn crate::backup::logical::Logical>>,
     block_size: NonZeroUsize,
     inflight: Mutex<HashSet<PathBuf>>, // tracks in-progress copy-ups per path
     cache: Mutex<HashMap<PathBuf, BlockCacheEntry>>,
@@ -374,7 +376,7 @@ impl Overlay {
         diff_root: PathBuf,
         layers: Vec<Layer>,
         block_size: usize,
-        native: Option<crate::backup::pg_basebackup::Source>,
+        native: Option<Box<dyn crate::backup::logical::Logical>>,
     ) -> Result<Self> {
         let block_size = NonZeroUsize::new(block_size)
             .ok_or_else(|| Error::Cli("block size cannot be zero".into()))?;

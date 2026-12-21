@@ -4,6 +4,7 @@
 //! construction/validation utilities.
 
 pub mod chain;
+pub(crate) mod logical;
 pub mod metadata;
 pub mod pg_basebackup;
 
