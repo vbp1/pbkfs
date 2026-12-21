@@ -1,7 +1,7 @@
 //! On-disk offsets for PostgreSQL 18, x86-64, default build geometry.
 
 use std::collections::HashMap;
-use std::io::Read;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
@@ -157,8 +157,8 @@ impl WalRange {
             );
             // XLogLongPageHeaderData identifies a segment without scanning its records.
             let mut h = [0; 40];
-            open_input(&root.join(&path))
-                .and_then(|mut file| file.read_exact(&mut h))
+            let file = open_input(&root.join(&path))?;
+            file.read_exact_at(&mut h, 0)
                 .with_context(|| format!("read WAL header {path:?}"))?;
             let magic = u16::from_le_bytes([h[0], h[1]]);
             let info = u16::from_le_bytes([h[2], h[3]]);
@@ -166,13 +166,35 @@ impl WalRange {
                 magic == 0xd118
                     && info & 0x0002 != 0 // XLP_LONG_HEADER
                     && info & !0x000f == 0 // XLP_ALL_FLAGS
-                    && word(&h, 4) == cluster.timeline
+                    && (1..=cluster.timeline).contains(&word(&h, 4))
                     && long(&h, 8) == seg * WAL_SEGMENT
                     && long(&h, 24) == cluster.system_id
                     && word(&h, 32) as u64 == WAL_SEGMENT
                     && word(&h, 36) == BLOCK,
                 "invalid PostgreSQL 18 WAL header {path:?}"
             );
+            // A promotion copies the old segment prefix. A standby backup does
+            // not force a switch. Only bytes before the required range may
+            // belong to that older timeline (xlog.c, XLogFileCopy).
+            if word(&h, 4) != cluster.timeline {
+                let page = self.start.lsn / u64::from(BLOCK) * u64::from(BLOCK);
+                // The switch can also fall inside a page. Its original header
+                // survives, but must precede the first required record.
+                let first_segment = seg * WAL_SEGMENT;
+                ensure!(
+                    page >= first_segment && self.start.lsn > first_segment + 40,
+                    "unexpected timeline in WAL header {path:?}"
+                );
+                let mut first = [0; 24];
+                file.read_exact_at(&mut first, page % WAL_SEGMENT)?;
+                ensure!(
+                    word(&first, 0) & 0xffff == 0xd118
+                        && (word(&h, 4)..=cluster.timeline).contains(&word(&first, 4))
+                        && (word(&first, 4) == cluster.timeline || self.start.lsn > page + 24)
+                        && long(&first, 8) == page,
+                    "invalid first required WAL page {path:?}"
+                );
+            }
         }
         Ok(())
     }

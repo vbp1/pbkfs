@@ -370,3 +370,34 @@ fn recovery_settings_are_bound_after_client_side_changes() {
         after.identity()[0]
     );
 }
+
+#[test]
+fn first_wal_segment_may_have_a_prefix_from_an_older_timeline() -> anyhow::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let (_tmp, roots) = fixture(1);
+    let root = &roots[0];
+    let mut cluster = pg18::Cluster::parse(&fs::read(root.join(CONTROL))?)?;
+    cluster.timeline = 2;
+    let wal_range = WalRange::new(cluster, 2, "0/1002018", "0/1004000")?;
+    let rel = PathBuf::from("pg_wal/000000020000000000000001");
+    let path = root.join(&rel);
+    fs::rename(wal(root, 1), &path)?;
+    let segments = HashMap::from([(rel, WAL_SIZE)]);
+    let check = || wal_range.check_segments(root, &segments, cluster);
+    assert!(check().is_err());
+    let file = File::options().write(true).open(path)?;
+    let mut page = [0; 24];
+    put32(&mut page, 0, 0xd118);
+    put32(&mut page, 4, 2);
+    page[8..16].copy_from_slice(&(WAL_SIZE + 8192).to_le_bytes());
+    file.write_all_at(&page, 8192)?;
+    check()?;
+    file.write_all_at(&1u32.to_le_bytes(), 8192 + 4)?;
+    assert!(check().is_err());
+    for start in ["0/1002030", "0/1000040"] {
+        WalRange::new(cluster, 2, start, "0/1004000")?.check_segments(root, &segments, cluster)?;
+    }
+    file.write_all_at(&3u32.to_le_bytes(), 4)?;
+    assert!(check().is_err());
+    Ok(())
+}
