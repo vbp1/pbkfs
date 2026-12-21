@@ -90,6 +90,11 @@ pub struct MountArgs {
     #[arg(long = "pg-basebackup", value_name = "PATH")]
     pub pg_basebackup: Vec<PathBuf>,
 
+    /// Allow an additional external pg_basebackup link target (file or directory).
+    /// Repeat for each target. Standard pg_tblspc and pg_wal targets are automatic.
+    #[arg(long = "pg-external", value_name = "PATH")]
+    pub pg_external: Vec<PathBuf>,
+
     /// Path to empty mount target directory (pbk_target)
     #[arg(short = 'D', long = "mnt-path")]
     pub mnt_path: Option<PathBuf>,
@@ -310,6 +315,10 @@ fn prepare(mut args: MountArgs) -> Result<Prepared> {
     let pid = process::id() as i32;
     let native =
         !args.pg_basebackup.is_empty() || matches!(&previous, Some(Binding::PgBasebackup(_)));
+    ensure!(
+        args.pg_external.is_empty() || native,
+        "--pg-external requires --pg-basebackup or a bound pg_basebackup diff; it cannot be used with pg_probackup"
+    );
     let selection = if native {
         ensure!(
             args.pbk_store.is_none() && args.instance.is_none() && args.backup_id.is_none(),
@@ -327,13 +336,24 @@ fn prepare(mut args: MountArgs) -> Result<Prepared> {
             Some(b) if args.pg_basebackup.is_empty() => &b.source.roots,
             _ => &args.pg_basebackup,
         };
-        let source = Source::new(Chain::load(roots)?)?;
+        let allowed = match existing {
+            Some(b) if args.pg_external.is_empty() => &b.source.external,
+            _ => &args.pg_external,
+        };
+        let source = Source::new(Chain::load_with_external(roots, allowed)?)?;
         let chain = source.chain();
         let binding = if let Some(b) = existing {
-            b.validate_chain(chain.roots(), chain.identity())?;
+            b.validate_chain_with_external(chain.roots(), chain.identity(), chain.external())?;
             b.clone()
         } else {
-            NativeBinding::new(chain.roots(), chain.identity(), &target, pid, &host)?
+            NativeBinding::new_with_external(
+                chain.roots(),
+                chain.identity(),
+                chain.external(),
+                &target,
+                pid,
+                &host,
+            )?
         };
         Selection::PgBasebackup(binding, Box::new(source))
     } else {
@@ -377,10 +397,10 @@ fn prepare(mut args: MountArgs) -> Result<Prepared> {
         Selection::PgProbackup(binding)
     };
     let inputs = match &selection {
-        Selection::PgProbackup(b) => std::slice::from_ref(&b.pbk_store_path),
-        Selection::PgBasebackup(_, source) => source.chain().roots(),
+        Selection::PgProbackup(b) => vec![b.pbk_store_path.clone()],
+        Selection::PgBasebackup(b, _) => b.source.inputs().cloned().collect(),
     };
-    let log = paths::validate(&args, &target, &diff, inputs, &files)?;
+    let log = paths::validate(&args, &target, &diff, &inputs, &files)?;
     Ok(Prepared {
         args,
         previous,
@@ -509,7 +529,7 @@ fn start(
                 (binding, overlay, Some(store), Some(chain))
             }
             Selection::PgBasebackup(mut b, source) => {
-                // Do not adopt old data without an identity. Publish v3 before even
+                // Do not adopt old data without an identity. Publish the binding before
                 // the first worker file, so a crash cannot leave unbound native data.
                 ensure!(
                     previous.is_some() || !diff_dir.path.join("data").try_exists()?,

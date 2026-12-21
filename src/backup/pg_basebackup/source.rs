@@ -69,7 +69,7 @@ impl Source {
                             root.join(physical).display()
                         ),
                     };
-                    relation.append(&root.join(physical), size)?;
+                    relation.append(&chain.backing(i, &physical), size)?;
                     (rel, Entry::Incremental(relation))
                 } else if physical == Path::new(LABEL) {
                     // pg_combinebackup's write_backup_label preserves all other bytes.
@@ -97,7 +97,12 @@ impl Source {
                 for dir in &layer.dirs {
                     directories.insert(dir.clone(), Vec::new());
                 }
-                for rel in layer.dirs.iter().chain(files.keys()) {
+                for rel in layer
+                    .dirs
+                    .iter()
+                    .chain(files.keys())
+                    .chain(chain.paths[i].names())
+                {
                     if let Some(parent) = rel.parent() {
                         let name = rel
                             .file_name()
@@ -125,17 +130,35 @@ impl Source {
         &self.chain
     }
 
-    fn root(&self) -> &Path {
-        self.chain.roots.last().unwrap()
+    fn backing(&self, rel: &Path) -> PathBuf {
+        self.chain.backing(self.chain.roots.len() - 1, rel)
+    }
+
+    pub(crate) fn chain_link_below(&self, rel: &Path) -> bool {
+        self.chain
+            .paths
+            .last()
+            .is_some_and(|paths| paths.names().any(|name| name.starts_with(rel)))
+    }
+
+    pub fn read_link(&self, rel: &Path) -> Option<&Path> {
+        self.chain.paths.last()?.target(rel)
     }
 
     /// Physical attributes of a known entry. The empty relative path is the
     /// root. A carrier disappearing after indexing is an I/O error, not None.
     pub fn metadata(&self, rel: &Path) -> io::Result<Option<fs::Metadata>> {
+        if self.read_link(rel).is_some() {
+            let meta = fs::symlink_metadata(self.backing(rel))?;
+            if !meta.is_symlink() {
+                return Err(io::Error::from_raw_os_error(libc::EIO));
+            }
+            return Ok(Some(meta));
+        }
         let (path, directory) = match self.files.get_key_value(rel) {
-            Some((name, Entry::Incremental(_))) => (self.root().join(container(name)), false),
-            Some((name, _)) => (self.root().join(name), false),
-            None if self.directories.contains_key(rel) => (self.root().join(rel), true),
+            Some((name, Entry::Incremental(_))) => (self.backing(&container(name)), false),
+            Some((name, _)) => (self.backing(name), false),
+            None if self.directories.contains_key(rel) => (self.backing(rel), true),
             None => return Ok(None),
         };
         let meta = fs::symlink_metadata(path)?;
@@ -166,7 +189,7 @@ impl Source {
     /// Only directly readable, untransformed regular files have a plain path.
     pub fn plain_path(&self, rel: &Path) -> Option<PathBuf> {
         match self.files.get_key_value(rel) {
-            Some((name, Entry::Plain(_))) => Some(self.root().join(name)),
+            Some((name, Entry::Plain(_))) => Some(self.backing(name)),
             _ => None,
         }
     }
@@ -187,7 +210,7 @@ impl Source {
         data.resize(count, 0);
         match entry {
             Entry::Plain(_) => {
-                let path = self.root().join(name);
+                let path = self.backing(name);
                 open_input(&path)
                     .and_then(|file| file.read_exact_at(&mut data, offset))
                     .with_context(|| {
@@ -198,9 +221,7 @@ impl Source {
                 let start = offset as usize;
                 data.copy_from_slice(&label[start..start + count]);
             }
-            Entry::Incremental(relation) => {
-                relation.read(self.chain.roots(), name, offset, &mut data)?
-            }
+            Entry::Incremental(relation) => relation.read(&self.chain, name, offset, &mut data)?,
         }
         Ok(Some(data))
     }

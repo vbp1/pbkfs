@@ -60,8 +60,8 @@ Use local, immutable, trusted `pg_basebackup` directories on Linux x86-64:
 a FULL, then its direct incremental descendants in order. Use the same
 cluster, checksum setting, 8 KiB pages, 1 GiB relation segments and
 16 MiB WAL segments. Keep the manifest in each directory and all required WAL
-in the last one. External tablespaces, symlinks, archives, compressed backups,
-and remote storage are outside this scope.
+in the last one. Archives, compressed backups and remote storage are outside
+this scope.
 Use one PostgreSQL major version throughout the chain, including the server
 used to start the mount. No `pg_probackup` is needed.
 
@@ -97,6 +97,34 @@ For foreground operation replace `--wait` with `--console`. Do not combine
 these paths with `-B`, `-I`, `-i` or `--no-wal`. On first access the mount
 presents the logical files of the newest backup, without `backup_manifest` or
 incremental containers. PostgreSQL performs WAL recovery when it starts.
+
+**Tablespaces, WAL and symbolic links.** For plain backups keep the original
+`pg_tblspc/<oid>` and `pg_wal` links and each layer's separate, immutable
+backup targets. PBKFS discovers those targets automatically. Never point them
+at a live cluster. It exposes relative links within the same FUSE mount;
+all changes, including WAL and tablespace pages, use the same `pbk_diff`.
+Do not move the virtual `.pbkfs-spaces`, `.pbkfs-wal` or `.pbkfs-link-*` entries.
+
+An extra link to an existing visible file or directory in the same backup
+needs no flag. For other external files or directories pass `--pg-external`
+once per exact absolute canonical target, not its parent. For example, if
+`postgresql.conf` in the FULL now points at `/backups/full-config/postgresql.conf`:
+
+```bash
+pbkfs mount --wait -D /mnt/pgdata -d /data/pbk_diff \
+  --pg-basebackup /backups/FULL --pg-external /backups/full-config/postgresql.conf
+```
+
+The manifest must still describe the original files. Keep external targets
+separate from each other, the layers, the mount, the log and the diff. Nested
+links in external targets, dangling links, hard links and additional links
+in relation, WAL or required metadata paths are not supported. The mount does
+not rewrite absolute paths in configuration files or WAL records. Use an
+isolated recovery host without access to the original live directories. Only
+existing tablespaces are supported. Do not run `CREATE TABLESPACE` on the
+mount or use a backup that needs to replay that operation: PostgreSQL can
+touch the absolute path from WAL before attempting to recreate the link,
+which PBKFS does not support.
 
 **Example: recover a table or selected rows.** Use a disposable, isolated
 host without network access to production. Review the restored server and
@@ -198,20 +226,25 @@ binary and the same backup chain. It will not include later writes.
   missing) and 2 identify pg_probackup diffs. Mount writes 2. Version 3 is
   only for pg_basebackup: it records the ordered canonical paths and SHA256
   identities of all backups. Reuse requires the same paths and identities.
-  Neither format converts to the other. `pbkfs_version` is the binary version.
+  Version 4 is required for a chain with external targets. It additionally
+  records their canonical paths and checks them on reuse and cleanup. You
+  can omit all source flags on remount. There is no conversion between v3
+  and v4. Use a fresh diff when changing the layout. `pbkfs_version` identifies
+  the binary, not the storage format.
 - **Recovery:** PBKFS syncs a temporary binding, replaces the binding atomically
   and syncs its directory before mounting. After interruption only the published
   binding counts. Never promote a leftover temporary file. `--force` cannot
   override an incompatible format or a source mismatch.
 - **Interrupted native relation rename:** A `.pbkfs-rename-*` directory in
-  the root of a v3 diff blocks remount, including with `--force`. Keep the
+  the root of a v3 or v4 diff blocks remount, including with `--force`. Keep the
   entire diff for investigation. Restore a known consistent copy of the diff
   or start with a fresh one; a fresh diff will not contain your local writes.
   Do not remove the directory to force reuse.
 - **Write:** Each `.patch` starts at v2. Only the first `PATCH_LZ4` write to
   that file upgrades it to v3. Both versions can coexist in a single diff.
   The `.full` format stays at v1.
-- **Downgrade:** Do not open a v3 diff with a pg_probackup-only binary.
+- **Downgrade:** Do not open a v3 or v4 diff with a pg_probackup-only binary.
+  A v3-only native reader cannot mount or clean up a v4 diff.
   Older binaries may mount a pg_probackup diff but fail when they encounter
   a v3 patch or a two-field truncate marker. Do not edit version fields to
   bypass a compatibility error. Use a compatible binary or the saved copy.

@@ -62,3 +62,28 @@ history in the archive. The second recovery produced timeline 3 with decreasing
 switch LSNs. A fresh FULL passed `pg_verifybackup` and booted on PBKFS with
 one row (sum 1), not the two rows (sum 3) at the later point. The unit test
 also rejects a parent whose WAL extends one byte beyond the earlier fork.
+
+## External targets in one mount
+
+Use a disposable Linux environment with real FUSE, Python 3, a non-root user
+and the matching PostgreSQL tools first in `PATH`:
+
+```bash
+PBKFS_BIN="$PWD/target/release/pbkfs" bash tests/integration/pg_external_e2e.sh
+```
+
+The test passed on 17.11, 18.6 and 19.0. FULL and I1 used distinct external
+tablespace directories. Every reference file except the generated manifest
+matched `pg_combinebackup -T` through the logical PGDATA paths. After moving
+WAL separately, both layers passed `pg_verifybackup` and the mounted WAL
+matched the original reference. Only relative links inside the mount were
+returned. A diff under the tablespace and unapproved external configuration
+files were rejected before writes.
+
+After WAL recovery, SQL returned 5000 rows (sum 12502497). After INSERT,
+UPDATE, CHECKPOINT, ALTER SYSTEM and remount using only the bound diff,
+SQL returned 5001 rows (sum 12512499) and `work_mem` was 13 MB. Cleanup left
+the input trees, link targets, metadata and file hashes intact. A unit test
+checks manifests listing internal aliases, including a file link below a
+directory link. `CREATE TABLESPACE` runs only on the source cluster before
+FULL. The mount does not support creating or replaying new tablespace links.

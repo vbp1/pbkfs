@@ -3,7 +3,10 @@
 //! and recovery metadata, not relation contents or WAL records.
 
 use crate::fs::crc32c;
+mod links;
 mod manifest;
+use links::Links;
+pub(crate) use links::SPACES;
 mod postgres;
 mod source;
 pub use source::Source;
@@ -32,17 +35,36 @@ pub struct Chain {
     roots: Vec<PathBuf>,
     identity: Vec<String>,
     inventories: Vec<Inventory>,
+    paths: Vec<Links>,
+    external: Vec<PathBuf>,
 }
 
 impl Chain {
     /// Validate all layers, including files that disappeared before the last
     /// backup. Only the last layer must supply the WAL needed for recovery.
     pub fn load(roots: &[PathBuf]) -> Result<Self> {
+        Self::load_with_external(roots, &[])
+    }
+
+    pub fn load_with_external(roots: &[PathBuf], allowed: &[PathBuf]) -> Result<Self> {
+        let mut targets = HashSet::new();
+        for path in allowed {
+            ensure!(
+                path.is_absolute() && path.canonicalize()? == *path,
+                "expected canonical absolute external path {path:?}"
+            );
+            ensure!(
+                targets.insert(path.clone()),
+                "duplicate external path {path:?}"
+            );
+        }
         ensure!(!roots.is_empty(), "expected a PostgreSQL FULL backup");
         let mut chain = Self {
             roots: Vec::new(),
             identity: Vec::new(),
             inventories: Vec::new(),
+            paths: Vec::new(),
+            external: Vec::new(),
         };
         let mut layers = Vec::new();
         let mut previous = None;
@@ -54,15 +76,41 @@ impl Chain {
                 "duplicate backup root {}",
                 root.display()
             );
-            let (inventory, layer) = Inventory::load(&root, previous, i + 1 == roots.len())
-                .with_context(|| format!("invalid pg_basebackup layer {}", root.display()))?;
+            let (inventory, layer, links) =
+                Inventory::load(&root, previous, i + 1 == roots.len(), &targets)
+                    .with_context(|| format!("invalid pg_basebackup layer {}", root.display()))?;
             previous = Some((layer.cluster, layer.wal));
             chain.roots.push(root);
+            chain.external.extend(links.external().cloned());
+            chain.paths.push(links);
             layers.push(layer);
             chain.inventories.push(inventory);
         }
+        chain.external.sort();
+        for target in &targets {
+            ensure!(
+                chain.external.binary_search(target).is_ok(),
+                "unused --pg-external {target:?}"
+            );
+        }
+        for (i, target) in chain.external.iter().enumerate() {
+            for other in chain.roots.iter().chain(&chain.external[..i]) {
+                ensure!(
+                    !other.starts_with(target) && !target.starts_with(other),
+                    "overlapping source paths {other:?} and {target:?}"
+                );
+            }
+        }
         chain.identity = Layer::validate_histories(&layers)?;
         Ok(chain)
+    }
+
+    pub fn external(&self) -> &[PathBuf] {
+        &self.external
+    }
+
+    fn backing(&self, i: usize, rel: &Path) -> PathBuf {
+        self.paths[i].backing(&self.roots[i], rel)
     }
 
     pub fn roots(&self) -> &[PathBuf] {
@@ -172,26 +220,11 @@ impl Inventory {
         root: &Path,
         previous: Option<(Cluster, WalRange)>,
         last: bool,
-    ) -> Result<(Self, Layer)> {
+        allowed: &HashSet<PathBuf>,
+    ) -> Result<(Self, Layer, Links)> {
         let mut files = HashMap::new();
         let mut dirs = HashSet::new();
-        for entry in WalkDir::new(root).follow_root_links(false) {
-            let entry = entry?;
-            let rel = entry.path().strip_prefix(root)?;
-            ensure!(rel.to_str().is_some(), "non-UTF-8 backup path: {rel:?}");
-            ensure!(
-                rel.parent() != Some(Path::new("pg_tblspc")) && rel != Path::new("tablespace_map"),
-                "tablespaces are not supported: {rel:?}"
-            );
-            if entry.file_type().is_dir() {
-                dirs.insert(rel.to_owned());
-            } else {
-                ensure!(entry.file_type().is_file(), "link or special file: {rel:?}");
-                let meta = entry.metadata()?;
-                ensure!(meta.nlink() == 1, "hard link: {rel:?}");
-                files.insert(rel.to_owned(), meta.len());
-            }
-        }
+        let links = Links::scan(root, allowed, &mut files, &mut dirs)?;
         for name in ["base", "global", "pg_tblspc", "pg_wal"] {
             ensure!(dirs.contains(Path::new(name)), "missing directory {name}");
         }
@@ -201,7 +234,7 @@ impl Inventory {
                 .with_context(|| format!("missing {name}"))?;
             ensure!(size <= max, "invalid {name} size {size}, maximum {max}");
             let mut data = Vec::new();
-            open_input(&root.join(name))?.read_to_end(&mut data)?;
+            open_input(&links.input(root, Path::new(name)))?.read_to_end(&mut data)?;
             ensure!(
                 data.len() as u64 == size,
                 "size changed while reading {name}"
@@ -222,7 +255,7 @@ impl Inventory {
         };
         let wal = manifest::validate(
             &manifest,
-            &files,
+            (&files, &links),
             cluster,
             &version,
             &control,
@@ -261,13 +294,17 @@ impl Inventory {
             None
         };
         for name in RECOVERY {
-            if files.contains_key(Path::new(name)) {
+            if links.file_size(&files, Path::new(name)).is_some() {
                 hash.update(name.as_bytes());
                 let mut digest = Sha256::new();
-                io::copy(&mut open_input(&root.join(name))?, &mut digest)?;
+                io::copy(
+                    &mut open_input(&links.input(root, Path::new(name)))?,
+                    &mut digest,
+                )?;
                 hash.update(digest.finalize());
             }
         }
+        links.hash(&mut hash);
         let layer = Layer {
             cluster,
             wal,
@@ -275,7 +312,17 @@ impl Inventory {
             history,
         };
         files.remove(Path::new(MANIFEST));
-        Ok((Self { files, dirs, label }, layer))
+        if links.names().next().is_some() {
+            files = files
+                .into_iter()
+                .map(|(p, len)| (links.project(p), len))
+                .collect();
+            dirs = dirs.into_iter().map(|p| links.project(p)).collect();
+            if dirs.iter().any(|d| d.starts_with(SPACES)) {
+                dirs.insert(PathBuf::from(SPACES));
+            }
+        }
+        Ok((Self { files, dirs, label }, layer, links))
     }
 }
 

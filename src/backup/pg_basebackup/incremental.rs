@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
 
-use super::super::open_input;
 use super::super::postgres::{BLOCK, SEGMENT_BLOCKS};
+use super::super::{open_input, Chain, SPACES};
 
 const MAGIC: u32 = 0xd3ae1f0d;
 const PAGE: u64 = BLOCK as u64;
@@ -36,10 +36,22 @@ fn relation_name(name: &str) -> bool {
 pub(super) fn logical_path(physical: &Path, size: u64) -> Result<Option<PathBuf>> {
     let parent = physical.parent().context("missing parent directory")?;
     let global = parent == Path::new("global");
-    if !(global || (parent.starts_with("base") && parent != Path::new("base"))) {
+    let space = parent.starts_with(SPACES);
+    if !(global || space || (parent.starts_with("base") && parent != Path::new("base"))) {
         return Ok(None);
     }
+    let tablespace_db = space
+        && parent.components().count() == 4
+        && parent
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|v| v.as_encoded_bytes().starts_with(b"PG_"))
+        && parent
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(number);
     let eligible = global
+        || tablespace_db
         || (parent.parent() == Some(Path::new("base"))
             && parent
                 .file_name()
@@ -204,12 +216,13 @@ impl Relation {
     /// this request and issue one positional read per contiguous source run.
     pub fn read(
         &self,
-        roots: &[PathBuf],
+        chain: &Chain,
         rel: &Path,
         mut offset: u64,
         mut out: &mut [u8],
     ) -> Result<()> {
-        let roots = &roots[roots.len() - self.increments.len() - 1..];
+        let first = chain.roots().len() - self.increments.len() - 1;
+        let roots = &chain.roots()[first..];
         let mut files: Vec<Option<File>> = (0..roots.len()).map(|_| None).collect();
         let end = (offset + out.len() as u64).div_ceil(PAGE) as u32;
         while !out.is_empty() {
@@ -221,9 +234,9 @@ impl Relation {
             if let Some((slot, position)) = span.source {
                 if files[slot].is_none() {
                     let path = if slot == 0 {
-                        roots[slot].join(rel)
+                        chain.backing(first + slot, rel)
                     } else {
-                        roots[slot].join(container(rel))
+                        chain.backing(first + slot, &container(rel))
                     };
                     files[slot] = Some(
                         open_input(&path).with_context(|| format!("open {}", path.display()))?,

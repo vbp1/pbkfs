@@ -20,6 +20,7 @@ pub const BINDING_FILE: &str = ".pbkfs-binding.json";
 pub const LOCK_FILE: &str = ".pbkfs-lock";
 const PROBACKUP_VERSION: u32 = 2;
 const BASEBACKUP_VERSION: u32 = 3;
+const BASEBACKUP_EXTERNAL_VERSION: u32 = 4;
 
 fn legacy_diff_format() -> u32 {
     1
@@ -80,17 +81,54 @@ pub struct NativeSource {
     kind: NativeType,
     pub roots: Vec<PathBuf>,
     pub identity: Vec<String>,
+    /// All external targets across the chain. Only v3 omits this field.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "nonempty_external"
+    )]
+    pub external: Vec<PathBuf>,
+}
+
+// Missing means v3; an explicitly empty list is invalid in either version.
+fn nonempty_external<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Vec<PathBuf>, D::Error> {
+    let paths = Vec::<PathBuf>::deserialize(deserializer)?;
+    if paths.is_empty() {
+        return Err(serde::de::Error::custom(
+            "source.external must not be empty",
+        ));
+    }
+    Ok(paths)
 }
 
 impl NativeSource {
+    fn format_version(&self) -> u32 {
+        if self.external.is_empty() {
+            BASEBACKUP_VERSION
+        } else {
+            BASEBACKUP_EXTERNAL_VERSION
+        }
+    }
+
+    pub(crate) fn inputs(&self) -> impl Iterator<Item = &PathBuf> {
+        self.roots.iter().chain(&self.external)
+    }
+
     fn validate(&self) -> Result<()> {
         ensure!(
             !self.roots.is_empty() && self.roots.len() == self.identity.len(),
             "pg_basebackup binding requires a nonempty chain and one identity per root"
         );
-        for (i, root) in self.roots.iter().enumerate() {
+        ensure!(
+            self.external.windows(2).all(|pair| pair[0] < pair[1]),
+            "pg_basebackup source.external must be sorted and unique"
+        );
+        for (i, root) in self.inputs().enumerate() {
             ensure!(
                 root.is_absolute()
+                    && !root.as_os_str().as_bytes().contains(&0)
                     && !root
                         .components()
                         .any(|c| c == std::path::Component::ParentDir),
@@ -98,13 +136,15 @@ impl NativeSource {
                 root.display()
             );
             ensure!(
-                !self.roots[..i]
-                    .iter()
+                !self
+                    .inputs()
+                    .take(i)
                     .any(|p| p.starts_with(root) || root.starts_with(p)),
                 "overlapping pg_basebackup roots at {}",
                 root.display()
             );
-            let hash = &self.identity[i];
+        }
+        for (root, hash) in self.roots.iter().zip(&self.identity) {
             ensure!(
                 hash.len() == 64 && hash.bytes().all(|c| c.is_ascii_hexdigit()),
                 "invalid pg_basebackup SHA256 identity for {}",
@@ -123,15 +163,27 @@ impl NativeBinding {
         pid: i32,
         host: &str,
     ) -> Result<Self> {
+        Self::new_with_external(roots, identity, &[], target, pid, host)
+    }
+
+    pub fn new_with_external(
+        roots: &[PathBuf],
+        identity: &[String],
+        external: &[PathBuf],
+        target: &Path,
+        pid: i32,
+        host: &str,
+    ) -> Result<Self> {
         let source = NativeSource {
             kind: NativeType::PgBasebackup,
             roots: roots.to_vec(),
             identity: identity.to_vec(),
+            external: external.to_vec(),
         };
         source.validate()?;
         Ok(Self {
             header: BindingHeader::new(
-                BASEBACKUP_VERSION,
+                source.format_version(),
                 target.into(),
                 pid,
                 host.into(),
@@ -141,8 +193,30 @@ impl NativeBinding {
         })
     }
 
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            self.header.diff_format_version == self.source.format_version(),
+            "pg_basebackup requires diff format version 3 without source.external or 4 with a nonempty source.external"
+        );
+        self.source.validate()
+    }
+
     pub fn validate_chain(&self, roots: &[PathBuf], identity: &[String]) -> Result<()> {
+        self.validate_chain_with_external(roots, identity, &[])
+    }
+
+    pub fn validate_chain_with_external(
+        &self,
+        roots: &[PathBuf],
+        identity: &[String],
+        external: &[PathBuf],
+    ) -> Result<()> {
         ensure!(self.source.roots == roots, "pg_basebackup paths or order differ from binding; use the original chain or a fresh diff");
+        // Path equality ignores trailing separators, even on a file target.
+        ensure!(
+            self.source.external.iter().map(|p| p.as_os_str()).eq(external.iter().map(|p| p.as_os_str())),
+            "pg_basebackup external paths differ from binding; restore the original targets or use a fresh diff"
+        );
         ensure!(self.source.identity == identity, "pg_basebackup identity differs from binding; restore the original backups or use a fresh diff");
         Ok(())
     }
@@ -206,15 +280,15 @@ impl Binding {
             1..=PROBACKUP_VERSION if !fields.contains_key("source") => {
                 Self::PgProbackup(serde_json::from_slice(&bytes)?)
             }
-            BASEBACKUP_VERSION if !["instance_name", "backup_id", "pbk_store_path", "no_wal_used"]
+            BASEBACKUP_VERSION | BASEBACKUP_EXTERNAL_VERSION if !["instance_name", "backup_id", "pbk_store_path", "no_wal_used"]
                 .iter().any(|key| fields.contains_key(*key)) => {
                 let native: NativeBinding = serde_json::from_slice(&bytes)
                     .with_context(|| format!("invalid pg_basebackup binding {}", path.display()))?;
-                native.source.validate()?;
+                native.validate()?;
                 Self::PgBasebackup(native)
             }
             v => return Err(Error::Cli(format!(
-                "unsupported diff format version {v} in {} for this source (pg_probackup: 1/2, pg_basebackup: 3); use a compatible PBKFS binary",
+                "unsupported diff format version {v} in {} for this source (pg_probackup: 1/2, pg_basebackup: 3/4); use a compatible PBKFS binary",
                 dir.display()
             )).into()),
         };
@@ -227,13 +301,7 @@ impl Binding {
                 b.diff_format_version == PROBACKUP_VERSION,
                 "pg_probackup writes require diff format version 2"
             ),
-            Self::PgBasebackup(b) => {
-                ensure!(
-                    b.header.diff_format_version == BASEBACKUP_VERSION,
-                    "pg_basebackup writes require diff format version 3"
-                );
-                b.source.validate()?;
-            }
+            Self::PgBasebackup(b) => b.validate()?,
         }
         if let Some(old) = previous {
             ensure!(
@@ -249,9 +317,11 @@ impl Binding {
                         "cannot clear --no-wal history"
                     );
                 }
-                (Self::PgBasebackup(a), Self::PgBasebackup(b)) => {
-                    a.validate_chain(&b.source.roots, &b.source.identity)?
-                }
+                (Self::PgBasebackup(a), Self::PgBasebackup(b)) => a.validate_chain_with_external(
+                    &b.source.roots,
+                    &b.source.identity,
+                    &b.source.external,
+                )?,
                 _ => anyhow::bail!("cannot change source type of an existing diff"),
             }
         }
@@ -474,10 +544,10 @@ pub fn cleanup_diff_dir(diff_dir: &DiffDir, force: bool) -> Result<()> {
 
     if let Some(binding) = &binding {
         let sources = match binding {
-            Binding::PgBasebackup(b) => b.source.roots.as_slice(),
-            Binding::PgProbackup(b) => std::slice::from_ref(&b.pbk_store_path),
+            Binding::PgBasebackup(b) => b.source.inputs().map(PathBuf::as_path).collect(),
+            Binding::PgProbackup(b) => vec![b.pbk_store_path.as_path()],
         };
-        ProtectedTrees::check_diff(&diff_dir.path, sources.iter().map(PathBuf::as_path), true)?;
+        ProtectedTrees::check_diff(&diff_dir.path, sources, true)?;
     }
 
     if lock_exists {
@@ -503,9 +573,11 @@ impl BindingRecord {
         match Binding::load(dir)? {
             None => Ok(None),
             Some(Binding::PgProbackup(record)) => Ok(Some(record)),
-            Some(Binding::PgBasebackup(_)) => {
-                Err(Error::Cli("unsupported diff format version 3 for pg_probackup".into()).into())
-            }
+            Some(Binding::PgBasebackup(b)) => Err(Error::Cli(format!(
+                "unsupported diff format version {} for pg_probackup",
+                b.header.diff_format_version
+            ))
+            .into()),
         }
     }
 

@@ -416,6 +416,7 @@ fn mount_errors_for_unknown_store_layout() {
     // No backups/ directory and no backups.json file.
     let err = mount_guarded(MountArgs {
         pg_basebackup: vec![],
+        pg_external: vec![],
         pbk_store: Some(store.path().to_path_buf()),
         mnt_path: Some(target.path().to_path_buf()),
         diff_dir: Some(diff.path().to_path_buf()),
@@ -454,6 +455,7 @@ fn mount_sets_and_enforces_no_wal_binding_flag() {
     let _env = EnvGuard::new("PG_PROBACKUP_BIN", Some("/nonexistent/pg_probackup"));
     let first = mount_guarded(MountArgs {
         pg_basebackup: vec![],
+        pg_external: vec![],
         pbk_store: Some(store.path().to_path_buf()),
         mnt_path: Some(target.path().to_path_buf()),
         diff_dir: Some(diff.path().to_path_buf()),
@@ -486,6 +488,7 @@ fn mount_sets_and_enforces_no_wal_binding_flag() {
 
     let err = mount_guarded(MountArgs {
         pg_basebackup: vec![],
+        pg_external: vec![],
         pbk_store: Some(store.path().to_path_buf()),
         mnt_path: Some(target.path().to_path_buf()),
         diff_dir: Some(diff.path().to_path_buf()),
@@ -563,6 +566,7 @@ JSON
 
         let ctx = pbkfs::cli::mount::mount(MountArgs {
             pg_basebackup: vec![],
+            pg_external: vec![],
             pbk_store: Some(store.path().to_path_buf()),
             mnt_path: Some(target.path().to_path_buf()),
             diff_dir: Some(diff.path().to_path_buf()),
@@ -646,6 +650,7 @@ JSON
 
     let ctx = pbkfs::cli::mount::mount(MountArgs {
         pg_basebackup: vec![],
+        pg_external: vec![],
         pbk_store: Some(store.path().to_path_buf()),
         mnt_path: Some(target.path().to_path_buf()),
         diff_dir: Some(diff.path().to_path_buf()),
@@ -804,6 +809,7 @@ fn mount_reuses_binding_with_diff_only_arguments() -> pbkfs::Result<()> {
 
         pbkfs::cli::mount::mount(MountArgs {
             pg_basebackup: vec![],
+            pg_external: vec![],
             pbk_store: Some(store.path().to_path_buf()),
             mnt_path: Some(target.path().to_path_buf()),
             diff_dir: Some(diff.path().to_path_buf()),
@@ -868,6 +874,7 @@ fn mount_rejects_binding_mismatch_when_instance_differs() {
 
     let err = mount_guarded(MountArgs {
         pg_basebackup: vec![],
+        pg_external: vec![],
         pbk_store: Some(store.path().to_path_buf()),
         mnt_path: Some(target.path().to_path_buf()),
         diff_dir: Some(diff.path().to_path_buf()),
@@ -914,6 +921,7 @@ fn mount_rejects_binding_mismatch_when_backup_differs() {
 
     let err = mount_guarded(MountArgs {
         pg_basebackup: vec![],
+        pg_external: vec![],
         pbk_store: Some(store.path().to_path_buf()),
         mnt_path: Some(target.path().to_path_buf()),
         diff_dir: Some(diff.path().to_path_buf()),
@@ -963,6 +971,7 @@ fn mount_rejects_binding_mismatch_when_store_differs() {
 
     let err = mount_guarded(MountArgs {
         pg_basebackup: vec![],
+        pg_external: vec![],
         pbk_store: Some(store_actual.path().to_path_buf()),
         mnt_path: Some(target.path().to_path_buf()),
         diff_dir: Some(diff.path().to_path_buf()),
@@ -1122,6 +1131,7 @@ fn mount_rejects_corrupt_chain_without_force() {
 
         pbkfs::cli::mount::mount(MountArgs {
             pg_basebackup: vec![],
+            pg_external: vec![],
             pbk_store: Some(store.path().to_path_buf()),
             mnt_path: Some(target.path().to_path_buf()),
             diff_dir: Some(diff.path().to_path_buf()),
@@ -1164,6 +1174,7 @@ fn mount_allows_corrupt_chain_with_force() -> pbkfs::Result<()> {
 
         pbkfs::cli::mount::mount(MountArgs {
             pg_basebackup: vec![],
+            pg_external: vec![],
             pbk_store: Some(store.path().to_path_buf()),
             mnt_path: Some(target.path().to_path_buf()),
             diff_dir: Some(diff.path().to_path_buf()),
@@ -1211,7 +1222,7 @@ fn diff_format_rejected_before_side_effects_even_with_force() -> pbkfs::Result<(
     let binding_path = diff.path().join(pbkfs::binding::BINDING_FILE);
     let dirty = diff.path().join(pbkfs::fs::overlay::DIRTY_MARKER);
     fs::write(&dirty, b"preserve")?;
-    for version in [0, 3, 999] {
+    for version in [0, 3, 4, 999] {
         let mut record = serde_json::to_value(&binding)?;
         record["diff_format_version"] = version.into();
         let bytes = serde_json::to_vec(&record)?;
@@ -1264,6 +1275,10 @@ fn native_paths_parse_in_supplied_order_in_both_modes() -> pbkfs::Result<()> {
             "/a",
             "--pg-basebackup",
             "/m",
+            "--pg-external",
+            "/extra/data",
+            "--pg-external",
+            "/extra/config",
             "-D",
             "/mnt",
             "-d",
@@ -1277,8 +1292,48 @@ fn native_paths_parse_in_supplied_order_in_both_modes() -> pbkfs::Result<()> {
             m.pg_basebackup,
             ["/z", "/a", "/m"].map(std::path::PathBuf::from)
         );
+        assert_eq!(
+            m.pg_external,
+            ["/extra/data", "/extra/config"].map(std::path::PathBuf::from)
+        );
         assert!(m.pbk_store.is_none() && m.instance.is_none() && m.backup_id.is_none());
         assert_eq!(m.console, mode == "--console");
+    }
+    Ok(())
+}
+
+#[test]
+fn pg_external_requires_a_native_source_before_any_writes() -> pbkfs::Result<()> {
+    use std::{fs, process::Command};
+    let root = tempdir()?;
+    let target = root.path().join("mnt");
+    let store = root.path().join("store");
+    let diff = root.path().join("diff");
+    let log = root.path().join("log");
+    fs::create_dir(&target)?;
+    fs::create_dir(&store)?;
+    for mode in ["--console", "--wait"] {
+        for probackup in [false, true] {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_pbkfs"));
+            cmd.args(["mount", mode, "--force", "-D"])
+                .arg(&target)
+                .arg("-d")
+                .arg(&diff)
+                .arg("--log-file")
+                .arg(&log)
+                .arg("--pg-external")
+                .arg(root.path().join("config"));
+            if probackup {
+                cmd.arg("-B").arg(&store).args(["-I", "main", "-i", "FULL"]);
+            }
+            let out = cmd.output()?;
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !out.status.success() && err.contains("--pg-external"),
+                "{err}"
+            );
+            assert!(!diff.exists() && !log.exists());
+        }
     }
     Ok(())
 }

@@ -111,7 +111,7 @@ fn check_digest(name: &str, algorithm: &str, checksum: &str, data: Option<&[u8]>
 
 pub(super) fn validate(
     raw: &[u8],
-    files: &HashMap<PathBuf, u64>,
+    (files, links): (&HashMap<PathBuf, u64>, &super::Links),
     cluster: Cluster,
     version: &[u8],
     control: &[u8],
@@ -158,11 +158,11 @@ pub(super) fn validate(
     for entry in manifest.files {
         let name = path(entry.path, entry.encoded)?;
         let rel = Path::new(&name);
-        let actual = files
-            .get(rel)
+        let actual = links
+            .file_size(files, rel)
             .with_context(|| format!("missing manifest file {name}"))?;
         ensure!(
-            entry.size == *actual || super::RECOVERY.contains(&name.as_str()),
+            entry.size == actual || super::RECOVERY.contains(&name.as_str()),
             "size mismatch for {name}: {actual}, manifest {}",
             entry.size
         );

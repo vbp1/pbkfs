@@ -1190,7 +1190,14 @@ impl OverlayFs {
         // The regular-file handle reads only the selected layer. A longer
         // parent must not extend the reported EOF.
         // Relations have their own logical length across layers and deltas.
-        let logical_size = if meta.is_file() && self.overlay.native().is_some() {
+        let logical_size = if meta.is_symlink() && !from_diff && self.overlay.native().is_some() {
+            self.overlay
+                .native()
+                .and_then(|s| s.read_link(rel))
+                .ok_or_else(|| io::Error::from_raw_os_error(EIO))?
+                .as_os_str()
+                .len() as u64
+        } else if meta.is_file() && self.overlay.native().is_some() {
             self.overlay
                 .logical_len_for(rel)?
                 .ok_or_else(|| io::Error::from_raw_os_error(EIO))?
@@ -1293,6 +1300,28 @@ impl Filesystem for OverlayFs {
         // `FORGET` releases lookup references, not necessarily active file
         // handles or worker-pool operations. Keep PendingOps state so queued
         // writes/fsyncs can still notify waiters for this inode.
+    }
+
+    fn readlink(&self, _req: &Request, INodeNo(ino): INodeNo, reply: ReplyData) {
+        let _namespace = self.namespace.read();
+        let Some(rel) = self.rel_for(ino) else {
+            reply.error(Errno::ENOENT);
+            return;
+        };
+        let Some(source) = self.overlay.native() else {
+            reply.error(Errno::ENOSYS);
+            return;
+        };
+        match (
+            reply_try!(reply, self.stat_path(&rel)),
+            source.read_link(&rel),
+        ) {
+            (Some((attr, false)), Some(target)) if attr.kind == FileType::Symlink => {
+                reply.data(target.as_os_str().as_bytes())
+            }
+            (None, _) => reply.error(Errno::ENOENT),
+            _ => reply.error(Errno::EINVAL),
+        }
     }
 
     fn getattr(
@@ -2157,14 +2186,27 @@ impl Filesystem for OverlayFs {
             }
         }
 
-        if reply_try!(reply, self.stat_path(&src_rel)).is_none() {
+        let Some((src_attr, _)) = reply_try!(reply, self.stat_path(&src_rel)) else {
             reply.error(Errno::ENOENT);
             return;
-        }
+        };
 
         if src_rel == dst_rel {
             reply.ok();
             return;
+        }
+        // Relative links must not move. A regular file can replace a link
+        // (e.g. ALTER SYSTEM); the diff shadows it without touching its target.
+        if let Some(source) = self.overlay.native() {
+            if src_attr.kind == FileType::Symlink
+                || (src_attr.kind == FileType::Directory && source.chain_link_below(&src_rel))
+                || (source.chain_link_below(&dst_rel)
+                    && (source.read_link(&dst_rel).is_none()
+                        || src_attr.kind != FileType::RegularFile))
+            {
+                reply.error(Errno::EOPNOTSUPP);
+                return;
+            }
         }
         let pinned = match self.pin_destination(&dst_rel) {
             Ok(p) => p,

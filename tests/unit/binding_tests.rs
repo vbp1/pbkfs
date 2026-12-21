@@ -116,6 +116,7 @@ fn native_remount_requires_exact_source_and_is_not_a_legacy_binding() -> pbkfs::
     let bytes = fs::read(diff.binding_path())?;
     let json: serde_json::Value = serde_json::from_slice(&bytes)?;
     assert_eq!(json["diff_format_version"], 3);
+    assert!(json["source"].get("external").is_none());
     assert_eq!(json["source"]["type"], "pg_basebackup");
     assert_eq!(json["source"]["roots"], serde_json::json!(["/full", "/i1"]));
     for key in [
@@ -153,6 +154,134 @@ fn native_remount_requires_exact_source_and_is_not_a_legacy_binding() -> pbkfs::
     Ok(())
 }
 
+fn external_native() -> pbkfs::Result<NativeBinding> {
+    NativeBinding::new_with_external(
+        &["/full".into(), "/i1".into()],
+        &["a".repeat(64), "b".repeat(64)],
+        &["/config/postgresql.conf".into(), "/wal".into()],
+        Path::new("/mnt"),
+        0,
+        "host",
+    )
+}
+
+#[test]
+fn external_binding_survives_interrupted_publication_and_remount() -> pbkfs::Result<()> {
+    let root = tempdir()?;
+    let diff = DiffDir::new(root.path())?;
+    let first = Binding::PgBasebackup(external_native()?);
+    let tmp = root.path().join(".pbkfs-binding.json.aborted.tmp");
+    fs::write(&tmp, serde_json::to_vec(&first)?)?;
+    assert!(Binding::load(root.path())?.is_none());
+    first.write_to_diff(&diff)?;
+    let bytes = fs::read(diff.binding_path())?;
+    let json: serde_json::Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(json["diff_format_version"], 4);
+    assert_eq!(
+        json["source"]["external"],
+        serde_json::json!(["/config/postgresql.conf", "/wal"])
+    );
+    assert!(serde_json::from_slice::<BindingRecord>(&bytes).is_err());
+    let err = BindingRecord::load_for_mount(root.path()).unwrap_err();
+    assert!(err.to_string().contains("version 4"), "{err}");
+
+    fs::write(&tmp, b"{")?;
+    let old_inode = root.path().join("old");
+    fs::hard_link(diff.binding_path(), &old_inode)?;
+    let Some(Binding::PgBasebackup(mut reused)) = Binding::load(root.path())? else {
+        panic!()
+    };
+    reused.validate_chain_with_external(
+        &reused.source.roots,
+        &reused.source.identity,
+        &reused.source.external,
+    )?;
+    reused
+        .header
+        .refresh_for_reuse("/new-target", 0, "new-host");
+    let updated = Binding::PgBasebackup(reused);
+    updated.write_to_diff(&diff)?;
+    assert_eq!(updated.binding_id, first.binding_id);
+    assert_eq!(updated.diff_format_version, 4);
+    assert_eq!(Binding::load(root.path())?, Some(updated));
+    assert_eq!(fs::read(old_inode)?, bytes);
+    Ok(())
+}
+
+#[test]
+fn native_binding_rejects_changes_to_external_paths_version_or_type() -> pbkfs::Result<()> {
+    let root = tempdir()?;
+    let diff = DiffDir::new(root.path())?;
+    let first = external_native()?;
+    Binding::PgBasebackup(first.clone()).write_to_diff(&diff)?;
+    let bytes = fs::read(diff.binding_path())?;
+    let mut legacy = BindingRecord::new("main", "FULL", "/store", "/mnt", 0, "host", "1");
+    legacy.binding_id = first.header.binding_id;
+    assert!(legacy.write_to_diff(&diff).is_err());
+    let mut plain = native()?;
+    plain.header.binding_id = first.header.binding_id;
+    assert!(Binding::PgBasebackup(plain.clone())
+        .write_to_diff(&diff)
+        .is_err());
+    for external in [
+        vec![],
+        vec!["/wal".into()],
+        vec!["/other".into(), "/wal".into()],
+        vec!["/config/postgresql.conf/".into(), "/wal".into()],
+    ] {
+        assert!(first
+            .validate_chain_with_external(&first.source.roots, &first.source.identity, &external)
+            .is_err());
+        let mut changed = first.clone();
+        changed.source.external = external;
+        assert!(Binding::PgBasebackup(changed).write_to_diff(&diff).is_err());
+    }
+    assert_eq!(fs::read(diff.binding_path())?, bytes);
+
+    let other = tempdir()?;
+    let v3 = DiffDir::new(other.path())?;
+    let original = Binding::PgBasebackup(plain);
+    original.write_to_diff(&v3)?;
+    assert!(Binding::PgBasebackup(first).write_to_diff(&v3).is_err());
+    assert_eq!(Binding::load(other.path())?, Some(original));
+    Ok(())
+}
+
+#[test]
+fn malformed_external_paths_block_load_and_forced_cleanup() -> pbkfs::Result<()> {
+    use serde_json::json;
+    let root = tempdir()?;
+    let diff = DiffDir::new(root.path())?;
+    fs::write(diff.lock_path(), "keep")?;
+    for (version, external) in [
+        (3, json!([])),
+        (3, json!(null)),
+        (3, json!(["/wal"])),
+        (4, json!([])),
+        (4, json!(null)),
+        (4, json!("/wal")),
+        (4, json!(["relative"])),
+        (4, json!(["/a/../wal"])),
+        (4, json!(["/wal", "/config"])),
+        (4, json!(["/wal", "/wal"])),
+        (4, json!(["/wal", "/wal/nested"])),
+        (4, json!(["/full"])),
+        (4, json!(["/i1/wal"])),
+        (4, json!(["/"])),
+    ] {
+        let mut record = serde_json::to_value(native()?)?;
+        record["diff_format_version"] = version.into();
+        record["source"]["external"] = external;
+        let bytes = serde_json::to_vec(&record)?;
+        fs::write(diff.binding_path(), &bytes)?;
+        assert!(Binding::load(root.path()).is_err(), "{record}");
+        assert!(cleanup_diff_dir(&diff, true).is_err(), "{record}");
+        assert_eq!(fs::read(diff.binding_path())?, bytes);
+        assert_eq!(fs::read(diff.lock_path())?, b"keep");
+    }
+    Ok(())
+}
+
 #[test]
 fn damaged_or_unknown_binding_blocks_mutations_even_with_force() -> pbkfs::Result<()> {
     let root = tempdir()?;
@@ -161,6 +290,7 @@ fn damaged_or_unknown_binding_blocks_mutations_even_with_force() -> pbkfs::Resul
     let witness = root.path().join(".pbkfs_write_test");
     fs::write(&witness, "keep")?;
     for (field, value) in [
+        ("/diff_format_version", 5.into()),
         ("/diff_format_version", 4.into()),
         ("/diff_format_version", 2.into()),
         ("/source/type", "unknown".into()),
@@ -280,6 +410,48 @@ fn cleanup_checks_both_trees_before_removing_even_the_lock() -> pbkfs::Result<()
             assert_eq!(fs::read(&input)?, b"keep");
         }
     }
+    Ok(())
+}
+
+#[test]
+fn cleanup_protects_external_files_and_directory_contents() -> pbkfs::Result<()> {
+    let root = tempdir()?;
+    let full = root.path().join("full");
+    let config = root.path().join("config");
+    let wal = root.path().join("wal");
+    let segment = wal.join("segment");
+    let diff = DiffDir::new(root.path().join("diff"))?;
+    fs::create_dir(&full)?;
+    fs::create_dir(&wal)?;
+    fs::write(&config, "config")?;
+    fs::write(&segment, "wal")?;
+    let binding = NativeBinding::new_with_external(
+        &[full],
+        &["a".repeat(64)],
+        &[config.clone(), wal],
+        Path::new("/mnt"),
+        0,
+        "host",
+    )?;
+    Binding::PgBasebackup(binding).write_to_diff(&diff)?;
+    let before = fs::read(diff.binding_path())?;
+    fs::write(diff.lock_path(), "stale")?;
+    let alias = diff.path.join("alias");
+    for input in [&config, &segment] {
+        fs::hard_link(input, &alias)?;
+        for force in [false, true] {
+            let err = cleanup_diff_dir(&diff, force).unwrap_err();
+            assert!(err.to_string().contains("overlap"), "{err:#}");
+            assert_eq!(fs::read(diff.binding_path())?, before);
+            assert_eq!(fs::read(diff.lock_path())?, b"stale");
+            assert_eq!(fs::read(&alias)?, fs::read(input)?);
+        }
+        fs::remove_file(&alias)?;
+    }
+    cleanup_diff_dir(&diff, false)?;
+    assert_eq!(fs::read_dir(&diff.path)?.count(), 0);
+    assert_eq!(fs::read(config)?, b"config");
+    assert_eq!(fs::read(segment)?, b"wal");
     Ok(())
 }
 

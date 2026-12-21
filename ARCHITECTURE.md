@@ -62,7 +62,7 @@ control compatibility. Each delta file has its own version in its header.
 | Object | Accepted versions | When the version changes |
 | --- | --- | --- |
 | pg_probackup binding | 1 (also if absent), 2 | Mount writes 2 before FUSE starts. |
-| pg_basebackup binding | 3 only | Initial mount and reuse write 3 before FUSE starts. |
+| pg_basebackup binding | 3, 4 | Write 4 for external targets, otherwise 3. Reuse keeps the version. |
 | `.patch` | 2, 3 | The first `PATCH_LZ4` write upgrades that file to 3. |
 | `.full` | 1 | No change when a patch file upgrades. |
 
@@ -77,15 +77,35 @@ both arrays on every remount. The required legacy fields are absent so that
 pg_probackup-only readers cannot mistake v3 for a legacy binding. There is no
 upgrade or downgrade between source types.
 
+**External inputs (directory version 4).** Before writing worker data, publish
+v4 for a new diff when at least one layer has an external target. In addition
+to the v3 fields, require `source.external`, a sorted nonempty list of unique
+canonical absolute target paths, including ordinary files. Reject that field
+in v3, including an empty or null value. Never change versions on reuse.
+Existing v3 diffs require no migration. Older v3 readers reject v4 before
+mount or cleanup. Mount and cleanup check the recorded roots and external
+paths for overlaps, including shared physical entries. No delta header changes.
+
+`links.rs` scans each physical subtree under the original PostgreSQL name for
+manifest checks. The per-layer fingerprint also binds each link name to its
+canonical destination. `Source` then projects external data into the virtual
+namespace. A tablespace uses `.pbkfs-spaces/<oid>` across all layers, so an
+increment and its base resolve to their respective physical targets. FUSE
+returns only relative links. The kernel resolves both spellings to one virtual
+path, and Overlay uses that path for deltas and whiteouts. No host symlink
+is copied into the diff. A regular file may replace a link atomically
+(e.g. `ALTER SYSTEM` replaces `postgresql.auto.conf`); the diff shadows the
+link on remount. Moving a live link or its parent is not supported.
+
 **Binding update.** Serialize publication with an exclusive directory lock.
 Sync a unique temporary file in the diff, rename it over the binding, then
 sync the directory before publishing the mount marker and starting FUSE.
 An interrupted replacement leaves the old or new binding authoritative;
 ignore temporary files. A missing binding is not inferred from those files.
-Formats 2 and 3 accept both patch versions and both forms of the truncate
+Formats 2, 3 and 4 accept both patch versions and both forms of the truncate
 marker. Mount checks path identities; PBKFS validates delta headers on open.
 
-**Native relation rename (directory version 3).** Under both relation locks,
+**Native relation rename (directory versions 3 and 4).** Under both relation locks,
 build a self-contained pair of delta files and a zero-base length marker in
 `pbk_diff/.pbkfs-rename-<uuid>`. This operation can temporarily require space
 for the whole relation segment. Sync the files and staging directory before
@@ -111,7 +131,7 @@ does not prove they can read every file. See the
 1. CLI validates arguments and prepares `pbk_target` (must be empty) and `pbk_diff` (must be writable).
 2. Binding logic:
    - For pg_probackup, check the store and any supplied instance and backup ID. A fresh diff requires both.
-   - For native backups, validate the ordered chain before any worker writes. A remount can reuse the paths from binding v3.
+   - For native backups, validate the ordered chain before any worker writes. A remount can reuse the paths from binding v3 or v4.
 3. Resolve the pg_probackup chain if applicable. Publish the binding under the directory lock.
 4. Overlay layers are constructed from the chain and mounted via FUSE.
 5. The process stays in the foreground until unmounted or interrupted.

@@ -3405,7 +3405,9 @@ impl Overlay {
         };
         // Keep accepting bare relfilenodes and nested database paths.
         if let Some(root) = dir.next() {
-            if root == "pg_tblspc" {
+            if root == "pg_tblspc"
+                || (self.native().is_some() && root == crate::backup::pg_basebackup::SPACES)
+            {
                 let Some(version) = dir.nth(1) else {
                     return false;
                 };

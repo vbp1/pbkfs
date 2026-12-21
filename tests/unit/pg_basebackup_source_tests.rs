@@ -48,6 +48,140 @@ fn read(s: &Source, name: &str, start: usize, count: usize) -> Vec<u8> {
 }
 
 #[test]
+fn tablespace_uses_each_layers_physical_target_and_one_virtual_delta() -> Result<()> {
+    use crate::fs::overlay::Overlay;
+    use std::os::unix::fs::symlink;
+    let (tmp, roots) = fixture(2);
+    let link = Path::new("pg_tblspc/123");
+    let db = Path::new("PG_18_202506291/5");
+    for root in &roots {
+        fs::create_dir_all(root.join(link).join(db))?;
+    }
+    fs::write(roots[0].join(link).join(db).join("42"), pages(b"AB"))?;
+    increment(
+        &roots[1].join(link).join(db).join("INCREMENTAL.42"),
+        2,
+        &[(1, b'C')],
+    );
+    refresh(&roots);
+    for (i, root) in roots.iter().enumerate() {
+        let dst = tmp.path().join(format!("ts-{i}"));
+        fs::rename(root.join(link), &dst)?;
+        symlink(dst, root.join(link))?;
+    }
+    let s = Source::new(Chain::load(&roots)?)?;
+    assert_eq!(s.read_link(link), Some(Path::new("../.pbkfs-spaces/123")));
+    assert_eq!(s.chain().external().len(), 2);
+    assert!(s.metadata(link)?.unwrap().is_symlink());
+    let rel = Path::new(".pbkfs-spaces/123/PG_18_202506291/5/42");
+    assert_eq!(s.children(rel.parent().unwrap())?, ["42"]);
+    assert_eq!(s.read_range(rel, B as u64 - 2, 4)?.unwrap(), b"AACC");
+    let diff = tempfile::tempdir()?;
+    let o = Overlay::new_with_pg_basebackup(s, diff.path())?;
+    assert!(o.is_pg_datafile(rel));
+    o.write_at(rel, B as u64 - 1, b"XY")?;
+    drop(o);
+    let o = Overlay::new_with_pg_basebackup(Source::new(Chain::load(&roots)?)?, diff.path())?;
+    assert_eq!(o.read_range(rel, B as u64 - 2, 4)?.unwrap(), b"AXYC");
+    assert_eq!(
+        fs::read(roots[0].join(link).join(db).join("42"))?,
+        pages(b"AB")
+    );
+    Ok(())
+}
+
+#[test]
+fn manifest_can_describe_both_names_of_an_internal_link() -> Result<()> {
+    use std::os::unix::fs::symlink;
+    let (_tmp, roots) = fixture(1);
+    let root = &roots[0];
+    fs::create_dir(root.join("conf"))?;
+    fs::write(root.join("conf/original.conf"), b"config")?;
+    let alias = root.join("postgresql.conf");
+    fs::write(&alias, b"config")?;
+    refresh(&roots);
+    fs::remove_file(&alias)?;
+    symlink("conf/original.conf", &alias)?;
+    let s = Source::new(Chain::load(&roots)?)?;
+    let name = Path::new("postgresql.conf");
+    assert!(s.metadata(name)?.unwrap().is_symlink());
+    assert_eq!(s.read_link(name), Some(Path::new("conf/original.conf")));
+    assert_eq!(
+        s.children(Path::new(""))?
+            .iter()
+            .filter(|n| n.as_str() == "postgresql.conf")
+            .count(),
+        1
+    );
+    fs::write(root.join("conf/original.conf"), b"too long")?;
+    assert!(Chain::load(&roots).is_err());
+    Ok(())
+}
+
+#[test]
+fn manifest_can_follow_a_directory_alias_then_a_file_alias() -> Result<()> {
+    use std::os::unix::fs::symlink;
+    let (_tmp, roots) = fixture(1);
+    let root = &roots[0];
+    for dirname in ["conf", "alias"] {
+        let dir = root.join(dirname);
+        fs::create_dir(&dir)?;
+        for name in ["a.conf", "b.conf"] {
+            fs::write(dir.join(name), b"setting")?;
+        }
+    }
+    refresh(&roots);
+    fs::remove_dir_all(root.join("alias"))?;
+    symlink("conf", root.join("alias"))?;
+    fs::remove_file(root.join("conf/a.conf"))?;
+    symlink("b.conf", root.join("conf/a.conf"))?;
+    let source = Source::new(Chain::load(&roots)?)?;
+    assert_eq!(
+        source.read_link(Path::new("alias")),
+        Some(Path::new("conf"))
+    );
+    assert_eq!(
+        source.read_link(Path::new("conf/a.conf")),
+        Some(Path::new("../conf/b.conf"))
+    );
+    Ok(())
+}
+
+#[test]
+fn link_targets_are_relative_and_extra_files_require_exact_consent() -> Result<()> {
+    use std::os::unix::fs::symlink;
+    let (tmp, roots) = fixture(1);
+    let root = &roots[0];
+    let conf = root.join("postgresql.conf");
+    fs::write(&conf, b"original")?;
+    fs::create_dir(root.join("conf"))?;
+    symlink(root.join("PG_VERSION"), root.join("conf/alias"))?;
+    refresh(&roots);
+    let s = Source::new(Chain::load(&roots)?)?;
+    assert_eq!(
+        s.read_link(Path::new("conf/alias")),
+        Some(Path::new("../PG_VERSION"))
+    );
+    assert!(s.chain().external().is_empty());
+    let external = tmp.path().join("config");
+    fs::rename(&conf, &external)?;
+    symlink(&external, &conf)?;
+    assert!(Chain::load(&roots).is_err());
+    assert!(Chain::load_with_external(&roots, &[tmp.path().to_owned()]).is_err());
+    let allowed = std::slice::from_ref(&external);
+    let s = Source::new(Chain::load_with_external(&roots, allowed)?)?;
+    assert_eq!(s.chain().external(), allowed);
+    let visible = s.read_link(Path::new("postgresql.conf")).unwrap();
+    assert!(!visible.is_absolute());
+    assert_eq!(s.read_range(visible, 0, 8)?.unwrap(), b"original");
+    assert!(s.plain_path(Path::new("postgresql.conf")).is_none());
+    fs::remove_file(&conf)?;
+    fs::write(&conf, b"original")?;
+    assert!(Chain::load_with_external(&roots, allowed).is_err());
+    Ok(())
+}
+
+#[test]
 fn only_last_names_including_directories_and_streamed_wal() {
     let (_tmp, roots) = fixture(2);
     fs::create_dir(roots[0].join("gone")).unwrap();
