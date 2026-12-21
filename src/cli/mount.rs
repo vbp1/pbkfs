@@ -85,19 +85,22 @@ pub struct MountArgs {
     #[arg(short = 'B', long = "pbk-store")]
     pub pbk_store: Option<PathBuf>,
 
-    /// PostgreSQL 17–19 plain or tar directory, or s3://bucket/prefix (requires the s3 feature). Repeat in order:
-    /// FULL, then each incremental. Do not mix local and S3 layers. Omit all source
-    /// options to reuse a bound native diff. S3 does not support --pg-external, --perf-unsafe or --force.
+    /// PostgreSQL 17–19 plain or tar backup, including gzip, LZ4 or Zstandard.
+    ///
+    /// With --backup-root, specify only the final backup. Otherwise repeat in order:
+    /// FULL, then each incremental. Omit all source options to reuse a bound native diff.
+    /// Do not combine with -B, -I or -i.
     #[arg(long = "pg-basebackup", value_name = "PATH")]
     pub pg_basebackup: Vec<PathBuf>,
 
-    /// Find parents recursively below this directory or s3://bucket/prefix.
-    /// Supply exactly one --pg-basebackup (the final backup under this root).
+    /// Recursively find parents of exactly one --pg-basebackup under this root.
+    ///
+    /// Match cluster ID, timeline and start LSN. Missing or ambiguous parents are errors.
     #[arg(long, value_name = "PATH")]
     pub backup_root: Option<PathBuf>,
 
-    /// Allow an additional external pg_basebackup link target (file or directory).
-    /// Repeat for each target. Standard pg_tblspc and pg_wal targets are automatic.
+    /// Allow one extra local pg_basebackup link target by its exact absolute path.
+    /// Repeat for each target. Existing pg_tblspc and pg_wal targets are automatic.
     #[arg(long = "pg-external", value_name = "PATH")]
     pub pg_external: Vec<PathBuf>,
 
@@ -113,7 +116,7 @@ pub struct MountArgs {
     #[arg(short = 'I', long = "instance")]
     pub instance: Option<String>,
 
-    /// Target backup id
+    /// Target pg_probackup backup ID
     #[arg(short = 'i', long = "backup-id")]
     pub backup_id: Option<String>,
 
@@ -125,7 +128,7 @@ pub struct MountArgs {
     #[arg(long, default_value = "false")]
     pub perf_unsafe: bool,
 
-    /// Do not persist WAL contents; pg_wal writes become virtual and diff dir is non-resumable.
+    /// pg_probackup only: discard WAL writes. This diff cannot be reused.
     #[arg(long, default_value = "false")]
     pub no_wal: bool,
 

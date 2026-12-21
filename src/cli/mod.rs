@@ -1,4 +1,4 @@
-//! CLI module placeholder; subcommands live here.
+//! PBKFS command-line interface and subcommand dispatch.
 
 use clap::{CommandFactory, Parser, Subcommand};
 
@@ -51,7 +51,18 @@ pub fn dispatch(args: CliArgs) -> Result<()> {
 }
 
 #[derive(Parser, Debug)]
-#[command(name = "pbkfs", version, about = "PostgreSQL backup FUSE mount helper")]
+#[command(
+    name = "pbkfs",
+    version,
+    about = "Mount pg_probackup and pg_basebackup backups as writable PostgreSQL data directories",
+    after_long_help = "Example: mount a verified FULL backup, inspect it, then unmount it
+  pbkfs mount --wait --pg-basebackup /backups/FULL -D /mnt/pgdata -d /data/pbk_diff
+  pbkfs stat -D /mnt/pgdata --format json
+  pbkfs unmount -D /mnt/pgdata --wait
+
+Stop PostgreSQL before unmounting. Unmount keeps local changes; cleanup discards them.
+See 'pbkfs mount --help' for chain selection and remount examples."
+)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Subcommands>,
@@ -59,18 +70,58 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Subcommands {
-    /// Mount a pg_probackup or pg_basebackup (plain or tar) chain with copy-on-write diff storage.
-    /// Runs in background by default; use `--console` to stay in the foreground.
+    /// Mount a pg_probackup or pg_basebackup chain with copy-on-write storage.
+    ///
+    /// Provide an empty mount point (-D) and a separate writable diff (-d).
+    /// Verify each backup first. Keep the sources immutable for the life of the diff.
+    /// Use --wait to wait for the background mount or --console to stay in the foreground.
+    #[command(after_long_help = mount_examples())]
     Mount(mount::MountArgs),
     #[cfg(feature = "s3")]
     /// Write the S3 index for one verified local pg_basebackup layer to stdout.
-    PgIndex { root: std::path::PathBuf },
+    ///
+    /// Required once per FULL or incremental layer for S3 only. Reads all local
+    /// data to map file offsets and compute SHA-256 checksums per 1 MiB chunk.
+    /// Does not verify the backup or upload anything. The index limit is 128 MiB.
+    #[command(after_long_help = "Example: save the JSON outside the backup directory
+  pbkfs pg-index /backups/FULL > /staging/FULL.json
+
+After success, upload the unchanged layer to a fresh S3 prefix.
+Name the JSON pbkfs-index.json and publish it last, next to backup_manifest.
+Repeat for each incremental backup. Never replace a published index.")]
+    PgIndex {
+        /// Local plain or tar backup directory, not an S3 URI.
+        root: std::path::PathBuf,
+    },
     /// Unmount a previously mounted pbkfs target.
     Unmount(unmount::UnmountArgs),
-    /// Cleanup a diff directory for reuse.
+    /// Discard all local changes and the binding in an unmounted diff directory.
     Cleanup(cleanup::CleanupArgs),
     /// Dump pbkfs mount statistics (signals the mount worker).
     Stat(stat::StatArgs),
+}
+
+fn mount_examples() -> String {
+    let examples = "Examples (alternative mounts):
+  Discover the parents of the final pg_basebackup layer:
+    pbkfs mount --wait --pg-basebackup /backups/I2 --backup-root /backups -D /mnt/pgdata -d /data/pbk_diff
+  Or list every layer, starting with FULL:
+    pbkfs mount --wait --pg-basebackup /backups/FULL --pg-basebackup /backups/I1 -D /mnt/pgdata -d /data/pbk_diff
+  Reuse a pg_basebackup diff after unmounting, without rescanning the repository:
+    pbkfs mount --wait -D /mnt/pgdata -d /data/pbk_diff
+  Select a pg_probackup backup by instance and ID:
+    pbkfs mount --wait -B /pgbackups -I main -i SBOL94 -D /mnt/main -d /data/diff-main";
+    let storage = if cfg!(feature = "s3") {
+        "  Discover parents under an S3 prefix:
+    pbkfs mount --wait --pg-basebackup s3://bucket/backups/I2 --backup-root s3://bucket/backups -D /mnt/pgdata -d /data/s3-diff
+
+S3 requires pbkfs-index.json in every layer. See 'pbkfs pg-index --help'.
+Do not mix local and S3 layers or use --pg-external, --perf-unsafe or --force with S3."
+    } else {
+        "
+This build supports local backups only. For S3, rebuild with --features s3."
+    };
+    format!("{examples}\n{storage}")
 }
 
 /// Parse CLI arguments into internal representation.

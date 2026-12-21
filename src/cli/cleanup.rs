@@ -12,7 +12,7 @@ pub struct CleanupArgs {
     #[arg(short = 'd', long = "diff-dir")]
     pub diff_dir: Option<PathBuf>,
 
-    /// Force removal even if populated
+    /// Bypass the active-owner check. Not allowed for an S3 diff.
     #[arg(long = "force")]
     pub force: bool,
 }

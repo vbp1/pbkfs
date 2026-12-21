@@ -21,6 +21,8 @@ pbkfs is a Rust FUSE filesystem that exposes a `pg_probackup` or PostgreSQL 17�
 - IDs: `uuid` v4.
 - Concurrency/locking: `parking_lot`, `dashmap`, `crossbeam-channel`.
 - Compression: `flate2`, `lz4_flex`, `zstd`.
+- Optional `s3` feature: `object_store` (AWS), Tokio and `futures-util` for
+  object listing and range reads. `sha2` provides SHA-256 checksums.
 - Errors: `thiserror` (library), `anyhow` (boundaries/CLI).
 
 ## High-level components
@@ -28,14 +30,43 @@ pbkfs is a Rust FUSE filesystem that exposes a `pg_probackup` or PostgreSQL 17�
 - `src/lib.rs`: library entrypoint (`pbkfs::run`) and shared error types.
 - `src/cli/`: clap subcommands and daemon helpers:
   - `mount`: mount/daemonize/handshake + worker lifecycle.
+  - `pg-index` (`s3` feature): read one local pg_basebackup layer and write
+    its S3 index to stdout. No mount, network access or diff is required.
   - `unmount`: graceful stop via PID file, fallback to system unmount for broken endpoints.
   - `cleanup`: safe/forced diff cleanup.
   - `stat`: signals the worker and prints a refreshed stat snapshot.
   - `pid`, `daemon`: PID record + launcher↔worker handshake primitives.
 - `src/backup/`: validates backup metadata and resolves FULL→incremental chains for both source types.
+- `src/storage/`: physical object reads for local files and optional S3.
 - `src/fs/`: FUSE layer plus overlay/delta logic.
 - `src/binding/`: diff directory binding + single-owner semantics (`.pbkfs-binding.json`, `.pbkfs-lock`).
 - `src/logging/`: `tracing` configuration (console/file/journald, text/json).
+
+### Request routing
+
+The arrows show calls from the mounted filesystem. The overlay resolves
+local changes first. Only reads that still need base data reach the backup
+reader. Neither reader writes to the backup.
+
+```mermaid
+flowchart TD
+    PG[PostgreSQL] --> FUSE[FUSE mount]
+    FUSE --> Overlay[Overlay]
+    Overlay -->|Local reads and writes| Diff[(pbk_diff)]
+    Overlay -->|Base reads| Source[BackupSource]
+    Source --> Pro[pg_probackup]
+    Source --> Native[pg_basebackup]
+    Pro --> Store[(Local pbk_store)]
+    Native -->|Plain files or tar| Local[(Local backup directories)]
+    Native -->|Indexed objects| Remote[Optional S3 client]
+    Remote -->|LIST and Range GET| Bucket[(S3 prefixes)]
+```
+
+`BackupSource` is a borrowed view of the overlay. It selects the format
+reader. The native reader handles manifests, archives and incremental block
+maps. The [storage interface](src/storage/mod.rs) reads physical bytes;
+it does not interpret PostgreSQL pages. S3 in this branch is available for
+`pg_basebackup` only.
 
 ## Data directories and on-disk metadata
 pbkfs operates with three sets of paths:
@@ -79,7 +110,42 @@ both arrays on every remount. The required legacy fields are absent so that
 pg_probackup-only readers cannot mistake v3 for a legacy binding. There is no
 upgrade or downgrade between source types.
 
-**S3.** Binding v5 stores `source.type = pg_basebackup_s3`, byte-exact
+### S3 index publication and reuse
+
+Repeat the publication steps for each FULL or incremental layer. The
+operator controls uploads. PBKFS never writes to the bucket. See the
+[CLI instructions](README.md#s3-for-pg_basebackup).
+
+```mermaid
+sequenceDiagram
+    participant Op as Backup operator
+    participant Index as pbkfs pg-index
+    participant S3 as S3 bucket
+    participant Worker as Mount worker
+    participant Diff as Local diff
+    Op->>Index: Verified local plain or tar directory
+    Index-->>Op: JSON on stdout
+    Op->>S3: Upload layer under a fresh prefix
+    Op->>S3: Publish pbkfs-index.json last beside backup_manifest
+    Worker->>S3: List objects and read each selected index and metadata
+    Worker->>Worker: Check chain, object inventory and fingerprints
+    alt New diff
+        Worker->>Diff: Publish binding v5 under lock
+    else Remount
+        Worker->>Diff: Validate against the saved chain before reuse
+    end
+    Worker->>S3: Range GET with If-Match on a cache miss
+    Worker->>Worker: Check response range, ETag and chunk SHA-256
+```
+
+The index describes a single layer, not its position in a chain. Discovery
+uses manifests and backup labels. A missing or invalid index on a selected
+S3 layer aborts the mount; PBKFS does not build it from the bucket. The
+128 MiB limit applies to the serialized JSON, including the chunk hashes.
+A compressed member offset is a position in the decoded stream, not a seek
+point in the compressed object.
+
+Binding v5 stores `source.type = pg_basebackup_s3`, byte-exact
 ordered URIs and per-layer fingerprints. The latter cover the endpoint,
 index ETag and bytes, indexed keys and ETags, and native chain metadata.
 The index includes physical lengths, SHA-256 per 1 MiB chunk, logical paths,
@@ -98,9 +164,11 @@ object size and body length. Each layer retains one checked physical chunk
 independently of the shared decoded cache. Format adapters own metadata,
 logical file reconstruction and checksum policy, not the transport.
 
-**Native tar inputs.** A layer containing `base.tar` (optionally suffixed by `.gz`, `.lz4` or `.zst`) is a PostgreSQL tar
-set. The reader indexes header offsets, checksums and lengths, validates
-manifest paths before projecting names, and serves bounded positional reads.
+### Native tar inputs
+
+A PostgreSQL tar layer contains `base.tar`, optionally suffixed with `.gz`,
+`.lz4` or `.zst`. The reader indexes header offsets, checksums and lengths,
+validates manifest paths before projecting names, and serves bounded reads.
 The tar-specific fingerprint includes archive names, sizes, headers and the
 tablespace map. The map is consumed before recovery; its absolute locations
 are never opened. All member data stays under the recorded root, so tar alone
@@ -113,9 +181,12 @@ multiple gzip members (streamed WAL), one LZ4 frame or one Zstandard frame.
 A chain shares one forward decoder and a FIFO of 256 × 256 KiB buffers keyed
 by archive ID and decoded page number. A miss behind the cursor or in another
 archive reopens a decoder at byte zero using positional reads. Only complete
-reads or clean EOF enter the cache. Neither the cache nor the index persists.
+reads or clean EOF enter the cache. The cache and the local tar index live
+only for the mount. The published S3 index stays in the bucket.
 
-**External inputs (directory version 4).** Before writing worker data, publish
+### External inputs (directory version 4)
+
+Before writing worker data, publish
 v4 for a new diff when at least one layer has an external target. In addition
 to the v3 fields, require `source.external`, a sorted nonempty list of unique
 canonical absolute target paths, including ordinary files. Reject that field
@@ -135,7 +206,9 @@ is copied into the diff. A regular file may replace a link atomically
 (e.g. `ALTER SYSTEM` replaces `postgresql.auto.conf`); the diff shadows the
 link on remount. Moving a live link or its parent is not supported.
 
-**Binding update.** Serialize publication with an exclusive directory lock.
+### Binding and delta updates
+
+Serialize binding publication with an exclusive directory lock.
 Sync a unique temporary file in the diff, rename it over the binding, then
 sync the directory before publishing the mount marker and starting FUSE.
 An interrupted replacement leaves the old or new binding authoritative;
@@ -178,8 +251,12 @@ does not prove they can read every file. See the
 5. The process stays in the foreground until unmounted or interrupted.
 
 ### Background mode (default `pbkfs mount`)
-1. A launcher process validates inputs, then `fork()`s a worker.
-2. The worker daemonizes (new session, stdio redirected to `/dev/null`) and initializes background logging:
+
+1. The launcher reads the binding and identifies the source. It validates
+   local sources before `fork()`.
+2. The worker starts a new session and redirects stdio to `/dev/null`. For
+   S3, it validates the source here so no Tokio runtime crosses the fork.
+   It then initializes background logging:
    - file sink by default (under `<pbk_target>/.pbkfs/pbkfs.log` unless `--log-file` is set),
    - or journald with `--log-sink journald`.
 3. Launcher↔worker uses a pipe handshake:
@@ -541,6 +618,17 @@ When `--no-wal` is enabled:
   - CLI clients lock the transient stat file before clearing it and signalling the worker. They wait up to two seconds for a complete snapshot from the expected PID. A failed request can leave the file empty. JSON clients never rewrite the worker response; text clients format it under the same lock.
 
 ## Tests
-- Unit tests: pure logic (chain resolution, overlay/delta, binding).
-- Contract tests: CLI help/usage expectations.
-- Integration tests: mount/diff flows; should skip gracefully when FUSE permissions aren’t available.
+
+- Unit tests cover chain resolution, overlay/delta logic and binding.
+- [CLI contracts](tests/contract/cli_contract_tests.rs) check argument
+  validation, help text, command examples and feature-specific availability.
+- The opt-in Rust suites use real FUSE and disposable PostgreSQL clusters.
+  They skip by default. When enabled, missing prerequisites fail the test.
+  See [commands and prerequisites](README.md#real-pg_basebackup-tests) and
+  [qualification results](specs/013-pg-basebackup/qualification.md).
+  - `integration_pg_basebackup_e2e_tests`: plain chains with and without
+    promotion, external targets, tar and compression, SQL and WAL recovery,
+    remount and crash recovery.
+  - `integration_pg_basebackup_s3_e2e_tests`: a private MinIO instance,
+    all five layouts, both WAL modes, range reads and source substitution.
+  - `integration_real_postgres_e2e_tests` separately covers pg_probackup.

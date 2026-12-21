@@ -329,6 +329,87 @@ fn unmount_rejects_invalid_wait_options() {
     }
 }
 
+fn cli_help(args: &[&str]) -> String {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_pbkfs"))
+        .args(args)
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{args:?}: {out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn help_examples_parse_as_cli_commands() {
+    let mut pages = vec![cli_help(&[]), cli_help(&["mount"])];
+    if cfg!(feature = "s3") {
+        pages.push(cli_help(&["pg-index"]));
+    }
+    for page in pages {
+        let mut examples = 0;
+        for line in page
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with("pbkfs "))
+        {
+            // The shell handles stdout redirection in the pg-index example.
+            let argv = line.split(" > ").next().unwrap().split_whitespace();
+            pbkfs::cli::clap_command()
+                .try_get_matches_from(argv)
+                .unwrap_or_else(|err| panic!("invalid example {line}: {err}"));
+            examples += 1;
+        }
+        assert!(examples > 0, "missing examples: {page}");
+    }
+}
+
+#[test]
+fn mount_help_describes_source_selection_and_reuse() {
+    let help = cli_help(&["mount"]);
+    for text in [
+        "--pg-basebackup <PATH>",
+        "--backup-root <PATH>",
+        "--pg-external <PATH>",
+        "pg_probackup only",
+        "--no-wal",
+        "--pg-basebackup /backups/I2 --backup-root /backups",
+        "--pg-basebackup /backups/FULL --pg-basebackup /backups/I1",
+        "pbkfs mount --wait -D /mnt/pgdata -d /data/pbk_diff",
+    ] {
+        assert!(help.contains(text), "missing {text:?}: {help}");
+    }
+}
+
+#[test]
+fn help_matches_s3_build() {
+    let top = cli_help(&[]);
+    let mount = cli_help(&["mount"]);
+    assert!(top.contains("pg_probackup") && top.contains("pg_basebackup"));
+    if cfg!(feature = "s3") {
+        assert!(top.contains("pg-index"));
+        assert!(mount.contains("--pg-basebackup s3://"));
+        assert!(mount.contains("pbkfs-index.json"));
+        let help = cli_help(&["pg-index"]);
+        for text in [
+            "stdout",
+            "pbkfs-index.json",
+            "backup_manifest",
+            "publish it last",
+            "pg-index /backups/FULL >",
+        ] {
+            assert!(help.contains(text), "missing {text:?}: {help}");
+        }
+    } else {
+        assert!(!top.contains("pg-index"));
+        assert!(!mount.contains("s3://"));
+        assert!(mount.contains("--features s3"));
+        assert!(pbkfs::cli::clap_command()
+            .find_subcommand("pg-index")
+            .is_none());
+    }
+}
+
 #[test]
 fn unmount_help_mentions_wait_options() -> pbkfs::Result<()> {
     let mut cmd = pbkfs::cli::clap_command();

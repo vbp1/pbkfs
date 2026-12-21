@@ -3,7 +3,9 @@
 pbkfs is a Rust FUSE filesystem that mounts pg_probackup or PostgreSQL 17–19 pg_basebackup backups (plain or tar) as a PostgreSQL-ready data directory with copy-on-write diffs. Source directories stay immutable; all writes flow to a writable `pbk_diff`, enabling fast analysis or recovery drills without restoring full copies.
 
 ## Current Status
-- CLI commands implemented: `mount`, `unmount`, `cleanup`, `stat`.
+
+- CLI commands: `mount`, `unmount`, `cleanup`, `stat`. Builds with the `s3`
+  feature also provide [`pg-index`](#s3-for-pg_basebackup).
 - Supports FULL and incremental chains from pg_probackup (including mixed compression) or PostgreSQL 17–19 plain and tar backups. Each diff belongs to one source chain and one live mount at a time.
 - Target platform: Linux with libfuse3-compatible tooling.
 
@@ -51,6 +53,18 @@ executable paths. No external bucket or AWS credentials are needed. Use
 coverage](specs/013-pg-basebackup/acceptance.md).
 
 ## Usage
+
+Run `pbkfs --help` for the command list and `pbkfs mount --help` for
+examples. Select one source for a new diff:
+
+- [Local pg_basebackup](#postgresql-1719-native-backups): specify the final
+  backup and `--backup-root`, or list the chain from FULL to the final layer.
+- [S3 pg_basebackup](#s3-for-pg_basebackup): prepare each layer with
+  `pg-index` before mounting. Requires the `s3` feature.
+- [pg_probackup](#pg_probackup-store): specify the store, instance and backup ID.
+
+See [how reads and writes are routed](ARCHITECTURE.md#request-routing).
+
 pbkfs supports two mount modes:
 - **Background (default):** `pbkfs mount` forks a worker and returns after it starts. Use `--wait`/`--timeout` to wait for mount completion.
 - **Console:** add `--console` to keep the mount in the foreground (useful for interactive debugging).
@@ -285,7 +299,7 @@ Renaming a relation to an ordinary file name or an ordinary file to a relation
 name fails with `EINVAL`. This prevents overwriting unrelated files or reusing
 stale deltas. Renames within the same storage kind are unaffected.
 
-### S3 for pg_basebackup
+## S3 for pg_basebackup
 
 Build with `cargo build --release --locked --features s3`. The optional Rust
 client reads objects directly, without a separate mount, CLI or local replica.
@@ -296,14 +310,32 @@ at `https://s3.<region>.amazonaws.com` or `AWS_ENDPOINT_URL_S3` (HTTPS origin
 without a path; HTTP only on 127.0.0.1 for tests). Allow ListBucket for each
 prefix and GetObject for its objects. Only use a trusted, immutable bucket.
 
-1. Verify **each local layer** independently as described above. Generate the
-   index outside the layer, e.g. `pbkfs pg-index /backups/FULL > /tmp/FULL.json`.
-   Indexing reads all physical data and does not replace verification.
+**Why an index?** `backup_manifest` identifies files and WAL ranges. It does
+not map files to byte offsets inside tar archives or provide checksums for
+individual range reads. PBKFS uses one `pbkfs-index.json` per S3 layer,
+including plain backups. It is separate from the PostgreSQL manifest and
+from the local diff. Local mounts do not need this file. See the
+[publication diagram](ARCHITECTURE.md#s3-index-publication-and-reuse).
+
+1. Verify **each local layer** independently as described above. Run
+   `pbkfs pg-index --help` for details. The command reads the entire local
+   layer and writes JSON to stdout. It neither verifies nor uploads the
+   backup. Save each index outside the backup in an existing staging
+   directory. For example, for a FULL and one incremental:
+
+   ```bash
+   pbkfs pg-index /backups/FULL > /staging/FULL.json
+   pbkfs pg-index /backups/I1 > /staging/I1.json
+   ```
+
+   Check that each command succeeded before uploading anything.
 2. Upload the layer contents under a fresh prefix, preserving relative keys.
    For plain backups upload the files behind `pg_tblspc/<oid>` and `pg_wal`
    under those keys, not symlinks. Do not use custom links. For tar, upload
    all original archives and the manifest. Publish the JSON last, at the
-   same level as `backup_manifest`, named `pbkfs-index.json`. Repeat for I1.
+   same level as `backup_manifest`, named `pbkfs-index.json`. For the example
+   below, publish `FULL.json` at `s3://my-backups/cluster/FULL/pbkfs-index.json`
+   and `I1.json` at `s3://my-backups/cluster/I1/pbkfs-index.json`.
 3. Supply the final layer and its search prefix, or list the complete chain
    in order. Use ASCII letters, digits, `-._~` and single separators in
    prefixes; omit the trailing slash. For automatic discovery, grant LIST
@@ -367,11 +399,16 @@ See [on-disk format versions](ARCHITECTURE.md#on-disk-format-versions) for
 validation and upgrade rules.
 
 ## CLI Notes (selected options)
+
+- `pg-index ROOT` (S3 builds only): generate the index for one verified
+  local plain or tar directory. See [publication steps](#s3-for-pg_basebackup).
 - `mount`:
   - Both sources require `-D/--mnt-path` and `-d/--diff-dir`.
   - pg_probackup: `-B/--pbk-store`, plus `-I/--instance` and `-i/--backup-id` for a fresh diff.
   - Native: use `--pg-basebackup PATH --backup-root ROOT` for discovery or
     repeat `--pg-basebackup PATH` in chain order. Omit both on reuse.
+  - `--pg-external PATH`: allow an extra local link target by exact path.
+    Standard `pg_tblspc` and `pg_wal` targets are discovered automatically.
   - Mode: `--console` (foreground) vs default background; in background you can add `--wait` or `--timeout <sec>`.
   - Durability/perf: `--perf-unsafe` (skips fsync; leaves `.pbkfs-dirty` until unmount), `--no-wal` (pg_probackup only; WAL writes are virtual; diff dir becomes non-reusable).
   - Logging (background): `--log-file`, `--log-format text|json`, `--log-sink file|journald`, `--debug`.
@@ -380,7 +417,8 @@ validation and upgrade rules.
   - `--timeout SECONDS` sets a positive wait time. `--force` allows SIGKILL and lazy detach after the timeout if needed.
   - `--wait` waits indefinitely for worker exit. Ctrl-C stops the CLI, not an unmount already in progress. It cannot be combined with `--timeout` or `--force`.
   - Example: `pbkfs unmount -D /mnt/pbkfs-main --wait`. Stop PostgreSQL first: a busy mount may keep the worker running.
-- `cleanup`: wipes diff contents and clears lock/binding metadata; refuses to clean an active diff unless `--force` is set.
+- `cleanup`: discards every local change and clears the binding. Unmount first.
+  `--force` bypasses the active-owner check and is forbidden for S3 diffs.
 - `stat`: signals the worker (SIGUSR1/SIGUSR2) and prints the refreshed `.pbkfs/stat`; `--format text|json`, `--counters-reset`.
 
 ## Logging & Exit Codes
