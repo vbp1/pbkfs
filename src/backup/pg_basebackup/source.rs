@@ -1,0 +1,211 @@
+//! Read-only logical PGDATA of the last backup, before applying the diff.
+
+#[path = "incremental.rs"]
+mod incremental;
+
+use std::collections::HashMap;
+use std::fs;
+use std::io;
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, ensure, Context, Result};
+
+use super::{open_input, Chain, LABEL};
+use incremental::{container, logical_path, Relation};
+
+enum Entry {
+    Plain(u64),
+    Label(Vec<u8>),
+    Incremental(Relation),
+}
+
+impl Entry {
+    fn len(&self) -> u64 {
+        match self {
+            Self::Plain(size) => *size,
+            Self::Label(data) => data.len() as u64,
+            Self::Incremental(relation) => relation.len(),
+        }
+    }
+}
+
+pub struct Source {
+    chain: Chain,
+    files: HashMap<PathBuf, Entry>,
+    directories: HashMap<PathBuf, Vec<String>>,
+}
+
+impl std::fmt::Debug for Source {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Source")
+            .field("chain", &self.chain)
+            .field("files", &self.files.len())
+            .field("directories", &self.directories.len())
+            .finish()
+    }
+}
+
+impl Source {
+    pub fn new(mut chain: Chain) -> Result<Self> {
+        // Validate even superseded incremental files. Moving each ancestry
+        // forward requires an immediate parent and drops deleted names and
+        // obsolete maps as soon as the next layer has been processed.
+        let mut files = HashMap::new();
+        let mut directories = HashMap::new();
+        for (i, layer) in std::mem::take(&mut chain.inventories)
+            .into_iter()
+            .enumerate()
+        {
+            let root = &chain.roots[i];
+            let mut next = HashMap::with_capacity(layer.files.len());
+            for (physical, size) in layer.files {
+                let (rel, entry) = if let Some(rel) = logical_path(&physical, size)? {
+                    let mut relation = match files.remove(&rel) {
+                        Some(Entry::Plain(len)) => Relation::from_plain(len),
+                        Some(Entry::Incremental(parent)) => parent,
+                        _ => bail!(
+                            "missing full-file ancestry for {}",
+                            root.join(physical).display()
+                        ),
+                    };
+                    relation.append(&root.join(physical), size)?;
+                    (rel, Entry::Incremental(relation))
+                } else if physical == Path::new(LABEL) {
+                    // pg_combinebackup's write_backup_label preserves all other bytes.
+                    let mut label = Vec::with_capacity(layer.label.len());
+                    for line in layer.label.split_inclusive(|b| *b == b'\n') {
+                        if !line.starts_with(b"INCREMENTAL FROM LSN: ")
+                            && !line.starts_with(b"INCREMENTAL FROM TLI: ")
+                        {
+                            label.extend_from_slice(line);
+                        }
+                    }
+                    (physical, Entry::Label(label))
+                } else {
+                    (physical, Entry::Plain(size))
+                };
+                ensure!(
+                    !layer.dirs.contains(&rel) && !next.contains_key(&rel),
+                    "ambiguous logical path {}",
+                    root.join(&rel).display()
+                );
+                next.insert(rel, entry);
+            }
+            files = next;
+            if i + 1 == chain.roots.len() {
+                for dir in &layer.dirs {
+                    directories.insert(dir.clone(), Vec::new());
+                }
+                for rel in layer.dirs.iter().chain(files.keys()) {
+                    if let Some(parent) = rel.parent() {
+                        let name = rel
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .context("invalid child name")?;
+                        directories
+                            .get_mut(parent)
+                            .with_context(|| format!("missing directory {parent:?}"))?
+                            .push(name.to_owned());
+                    }
+                }
+                for children in directories.values_mut() {
+                    children.sort_unstable();
+                }
+            }
+        }
+        Ok(Self {
+            chain,
+            files,
+            directories,
+        })
+    }
+
+    pub fn chain(&self) -> &Chain {
+        &self.chain
+    }
+
+    fn root(&self) -> &Path {
+        self.chain.roots.last().unwrap()
+    }
+
+    /// Physical attributes of a known entry. The empty relative path is the
+    /// root. A carrier disappearing after indexing is an I/O error, not None.
+    pub fn metadata(&self, rel: &Path) -> io::Result<Option<fs::Metadata>> {
+        let (path, directory) = match self.files.get_key_value(rel) {
+            Some((name, Entry::Incremental(_))) => (self.root().join(container(name)), false),
+            Some((name, _)) => (self.root().join(name), false),
+            None if self.directories.contains_key(rel) => (self.root().join(rel), true),
+            None => return Ok(None),
+        };
+        let meta = fs::symlink_metadata(path)?;
+        if (directory && !meta.is_dir()) || (!directory && !meta.is_file()) {
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        }
+        Ok(Some(meta))
+    }
+
+    /// Logical file length. Directories and missing paths have no file length.
+    pub fn len(&self, rel: &Path) -> Option<u64> {
+        self.files.get(rel).map(Entry::len)
+    }
+
+    pub fn children(&self, rel: &Path) -> io::Result<Vec<String>> {
+        match self.directories.get(rel) {
+            Some(names) => {
+                self.metadata(rel)?;
+                Ok(names.clone())
+            }
+            None if self.files.contains_key(rel) => {
+                Err(io::Error::from_raw_os_error(libc::ENOTDIR))
+            }
+            None => Err(io::Error::from_raw_os_error(libc::ENOENT)),
+        }
+    }
+
+    /// Only directly readable, untransformed regular files have a plain path.
+    pub fn plain_path(&self, rel: &Path) -> Option<PathBuf> {
+        match self.files.get_key_value(rel) {
+            Some((name, Entry::Plain(_))) => Some(self.root().join(name)),
+            _ => None,
+        }
+    }
+
+    pub fn read_range(&self, rel: &Path, offset: u64, size: usize) -> Result<Option<Vec<u8>>> {
+        let Some((name, entry)) = self.files.get_key_value(rel) else {
+            if self.directories.contains_key(rel) {
+                return Err(io::Error::from_raw_os_error(libc::EISDIR).into());
+            }
+            return Ok(None);
+        };
+        let count = entry.len().saturating_sub(offset).min(size as u64) as usize;
+        if count == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        let mut data = Vec::new();
+        data.try_reserve_exact(count)?;
+        data.resize(count, 0);
+        match entry {
+            Entry::Plain(_) => {
+                let path = self.root().join(name);
+                open_input(&path)
+                    .and_then(|file| file.read_exact_at(&mut data, offset))
+                    .with_context(|| {
+                        format!("read {} at {offset} ({count} bytes)", path.display())
+                    })?;
+            }
+            Entry::Label(label) => {
+                let start = offset as usize;
+                data.copy_from_slice(&label[start..start + count]);
+            }
+            Entry::Incremental(relation) => {
+                relation.read(self.chain.roots(), name, offset, &mut data)?
+            }
+        }
+        Ok(Some(data))
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../tests/unit/pg_basebackup_source_tests.rs"]
+mod tests;

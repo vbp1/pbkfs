@@ -5,6 +5,8 @@
 use crate::fs::crc32c;
 mod manifest;
 mod pg18;
+mod source;
+pub use source::Source;
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
