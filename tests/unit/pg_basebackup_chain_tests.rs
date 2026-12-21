@@ -172,6 +172,95 @@ fn canonical_roots_and_bound_metadata_in_input_order() {
     rejected(&roots, "CRC32C checksum mismatch for global/pg_control");
 }
 
+fn move_to_timeline(root: &Path, n: u32, timeline: u32, parent: u32) {
+    use std::os::unix::fs::FileExt;
+    control(root, |d| put32(d, 48, timeline));
+    let old = wal(root, n);
+    let new = root.join(format!("pg_wal/{timeline:08X}00000000{n:08X}"));
+    fs::rename(old, &new).unwrap();
+    File::options()
+        .write(true)
+        .open(new)
+        .unwrap()
+        .write_all_at(&timeline.to_le_bytes(), 4)
+        .unwrap();
+    let label = fs::read_to_string(root.join(LABEL))
+        .unwrap()
+        .replace("file 00000001", &format!("file {timeline:08X}"))
+        .replace("START TIMELINE: 1", &format!("START TIMELINE: {timeline}"))
+        .replace(
+            "INCREMENTAL FROM TLI: 1",
+            &format!("INCREMENTAL FROM TLI: {parent}"),
+        );
+    fs::write(root.join(LABEL), label).unwrap();
+    manifest(root, n, |_| {});
+    let text = fs::read_to_string(root.join(MANIFEST)).unwrap();
+    let (body, _) = text.split_once("\"Manifest-Checksum\"").unwrap();
+    sign(
+        root,
+        &body.replace("\"Timeline\":1", &format!("\"Timeline\":{timeline}")),
+    );
+}
+
+#[test]
+fn history_must_cover_every_ancestor_and_is_bound_to_the_diff() {
+    let (_tmp, roots) = fixture(3);
+    move_to_timeline(&roots[1], 2, 3, 1);
+    move_to_timeline(&roots[2], 3, 5, 3);
+    let intermediate = roots[1].join("pg_wal/00000003.history");
+    fs::write(&intermediate, "# branch history\n1\t0/2000000\tpromotion\n").unwrap();
+    let history = roots[2].join("pg_wal/00000005.history");
+    rejected(&roots, "00000005.history");
+    let valid = "# branch history\n1\t0/2000000\tpromotion\n\n3 0/3000000\n";
+    fs::write(&history, valid).unwrap();
+    let before = Chain::load(&roots).unwrap();
+    fs::write(&intermediate, "1 0/2000001\n").unwrap();
+    rejected(&roots, "conflicting timeline history");
+    fs::write(
+        &intermediate,
+        "# branch history\n1\t0/2000000\tafter LSN 0/2000000\n",
+    )
+    .unwrap();
+    rejected(&roots, "conflicting timeline history");
+    fs::remove_file(&intermediate).unwrap();
+    rejected(&roots, "00000003.history");
+    fs::write(&intermediate, "# branch history\n1\t0/2000000\tpromotion\n").unwrap();
+    fs::write(&history, format!("{valid}# comment\n")).unwrap();
+    let after = Chain::load(&roots).unwrap();
+    assert_ne!(before.identity()[2], after.identity()[2]);
+    for (raw, error) in [
+        ("", "empty timeline"),
+        ("1 0/2000000\n2 0/3000000", "not an ancestor"),
+        ("1 0/1FFFFFF\n3 0/3000000", "exceeds switchpoint"),
+        ("1 0/2000029\n3 0/3000000", "starts before"),
+        ("1 0/2000000\n3 0/3000029", "starts before"),
+        ("1 0/2000000\n1 0/3000000", "history order"),
+        ("1 0/2000000\n3 0/1FFFFFF", "exceeds switchpoint"),
+        ("1 0/2000000\n5 0/3000000", "history order"),
+        ("1 0/2000000\n3 missing", "LSN"),
+    ] {
+        fs::write(&history, raw).unwrap();
+        rejected(&roots, error);
+    }
+}
+
+#[test]
+fn pitr_can_fork_before_an_earlier_switch_but_not_reuse_discarded_wal() {
+    let (_tmp, roots) = fixture(1);
+    move_to_timeline(&roots[0], 1, 3, 0);
+    let path = roots[0].join("pg_wal/00000003.history");
+    fs::write(&path, "1\t0/5000000\tfirst\n\n2\t0/1000000\tpitr\n").unwrap();
+    Chain::load(&roots).unwrap();
+
+    let (_tmp, roots) = fixture(2);
+    move_to_timeline(&roots[1], 2, 3, 1);
+    let path = roots[1].join("pg_wal/00000003.history");
+    fs::write(&path, "1\t0/5000000\tfirst\n\n2\t0/2000000\tpitr\n").unwrap();
+    Chain::load(&roots).unwrap();
+    fs::write(&path, "1\t0/5000000\tfirst\n\n2\t0/1FFFFFF\tpitr\n").unwrap();
+    rejected(&roots, "exceeds switchpoint");
+}
+
 #[test]
 fn full_first_and_exact_parent_start_on_one_timeline() {
     let (_tmp, roots) = fixture(3);

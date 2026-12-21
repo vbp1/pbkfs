@@ -142,8 +142,15 @@ WAL magic and flag mask in `postgres.rs`. PostgreSQL 19 adds SLRU geometry and
 separates the initial and current checksum settings. Both are validated; the
 current setting must match across the chain. Mixing major versions is rejected.
 The last layer must contain the required WAL segments. A segment or page header
-copied from an earlier timeline before the start record is allowed; the chain
-itself must stay on one timeline. The per-layer binding fingerprint covers the
+copied from an earlier timeline before the start record is allowed. Each layer
+has one WAL range. A promotion between layers requires the exact parent TLI and
+start LSN, a nondecreasing timeline sequence, and a matching history file in
+each layer above TLI 1. The last history must cover every WAL interval. A later point-in-time
+recovery can fork at an earlier LSN, so the earliest subsequent switch limits
+the WAL that can be inherited from each ancestor. Earlier
+histories must match its byte prefix, including the reasons for each switch. The fingerprint
+for each such layer also covers the raw history bytes. Single-timeline chains
+keep their existing v3 fingerprints. The per-layer binding fingerprint covers the
 manifest, version, control file, label and any `postgresql.auto.conf`,
 `standby.signal` or `recovery.signal`. It does not hash every data page at mount.
 

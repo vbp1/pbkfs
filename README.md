@@ -58,12 +58,21 @@ cap the effective values. PBKFS does not change the kernel's readahead window.
 
 Use local, immutable, trusted `pg_basebackup` directories on Linux x86-64:
 a FULL, then its direct incremental descendants in order. Use the same
-cluster, timeline, checksum setting, 8 KiB pages, 1 GiB relation segments and
+cluster, checksum setting, 8 KiB pages, 1 GiB relation segments and
 16 MiB WAL segments. Keep the manifest in each directory and all required WAL
 in the last one. External tablespaces, symlinks, archives, compressed backups,
-remote storage and timeline changes within the chain are outside this scope.
+and remote storage are outside this scope.
 Use one PostgreSQL major version throughout the chain, including the server
 used to start the mount. No `pg_probackup` is needed.
+
+A standby may be promoted **between** backups. Keep one WAL range per backup.
+If the chain changes timelines, retain the corresponding `pg_wal/XXXXXXXX.history`
+file in every layer on a timeline above 1 (eight uppercase hexadecimal digits).
+Keep these files unedited. PBKFS checks the parent timeline and start LSN,
+full history prefixes, branch points, and WAL ranges.
+Use backups from a single known lineage: two independently promoted replicas
+can have identical timeline IDs, fork points and LSNs but different data.
+History files alone cannot establish provenance in that case.
 
 Verify **each** backup with the matching PostgreSQL tools before use. Mount
 validates metadata and structure, not all page bytes or WAL records. A matching

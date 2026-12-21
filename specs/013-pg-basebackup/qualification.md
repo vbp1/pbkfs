@@ -28,3 +28,37 @@ layout was checked against real `initdb` clusters and `catalog/pg_control.h`,
 `catalog/catversion.h` and `access/xlog_internal.h` at `REL_17_11`, `REL_18_6`
 and `REL_19_0`. The tests do not qualify other architectures or build geometries.
 No change to on-disk PBKFS formats is required.
+
+## Timeline changes between layers
+
+Run the same test with `--promote` (for example, `--major 19 --promote`).
+The standby starts before FULL and replays its end LSN before promotion.
+I1 and I2 are taken on timeline 2. The test asserts the parent label and
+compares the mounted files with the matching `pg_combinebackup` output.
+Missing history and a branch before the end of FULL must leave the diff intact.
+
+| PostgreSQL | Combined files | Combined bytes | Unchanged input entries |
+|---|---:|---:|---:|
+| 17.11 | 997 | 325248603 | 4070 |
+| 18.6 | 999 | 325848262 | 4078 |
+| 19.0 | 1000 | 326042200 | 4082 |
+
+All three promoted runs and all three single-timeline runs passed, including
+SQL, COPY, restart, remount and worker termination. A separate offload experiment
+on each version used a second streaming standby to take I2 on timeline 3.
+After recovery on the mount, count and sum matched 5000 and 12502491.
+Changing only the promotion reason in the intermediate history caused rejection
+before writing to an empty diff. The committed unit test covers this case,
+conflicting switchpoints, missing histories, skipped IDs and WAL boundaries.
+PostgreSQL's `writeTimeLineHistory` copies the parent bytes and appends a newline
+before the next record. Keep those bytes intact. Identical histories, LSNs and
+system identifiers cannot distinguish two independently diverged data sets.
+
+## Point-in-time recovery before a previous fork
+
+On 17.11, 18.6 and 19.0, restore the same FULL first to a late restore point,
+then to an earlier one with `recovery_target_timeline=latest` and the later
+history in the archive. The second recovery produced timeline 3 with decreasing
+switch LSNs. A fresh FULL passed `pg_verifybackup` and booted on PBKFS with
+one row (sum 1), not the two rows (sum 3) at the later point. The unit test
+also rejects a parent whose WAL extends one byte beyond the earlier fork.

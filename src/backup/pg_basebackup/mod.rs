@@ -44,6 +44,7 @@ impl Chain {
             identity: Vec::new(),
             inventories: Vec::new(),
         };
+        let mut layers = Vec::new();
         let mut previous = None;
         for (i, path) in roots.iter().enumerate() {
             let root = canonical_root(path)
@@ -57,9 +58,10 @@ impl Chain {
                 .with_context(|| format!("invalid pg_basebackup layer {}", root.display()))?;
             previous = Some((layer.cluster, layer.wal));
             chain.roots.push(root);
-            chain.identity.push(layer.identity);
+            layers.push(layer);
             chain.inventories.push(inventory);
         }
+        chain.identity = Layer::validate_histories(&layers)?;
         Ok(chain)
     }
 
@@ -97,7 +99,56 @@ fn open_input(path: &Path) -> io::Result<File> {
 struct Layer {
     cluster: Cluster,
     wal: WalRange,
-    identity: String,
+    identity: sha2::digest::Output<Sha256>,
+    history: Option<postgres::History>,
+}
+
+impl Layer {
+    fn validate_histories(layers: &[Self]) -> Result<Vec<String>> {
+        let last = layers.last().context("empty backup chain")?;
+        let current = last.cluster.timeline;
+        let switched = layers.iter().any(|layer| layer.cluster.timeline != current);
+        if switched {
+            for layer in layers {
+                let tli = layer.cluster.timeline;
+                ensure!(
+                    tli == 1 || layer.history.is_some(),
+                    "missing pg_wal/{tli:08X}.history for timeline {tli}"
+                );
+            }
+        }
+        // A timeline ID and starting LSN can coincide on independently
+        // promoted standbys. A different fork point proves a different branch.
+        if let Some(lineage) = layers.iter().rev().find_map(|layer| layer.history.as_ref()) {
+            for layer in layers {
+                lineage.check(layer.wal, current)?;
+            }
+            for layer in layers {
+                if let Some(history) = &layer.history {
+                    ensure!(
+                        lineage.matches(layer.cluster.timeline, history),
+                        "conflicting timeline history for timeline {}",
+                        layer.cluster.timeline
+                    );
+                }
+            }
+        }
+        let mut identities = Vec::with_capacity(layers.len());
+        for layer in layers {
+            // Preserve fingerprints for pre-existing single-timeline bindings.
+            let mut digest = layer.identity;
+            if switched {
+                if let Some(history) = layer.history.as_ref() {
+                    digest = Sha256::new()
+                        .chain_update(digest)
+                        .chain_update(history.bytes())
+                        .finalize();
+                }
+            }
+            identities.push(format!("{digest:x}"));
+        }
+        Ok(identities)
+    }
 }
 
 struct Inventory {
@@ -162,14 +213,29 @@ impl Inventory {
         let cluster = Cluster::parse(&version, &control).context(CONTROL)?;
         let label = read(LABEL, 11024).context(LABEL)?;
         let manifest = read(MANIFEST, isize::MAX as u64).context(MANIFEST)?;
-        let wal = manifest::validate(&manifest, &files, cluster, &version, &control, &label)
-            .context(MANIFEST)?;
+        let name = format!("pg_wal/{:08X}.history", cluster.timeline);
+        let history = if cluster.timeline > 1 && files.contains_key(Path::new(&name)) {
+            let raw = read(&name, isize::MAX as u64).context("read timeline history")?;
+            Some((name, raw))
+        } else {
+            None
+        };
+        let wal = manifest::validate(
+            &manifest,
+            &files,
+            cluster,
+            &version,
+            &control,
+            &label,
+            history.as_ref(),
+        )
+        .context(MANIFEST)?;
         let parent = postgres::check_label(&label, wal).context(LABEL)?;
         ensure!(parent == previous.map(|(_, range)| range.start),
             "expected FULL then incremental backups in order: parent {parent:?}, previous {previous:?}");
         if let Some((expected, range)) = previous {
             ensure!(
-                cluster == expected,
+                cluster.compatible(expected),
                 "incompatible cluster: {cluster:?}, expected {expected:?}"
             );
             ensure!(
@@ -187,6 +253,13 @@ impl Inventory {
         for raw in [&manifest, &version, &control, &label] {
             hash.update(Sha256::digest(raw));
         }
+        let history = if let Some((_, raw)) = history {
+            let lineage = postgres::History::parse(raw, cluster.timeline)
+                .context("invalid timeline history")?;
+            Some(lineage)
+        } else {
+            None
+        };
         for name in RECOVERY {
             if files.contains_key(Path::new(name)) {
                 hash.update(name.as_bytes());
@@ -198,7 +271,8 @@ impl Inventory {
         let layer = Layer {
             cluster,
             wal,
-            identity: format!("{:x}", hash.finalize()),
+            identity: hash.finalize(),
+            history,
         };
         files.remove(Path::new(MANIFEST));
         Ok((Self { files, dirs, label }, layer))

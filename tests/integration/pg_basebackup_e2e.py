@@ -138,7 +138,7 @@ def lsn(value):
     return (int(hi, 16) << 32) + int(lo, 16)
 
 
-def make_chain(chain, foreign, large):
+def make_chain(chain, foreign, large, promote):
     full, i1, i2 = chain
     base = ["pg_basebackup", "-Fp", "-Xs", "-c", "fast", "-D"]
     pg = primary(Path.cwd() / "primary")
@@ -161,7 +161,23 @@ def make_chain(chain, foreign, large):
     if large:
         edges = sql("SELECT i,ctid FROM bulk WHERE i IN (917504,917505) ORDER BY i")
         require(edges == "917504|(131071,7)\n917505|(131072,1)", f"unexpected 1 GiB boundary: {edges}")
+    if promote:
+        replica = Path.cwd() / "replica"
+        run(*base, replica, "-R")
+        os.environ["PGPORT"] = "55488"
+        standby = start_pg(replica)
+        require(sql("SELECT pg_is_in_recovery()") == "t", "expected a standby")
+        os.environ["PGPORT"] = "55487"
     run(*base, full)
+    if promote:
+        end = json.loads((full / MANIFEST).read_bytes())["WAL-Ranges"][0]["End-LSN"]
+        os.environ["PGPORT"] = "55488"
+        wait_for(lambda: sql(f"SELECT pg_last_wal_replay_lsn() >= '{end}'") == "t", "standby behind FULL")
+        stop_pg(pg)
+        run("pg_ctl", "promote", "-w", "-D", replica)
+        pg = standby
+        require(sql("SELECT pg_is_in_recovery()") == "f", "standby was not promoted")
+        sql("CHECKPOINT")
     if large:
         sql("UPDATE bulk SET p=repeat('m',1000) WHERE i=917504")
     sql("""
@@ -175,6 +191,11 @@ def make_chain(chain, foreign, large):
         CHECKPOINT;
     """)
     run(*base, i1, "-i", full / MANIFEST)
+    if promote:
+        label = (i1 / "backup_label").read_text()
+        require("START TIMELINE: 2\n" in label and "INCREMENTAL FROM TLI: 1\n" in label,
+                "expected timeline 1 -> 2")
+        print("Promoted standby before I1:", (i1 / "pg_wal/00000002.history").read_text())
     sql("""
         UPDATE hot SET v=2 WHERE id IN (20000,32000);
         INSERT INTO tail SELECT i,repeat('r',600) FROM generate_series(6001,8000)i;
@@ -382,6 +403,14 @@ def failures(root, chain, foreign, hot):
     bad = root / "damaged"
     copy_chain = [full, i1, bad]
     shutil.copytree(i2, bad)
+    history = bad / "pg_wal/00000002.history"
+    if (i2 / "pg_wal/00000002.history").is_file():
+        saved = history.read_bytes()
+        history.unlink()
+        invalid_mount(check, "missing timeline history", copy_chain, "--force")
+        history.write_bytes(b"1\t0/1\n")
+        invalid_mount(check, "branch before FULL ended", copy_chain, "--force")
+        history.write_bytes(saved)
     path = bad / incremental(hot)
     with path.open("r+b") as file:
         file.write(bytes(4))
@@ -496,12 +525,12 @@ def check_write(expected):
     print(f"Recovered local changes: {value}")
 
 
-def exercise(root, large, fusermount):
+def exercise(root, large, fusermount, promote):
     inputs = root / "inputs"
     inputs.mkdir()
     chain = [inputs / name for name in ("FULL", "I1", "I2")]
     foreign = inputs / "foreign"
-    hot = make_chain(chain, foreign, large)
+    hot = make_chain(chain, foreign, large, promote)
     before = tree(inputs, snapshot=True)
     for layer in [*chain, foreign]:
         hashes = hashlib.sha256()
@@ -591,6 +620,7 @@ def interrupted(sig, frame):
 def main():
     global EXPECTED_MAJOR
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--promote", action="store_true", help="take I1 and I2 on a promoted standby")
     parser.add_argument("--large", action="store_true", help="1M rows, update both sides of the 1 GiB boundary")
     parser.add_argument("--major", choices=("17", "18", "19"), default="18", help="expected PostgreSQL major version")
     args = parser.parse_args()
@@ -608,7 +638,7 @@ def main():
         if key.startswith(("PG", "PBKFS_")) or key == "RUST_LOG":
             del os.environ[key]
     os.environ["LC_ALL"] = "C"
-    for tool in ("postgres", "initdb", "psql", "pg_basebackup", "pg_combinebackup", "pg_verifybackup", "pg_waldump"):
+    for tool in ("postgres", "initdb", "psql", "pg_basebackup", "pg_combinebackup", "pg_verifybackup", "pg_waldump", "pg_ctl"):
         version = run(tool, "--version", stdout=sp.PIPE, text=True).stdout.strip()
         require(re.search(rf"\(PostgreSQL\) {EXPECTED_MAJOR}\b", version), f"need PostgreSQL {EXPECTED_MAJOR}, got {version}")
         print(version)
@@ -634,7 +664,7 @@ def main():
         require(len(str(root / "sock/.s.PGSQL.55487")) < 108, "TMPDIR too long for Unix socket")
         os.environ.update(HOME=str(root), TMPDIR=str(root), PGHOST=str(root / "sock"),
                           PGPORT="55487", PGUSER="postgres", PGDATABASE="postgres")
-        exercise(root, args.large, fusermount)
+        exercise(root, args.large, fusermount, args.promote)
         require(not mounts(root) and not children(), f"leaked resources: {mounts(root)}, {children()}")
     except BaseException:
         for log in (root / "postgres.log", root / "diff/data/.pbkfs/pbkfs.log"):

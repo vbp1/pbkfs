@@ -81,6 +81,14 @@ pub(super) struct Cluster {
 }
 
 impl Cluster {
+    pub fn compatible(self, other: Self) -> bool {
+        // The timeline is checked against the label, manifest and history.
+        Self {
+            timeline: other.timeline,
+            ..self
+        } == other
+    }
+
     pub fn parse(version: &[u8], data: &[u8]) -> Result<Self> {
         // catalog/pg_control.h: ControlFileData, through offsetof(crc).
         ensure!(
@@ -183,9 +191,100 @@ pub(super) struct WalRange {
     end: u64,
 }
 
+// History is ordered oldest first. IDs may skip numbers: two promotions of
+// the same server can create sibling timelines. Never infer TLI - 1.
+pub(super) struct History {
+    raw: Vec<u8>,
+    switches: Vec<(Position, usize)>,
+}
+
+impl History {
+    pub fn parse(raw: Vec<u8>, current: u32) -> Result<Self> {
+        ensure!(!raw.contains(&0), "NUL in timeline history");
+        let mut switches = Vec::new();
+        let mut previous = Position {
+            timeline: 0,
+            lsn: 0,
+        };
+        let mut offset = 0;
+        for line in raw.split_inclusive(|&b| b == b'\n') {
+            let line_start = offset;
+            offset += line.len();
+            let mut fields = line
+                .split(u8::is_ascii_whitespace)
+                .filter(|s| !s.is_empty());
+            let Some(id) = fields.next() else { continue };
+            if id.starts_with(b"#") {
+                continue;
+            }
+            // The reason after the LSN can be in the server's encoding.
+            ensure!(
+                id.iter().all(u8::is_ascii_digit),
+                "invalid history timeline"
+            );
+            let timeline = std::str::from_utf8(id)?.parse::<u32>()?;
+            let point = fields.next().context("missing history switchpoint")?;
+            let lsn = lsn(std::str::from_utf8(point)?)?;
+            ensure!(previous.timeline < timeline && timeline < current,
+                "invalid history order: {previous:?}, timeline {timeline} at {lsn}, current {current}");
+            previous = Position { timeline, lsn };
+            switches.push((previous, line_start));
+        }
+        ensure!(!switches.is_empty(), "empty timeline history");
+        Ok(Self { raw, switches })
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.raw
+    }
+
+    pub fn matches(&self, timeline: u32, prior: &Self) -> bool {
+        // writeTimeLineHistory copies the entire parent file, adds one
+        // newline and then writes the parent's switch record. Compare even
+        // non-UTF-8 reasons: an equal TLI and LSN do not imply equal history.
+        let n = self
+            .switches
+            .partition_point(|(p, _)| p.timeline < timeline);
+        match self.switches.get(n) {
+            Some((point, offset)) => {
+                point.timeline == timeline
+                    && self.raw[..*offset].strip_suffix(b"\n") == Some(prior.bytes())
+            }
+            None => self.raw == prior.raw,
+        }
+    }
+
+    pub fn check(&self, range: WalRange, current: u32) -> Result<()> {
+        let id = range.start.timeline;
+        let n = self.switches.partition_point(|(p, _)| p.timeline < id);
+        if id != current {
+            let switch = self
+                .switches
+                .get(n)
+                .map(|(point, _)| point)
+                .filter(|p| p.timeline == id)
+                .with_context(|| format!("timeline {id} is not an ancestor of {current}"))?;
+            // PITR can create a newer timeline at an older LSN. The parent
+            // contributes only WAL retained by *all* subsequent forks.
+            let limit = self.switches[n + 1..]
+                .iter()
+                .fold(switch.lsn, |end, (later, _)| end.min(later.lsn));
+            ensure!(
+                range.end <= limit,
+                "WAL range {range:?} exceeds switchpoint {limit} of timeline {id}"
+            );
+        }
+        ensure!(
+            n == 0 || self.switches[n - 1].0.lsn <= range.start.lsn,
+            "WAL range {range:?} starts before timeline {id}"
+        );
+        Ok(())
+    }
+}
+
 impl WalRange {
     pub fn follows(self, previous: Self) -> bool {
-        self.start.timeline == previous.start.timeline && self.start.lsn >= previous.end
+        self.start.timeline >= previous.start.timeline && self.start.lsn >= previous.end
     }
 
     pub fn new(cluster: Cluster, timeline: u32, start: &str, end: &str) -> Result<Self> {
@@ -320,16 +419,21 @@ pub(super) fn check_label(raw: &[u8], wal: WalRange) -> Result<Option<Position>>
     let parent = lsn(parent
         .strip_prefix("INCREMENTAL FROM LSN: ")
         .context("expected INCREMENTAL FROM LSN")?)?;
+    let tli = lines
+        .next()
+        .and_then(|s| s.strip_prefix("INCREMENTAL FROM TLI: "))
+        .context("missing INCREMENTAL FROM TLI")?;
+    let timeline = tli.parse::<u32>()?;
     ensure!(
-        lines.next() == Some(format!("INCREMENTAL FROM TLI: {}", wal.start.timeline).as_str()),
-        "missing or mismatched INCREMENTAL FROM TLI"
+        timeline != 0 && timeline.to_string() == tli,
+        "invalid INCREMENTAL FROM TLI {tli:?}"
     );
     ensure!(
         lines.next().is_none(),
         "unexpected extra backup_label fields"
     );
     Ok(Some(Position {
-        timeline: wal.start.timeline,
+        timeline,
         lsn: parent,
     }))
 }

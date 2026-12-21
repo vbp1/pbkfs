@@ -116,6 +116,7 @@ pub(super) fn validate(
     version: &[u8],
     control: &[u8],
     label: &[u8],
+    history: Option<&(String, Vec<u8>)>,
 ) -> Result<WalRange> {
     // The only bytes not covered by the digest must be the checksum line.
     let text = std::str::from_utf8(raw)?;
@@ -169,7 +170,9 @@ pub(super) fn validate(
             VERSION => Some(version),
             CONTROL => Some(control),
             LABEL => Some(label),
-            _ => None,
+            _ => history
+                .filter(|(path, _)| *path == name)
+                .map(|(_, data)| data.as_slice()),
         };
         match (entry.algorithm, entry.checksum) {
             (Some(algorithm), Some(checksum)) => check_digest(&name, &algorithm, &checksum, data)?,
