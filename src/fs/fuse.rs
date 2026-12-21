@@ -1,13 +1,17 @@
 //! FUSE adapter that projects a read-only base (`pbk_store`) with a
 //! copy-on-write diff (`pbk_diff`).
 
+#[cfg(test)]
+#[path = "../../tests/unit/backup_namespace_tests.rs"]
+mod backup_namespace_tests;
 mod detached;
 use detached::Detached;
 use std::{
     collections::{HashMap, HashSet},
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions},
     io,
+    os::unix::ffi::OsStrExt,
     os::unix::fs::{FileExt, MetadataExt, PermissionsExt},
     panic::{self, AssertUnwindSafe},
     path::{Path, PathBuf},
@@ -30,7 +34,7 @@ use libc::{EIO, ENOENT};
 use serde::Serialize;
 use tracing::{debug, error};
 
-use crate::fs::overlay::Overlay;
+use crate::fs::overlay::{probe, BackupEntry, Overlay};
 use crate::fs::pending::{Mutation, PendingOps};
 use crate::Result;
 
@@ -45,11 +49,6 @@ fn attr_ttl(rel: &Path) -> Duration {
     }
 }
 const GENERATION: Generation = Generation(0);
-// PostgreSQL OID is u32: up to 10 decimal digits (4_294_967_295).
-const MAX_OID_DIGITS: usize = 10;
-// pg_probackup segment numbers are bounded (pgFileSize): up to 5 digits.
-const MAX_SEGMENT_DIGITS: usize = 5;
-
 #[derive(Debug)]
 struct FsWorkerMetricsInner {
     queue_depth: AtomicUsize,
@@ -849,7 +848,10 @@ impl OverlayFs {
     // Reserve sidecars even before the first write, so a client cannot
     // pre-create a file that the overlay would later use as delta storage.
     fn is_private_name(&self, parent: &Path, name: &OsStr) -> bool {
-        if name.as_encoded_bytes().starts_with(b".wh.") {
+        if name.as_encoded_bytes().starts_with(b".wh.")
+            || (parent.as_os_str().is_empty()
+                && self.overlay.backup_source().hides(Path::new(name)))
+        {
             return true;
         }
         let Some(name) = name.to_str() else {
@@ -881,24 +883,31 @@ impl OverlayFs {
         let name = rel.file_name()?;
         let mut whiteout = std::ffi::OsString::from(".wh.");
         whiteout.push(name);
+        // A valid long name can have no representable Linux whiteout.
+        if whiteout.len() > libc::NAME_MAX as usize
+            || self.overlay.diff_root().join(rel).as_os_str().len() + 4 >= libc::PATH_MAX as usize
+        {
+            return None;
+        }
         let parent = rel.parent().unwrap_or(Path::new(""));
         Some(parent.join(whiteout))
     }
 
-    fn is_whiteouted(&self, rel: &Path) -> bool {
-        self.whiteout_rel(rel)
-            .map(|w| self.overlay.diff_root().join(w).exists())
-            .unwrap_or(false)
+    fn is_whiteouted(&self, rel: &Path) -> io::Result<bool> {
+        match self.whiteout_rel(rel) {
+            Some(w) => self.overlay.diff_root().join(w).try_exists(),
+            None => Ok(false),
+        }
     }
 
     // The caller holds namespace.read() and has already handled detached files.
     // A live relation was checked at open/create. Unlink and rename take the
     // write lock and retire or move its inode before hiding the old name.
-    fn hidden_for_io(&self, ino: u64, rel: &Path, is_relation: bool) -> bool {
+    fn hidden_for_io(&self, ino: u64, rel: &Path, is_relation: bool) -> io::Result<bool> {
         if (is_relation || XactReader::eligible(rel))
             && self.open_counts.lock().unwrap().contains_key(&ino)
         {
-            return false;
+            return Ok(false);
         }
         self.is_whiteouted(rel)
     }
@@ -906,7 +915,7 @@ impl OverlayFs {
     fn create_new_name(&self, rel: &Path) -> io::Result<()> {
         // A newly created relation must not inherit the deleted backup's EOF,
         // pages or patch dictionary, even after a remount.
-        if self.overlay.is_pg_datafile(rel) && self.is_whiteouted(rel) {
+        if self.overlay.is_pg_datafile(rel) && self.is_whiteouted(rel)? {
             self.overlay
                 .truncate_pg_datafile(rel, 0)
                 .map_err(|err| io::Error::from_raw_os_error(Self::err_from_anyhow(err).code()))?;
@@ -917,7 +926,7 @@ impl OverlayFs {
     fn clear_whiteout(&self, rel: &Path) -> io::Result<()> {
         if let Some(wh_rel) = self.whiteout_rel(rel) {
             let wh_path = self.overlay.diff_root().join(wh_rel);
-            if wh_path.exists() {
+            if wh_path.try_exists()? {
                 fs::remove_file(wh_path)?;
             }
         }
@@ -930,9 +939,9 @@ impl OverlayFs {
             if let Some(parent) = wh_path.parent() {
                 fs::create_dir_all(parent)?;
             }
-            if !wh_path.exists() {
-                fs::write(wh_path, b"")?;
-            }
+            // The caller checked visibility under the namespace write lock.
+            // Never probe the old name again after unlink or rename.
+            File::create_new(wh_path)?;
         }
         Ok(())
     }
@@ -952,10 +961,6 @@ impl OverlayFs {
         self.overlay
             .ensure_copy_up(rel)
             .map_err(|err| io::Error::from_raw_os_error(Self::err_from_anyhow(err).code()))
-    }
-
-    fn is_database_map(rel: &Path) -> bool {
-        rel == Path::new("database_map")
     }
 
     fn is_pg_wal_dir(rel: &Path) -> bool {
@@ -1076,73 +1081,17 @@ impl OverlayFs {
         }
     }
 
-    /// Heuristic to detect PostgreSQL main-fork relation filenames based on
-    /// pg_probackup's `is_datafile` rules: `<oid>` or `<oid>.<segno>` where
-    /// both components are decimal without leading zeros and within reasonable
-    /// bounds.
-    fn is_rel_filename(name: &str) -> bool {
-        let mut chars = name.chars().peekable();
-        let first = match chars.next() {
-            Some(c) if c.is_ascii_digit() => c,
-            _ => return false,
-        };
-        if first == '0' {
-            return false;
-        }
-
-        // Parse OID digits, enforcing an upper bound.
-        let mut oid_digits = 1usize;
-        while let Some(&c) = chars.peek() {
-            if c.is_ascii_digit() {
-                oid_digits += 1;
-                if oid_digits > MAX_OID_DIGITS {
-                    return false;
-                }
-                chars.next();
-            } else {
-                break;
-            }
-        }
-
-        match chars.next() {
-            None => true, // pure "<oid>"
-            Some('.') => {
-                // Optional ".<segno>" with 1..5 digits, no leading zero.
-                let mut seg_digits = 0usize;
-                let mut first_seg: Option<char> = None;
-                for c in chars {
-                    if !c.is_ascii_digit() {
-                        return false;
-                    }
-                    if seg_digits == 0 {
-                        first_seg = Some(c);
-                        if c == '0' {
-                            return false;
-                        }
-                    }
-                    seg_digits += 1;
-                    if seg_digits > MAX_SEGMENT_DIGITS {
-                        return false;
-                    }
-                }
-                seg_digits > 0 && first_seg.is_some()
-            }
-            // Any other suffix marks it as non-datafile.
-            Some(_) => false,
-        }
-    }
-
-    fn visible_dir_entries(&self, rel: &Path) -> io::Result<Vec<String>> {
+    fn visible_dir_entries(&self, rel: &Path) -> io::Result<Vec<OsString>> {
         let mut names = HashSet::new();
         let diff_dir = self.overlay.diff_root().join(rel);
         // Both directory operations hold namespace.read() throughout enumeration.
         let mut hidden = HashSet::new();
-        match fs::read_dir(&diff_dir) {
+        match probe(&diff_dir, |p| fs::read_dir(p)) {
             Ok(entries) => {
                 for entry in entries {
-                    let name = entry?.file_name().to_string_lossy().into_owned();
-                    if let Some(target) = name.strip_prefix(".wh.") {
-                        hidden.insert(target.to_owned());
+                    let name = entry?.file_name();
+                    if let Some(target) = name.as_bytes().strip_prefix(b".wh.") {
+                        hidden.insert(OsStr::from_bytes(target).to_owned());
                     } else {
                         names.insert(name);
                     }
@@ -1151,74 +1100,17 @@ impl OverlayFs {
             Err(e) if e.kind() == io::ErrorKind::NotFound => (),
             Err(e) => return Err(e),
         }
-        let layer_roots = self.overlay.layer_roots();
-        for (idx, (root, _)) in layer_roots.iter().enumerate() {
-            let base_dir = root.join(rel);
-            if let Ok(read_dir) = fs::read_dir(&base_dir) {
-                for entry in read_dir.flatten() {
-                    let name = entry.file_name().to_string_lossy().to_string();
-                    // `database_map` is never restored by pg_probackup, so
-                    // hide it from the projected tree to match restore
-                    // semantics.
-                    if rel.as_os_str().is_empty() && name == "database_map" {
-                        continue;
-                    }
-                    let child_rel = if rel.as_os_str().is_empty() {
-                        PathBuf::from(&name)
-                    } else {
-                        rel.join(&name)
-                    };
-                    // Hide stale relation files that existed only in older
-                    // backups but are absent from the target backup's
-                    // metadata. For forks (_fsm, _vm, etc.) we consult the
-                    // main-fork relation path.
-                    if idx > 0 {
-                        let (main_name, main_rel_path) =
-                            if let Some((base, _suffix)) = name.split_once('_') {
-                                // Handle forks like 16413_fsm, 16413_vm, etc.
-                                let mut p = rel.to_path_buf();
-                                p.push(base);
-                                (base.to_string(), p)
-                            } else {
-                                (name.clone(), child_rel.clone())
-                            };
-
-                        if Self::is_rel_filename(&main_name)
-                            && !self.overlay.top_layer_has_datafile(&main_rel_path)
-                        {
-                            continue;
-                        }
-                    }
-                    names.insert(name);
-                }
-            }
-
-            // For WAL we must not union segments from all backups: pg_probackup
-            // restore leaves only WAL files of the target backup in PGDATA.
-            // Limit directory listing of `pg_wal` to the newest layer only.
-            if Self::is_pg_wal_dir(rel) && idx == 0 {
-                break;
-            }
-        }
-
-        // Synthesized zero-length relation files that exist only in
-        // backup_content.control for the newest backup but have no physical
-        // representation in any layer or diff.
-        if !rel.as_os_str().is_empty() {
-            for name in self.overlay.virtual_datafile_children(rel) {
-                names.insert(name);
-            }
-        }
+        self.overlay.backup_source().extend_dir(rel, &mut names)?;
 
         if self.no_wal && Self::is_pg_wal_dir(rel) {
             if let Ok(state) = self.wal_state.lock() {
                 for (path, wal) in state.iter() {
                     if path.parent() == Some(rel) {
                         if wal.present {
-                            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                                names.insert(name.to_string());
+                            if let Some(name) = path.file_name() {
+                                names.insert(name.to_owned());
                             }
-                        } else if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                        } else if let Some(name) = path.file_name() {
                             names.remove(name);
                         }
                     }
@@ -1226,7 +1118,7 @@ impl OverlayFs {
             }
         }
 
-        let mut sorted: Vec<String> = names
+        let mut sorted: Vec<OsString> = names
             .into_iter()
             .filter(|name| !hidden.contains(name) && !self.is_private_name(rel, OsStr::new(name)))
             .collect();
@@ -1234,22 +1126,27 @@ impl OverlayFs {
         Ok(sorted)
     }
 
-    fn path_exists_in_base(&self, rel: &Path) -> bool {
-        self.overlay.find_layer_path(rel).is_some()
+    fn needs_whiteout(&self, rel: &Path) -> Result<bool> {
+        let backed = self.overlay.backup_source().lookup(rel)?.is_some();
+        if backed && self.whiteout_rel(rel).is_none() {
+            return Err(io::Error::from_raw_os_error(libc::ENAMETOOLONG).into());
+        }
+        Ok(backed)
     }
 
-    fn stat_path(&self, rel: &Path) -> Option<(FileAttr, bool)> {
-        self.stat_details(rel).map(|(attr, diff, _)| (attr, diff))
+    fn stat_path(&self, rel: &Path) -> Result<Option<(FileAttr, bool)>> {
+        Ok(self.stat_details(rel)?.map(|(attr, diff, _)| (attr, diff)))
     }
-    fn stat_details(&self, rel: &Path) -> Option<StatEntry> {
+    fn stat_details(&self, rel: &Path) -> Result<Option<StatEntry>> {
         self.stat_entry(rel, false)
+            .inspect_err(|err| error!(path = %rel.display(), error = ?err, "stat_failed"))
     }
-    fn listed_attr(&self, rel: &Path) -> Option<FileAttr> {
-        self.stat_entry(rel, true).map(|(attr, _, _)| attr)
+    fn listed_attr(&self, rel: &Path) -> Result<Option<FileAttr>> {
+        Ok(self.stat_entry(rel, true)?.map(|(attr, _, _)| attr))
     }
-    fn stat_entry(&self, rel: &Path, checked_whiteout: bool) -> Option<StatEntry> {
-        if !checked_whiteout && self.is_whiteouted(rel) {
-            return None;
+    fn stat_entry(&self, rel: &Path, checked_whiteout: bool) -> Result<Option<StatEntry>> {
+        if !checked_whiteout && self.is_whiteouted(rel)? {
+            return Ok(None);
         }
 
         // Attr cache disabled: the minor performance benefit (~1-5μs per stat)
@@ -1257,19 +1154,18 @@ impl OverlayFs {
         // The write() handler invalidates cache BEFORE async worker completes,
         // creating a race where concurrent getattr can cache stale values.
 
-        // `database_map` is never restored into PGDATA by pg_probackup
-        // (restore.c skips it), so present it as absent in the mounted view.
-        if Self::is_database_map(rel) {
-            return None;
+        let source = self.overlay.backup_source();
+        if source.hides(rel) {
+            return Ok(None);
         }
 
         if self.no_wal && Self::is_pg_wal_child(rel) {
             if let Some(state) = self.wal_state_get(rel) {
                 if !state.present {
-                    return None;
+                    return Ok(None);
                 }
                 let attr = self.wal_attr_from_state(rel, &state);
-                return Some((attr, false, None));
+                return Ok(Some((attr, false, None)));
             }
         }
 
@@ -1278,36 +1174,35 @@ impl OverlayFs {
         // backing file (including zero-length relations that existed without
         // any pages at backup time).
         let diff_candidate = self.overlay.diff_root().join(rel);
-        let (meta, from_diff) = match fs::symlink_metadata(&diff_candidate) {
+        let (meta, from_diff) = match probe(&diff_candidate, |p| fs::symlink_metadata(p)) {
             Ok(m) => (m, true),
-            Err(_) => {
-                // For WAL segments we follow pg_probackup restore semantics
-                // and only expose files that exist in the newest backup's
-                // data directory, ignoring older layers.
-                if Self::is_pg_wal_child(rel) {
-                    let layer_roots = self.overlay.layer_roots();
-                    if let Some((primary_root, _)) = layer_roots.first() {
-                        let base_path = primary_root.join(rel);
-                        let meta = fs::symlink_metadata(&base_path).ok()?;
-                        (meta, false)
-                    } else {
-                        return None;
-                    }
-                } else if let Some((base_path, _, _)) = self.overlay.find_layer_path(rel) {
-                    let meta = fs::symlink_metadata(base_path).ok()?;
-                    (meta, false)
-                } else {
-                    // Let overlay try to materialize a backing file (e.g., empty
-                    // main-fork relation file); if that fails, treat as missing.
-                    if self.overlay.ensure_copy_up(rel).is_err() {
-                        return None;
-                    }
-                    let meta = fs::symlink_metadata(&diff_candidate).ok()?;
-                    (meta, true)
+            Err(err) if err.kind() == io::ErrorKind::NotFound => match source.lookup(rel)? {
+                None => return Ok(None),
+                Some(BackupEntry::Stored(meta)) => (meta, false),
+                Some(BackupEntry::MetadataOnlyRelation) => {
+                    self.overlay.ensure_copy_up(rel)?;
+                    (fs::symlink_metadata(&diff_candidate)?, true)
                 }
-            }
+            },
+            Err(err) => return Err(err.into()),
         };
 
+        // The regular-file handle reads only the selected layer. A longer
+        // parent must not extend the reported EOF.
+        // Relations have their own logical length across layers and deltas.
+        let logical_size = if meta.is_file() && self.overlay.is_pg_datafile(rel) {
+            self.overlay.logical_len_for(rel)?.unwrap_or(meta.len())
+        } else {
+            meta.len()
+        };
+
+        let attr = self.file_attr(rel, &meta, logical_size);
+        let id = (from_diff && meta.is_file() && XactReader::eligible(rel))
+            .then(|| (meta.dev(), meta.ino()));
+        Ok(Some((attr, from_diff, id)))
+    }
+
+    fn file_attr(&self, rel: &Path, meta: &fs::Metadata, logical_size: u64) -> FileAttr {
         let file_type = meta.file_type();
         let kind = if file_type.is_dir() {
             FileType::Directory
@@ -1319,20 +1214,7 @@ impl OverlayFs {
             FileType::RegularFile
         };
 
-        // The regular-file handle reads only the selected layer. A longer
-        // parent must not extend the reported EOF.
-        // Relations have their own logical length across layers and deltas.
-        let logical_size = if file_type.is_file() && self.overlay.is_pg_datafile(rel) {
-            self.overlay
-                .logical_len_for(rel)
-                .ok()
-                .flatten()
-                .unwrap_or(meta.len())
-        } else {
-            meta.len()
-        };
-
-        let attr = FileAttr {
+        FileAttr {
             ino: INodeNo(self.get_or_insert_ino(rel)),
             size: logical_size,
             blocks: meta.blocks(),
@@ -1348,11 +1230,22 @@ impl OverlayFs {
             rdev: 0,
             blksize: meta.blksize() as u32,
             flags: 0,
-        };
-        let id = (from_diff && file_type.is_file() && XactReader::eligible(rel))
-            .then(|| (meta.dev(), meta.ino()));
-        Some((attr, from_diff, id))
+        }
     }
+}
+
+// FUSE callbacks consume the reply on error and cannot use `?` directly.
+macro_rules! reply_try {
+    ($reply:ident, $op:expr) => {
+        match $op {
+            Ok(value) => value,
+            Err(err) => {
+                error!(error = ?err, operation = stringify!($op), "filesystem_lookup_failed");
+                $reply.error(Self::err_from_anyhow(err));
+                return;
+            }
+        }
+    };
 }
 
 impl Filesystem for OverlayFs {
@@ -1386,7 +1279,7 @@ impl Filesystem for OverlayFs {
             }
         };
 
-        match self.stat_path(&rel) {
+        match reply_try!(reply, self.stat_path(&rel)) {
             Some((attr, _)) => reply.entry(&attr_ttl(&rel), &attr, GENERATION),
             None => reply.error(Errno::ENOENT),
         };
@@ -1417,7 +1310,7 @@ impl Filesystem for OverlayFs {
             reply.error(Errno::ENOENT);
             return;
         };
-        match self.stat_path(&rel) {
+        match reply_try!(reply, self.stat_path(&rel)) {
             Some((attr, _)) => reply.attr(&attr_ttl(&rel), &attr),
             None => reply.error(Errno::ENOENT),
         }
@@ -1469,7 +1362,7 @@ impl Filesystem for OverlayFs {
         };
         let identity = if reused.is_some() {
             None
-        } else if let Some((_, _, id)) = self.stat_details(&rel) {
+        } else if let Some((_, _, id)) = reply_try!(reply, self.stat_details(&rel)) {
             id
         } else {
             self.xact_reader.invalidate(&rel);
@@ -1535,15 +1428,18 @@ impl Filesystem for OverlayFs {
                         return;
                     }
                 }
-            } else if diff_path.exists() {
-                if let Ok(f) = File::open(&diff_path) {
+            } else if reply_try!(
+                reply,
+                probe(&diff_path, Path::try_exists).map_err(AnyhowError::from)
+            ) {
+                if let Ok(f) = probe(&diff_path, |p| File::open(p)) {
                     file = Some(Arc::new(f));
                     from_diff = true;
                 }
             } else {
                 match self.overlay.try_layer_path(&rel) {
                     Ok(Some((base_path, _, _))) => {
-                        if let Ok(f) = File::open(base_path) {
+                        if let Ok(f) = probe(&base_path, |p| File::open(p)) {
                             file = Some(Arc::new(f));
                         }
                     }
@@ -1589,7 +1485,11 @@ impl Filesystem for OverlayFs {
             }
         };
         let is_datafile = self.overlay.is_pg_datafile(&rel);
-        if self.hidden_for_io(ino, &rel, is_datafile) {
+        if reply_try!(
+            reply,
+            self.hidden_for_io(ino, &rel, is_datafile)
+                .map_err(AnyhowError::from)
+        ) {
             reply.error(Errno::ENOENT);
             return;
         }
@@ -1681,7 +1581,11 @@ impl Filesystem for OverlayFs {
         };
         self.xact_reader.invalidate(&rel);
         let is_datafile = self.overlay.is_pg_datafile(&rel);
-        if self.hidden_for_io(ino, &rel, is_datafile) {
+        if reply_try!(
+            reply,
+            self.hidden_for_io(ino, &rel, is_datafile)
+                .map_err(AnyhowError::from)
+        ) {
             reply.error(Errno::ENOENT);
             return;
         }
@@ -1770,14 +1674,14 @@ impl Filesystem for OverlayFs {
         };
 
         let mut entries = Vec::new();
-        entries.push((ino, FileType::Directory, ".".to_string()));
+        entries.push((ino, FileType::Directory, OsString::from(".")));
         let parent_ino = if rel.as_os_str().is_empty() {
             ino
         } else {
             let parent = rel.parent().unwrap_or(Path::new(""));
             self.get_or_insert_ino(parent)
         };
-        entries.push((parent_ino, FileType::Directory, "..".to_string()));
+        entries.push((parent_ino, FileType::Directory, OsString::from("..")));
 
         let names = match self.visible_dir_entries(&rel) {
             Ok(n) => n,
@@ -1793,7 +1697,7 @@ impl Filesystem for OverlayFs {
             } else {
                 rel.join(&name)
             };
-            if let Some(attr) = self.listed_attr(&child_rel) {
+            if let Some(attr) = reply_try!(reply, self.listed_attr(&child_rel)) {
                 entries.push((attr.ino.0, attr.kind, name));
             }
         }
@@ -1835,19 +1739,20 @@ impl Filesystem for OverlayFs {
         let parent = rel.parent().unwrap_or(Path::new(""));
         let dots = [(".", rel.as_path()), ("..", parent)];
         for (i, (name, path)) in dots.into_iter().enumerate().skip(offset as usize) {
-            if let Some((attr, _)) = self.stat_path(path) {
+            if let Some((attr, _)) = reply_try!(reply, self.stat_path(path)) {
                 if reply.add(attr.ino, (i + 1) as u64, name, &TTL, &attr, GENERATION) {
                     reply.ok();
                     return;
                 }
             }
         }
-        let children = names.into_iter().filter_map(|name| {
-            let attr = self.listed_attr(&rel.join(&name))?;
-            Some((name, attr))
-        });
-        for (i, (name, attr)) in children.enumerate().skip(offset.saturating_sub(2) as usize) {
-            if reply.add(attr.ino, (i + 3) as u64, name, &TTL, &attr, GENERATION) {
+        let mut next = 2;
+        for name in names {
+            let Some(attr) = reply_try!(reply, self.listed_attr(&rel.join(&name))) else {
+                continue;
+            };
+            next += 1;
+            if next > offset && reply.add(attr.ino, next, name, &TTL, &attr, GENERATION) {
                 break;
             }
         }
@@ -1896,7 +1801,7 @@ impl Filesystem for OverlayFs {
                     from_diff: false,
                 },
             );
-            match self.stat_path(&rel) {
+            match reply_try!(reply, self.stat_path(&rel)) {
                 Some((attr, _)) => {
                     reply.created(&TTL, &attr, GENERATION, FileHandle(fh), FopenFlags::empty())
                 }
@@ -1914,29 +1819,20 @@ impl Filesystem for OverlayFs {
             match opts.open(&path) {
                 Ok(file) => {
                     let _ = file.set_permissions(PermissionsExt::from_mode(mode & 0o777));
-                    let ino = self.get_or_insert_ino(&rel);
-                    match self.stat_path(&rel) {
-                        Some((attr, _)) => {
-                            // Allocate file handle and register it (like open() does)
-                            let fh = self.alloc_fh();
-                            self.insert_handle(
-                                ino,
-                                fh,
-                                OpenHandle {
-                                    file: Some(Arc::new(file)),
-                                    from_diff: true,
-                                },
-                            );
-                            reply.created(
-                                &TTL,
-                                &attr,
-                                GENERATION,
-                                FileHandle(fh),
-                                FopenFlags::empty(),
-                            );
-                        }
-                        None => reply.error(Errno::ENOENT),
-                    }
+                    // A new file has no inherited pages. Do not resolve its
+                    // source or re-read a truncate marker after creating it.
+                    let meta = reply_try!(reply, file.metadata().map_err(AnyhowError::from));
+                    let attr = self.file_attr(&rel, &meta, 0);
+                    let fh = self.alloc_fh();
+                    self.insert_handle(
+                        attr.ino.0,
+                        fh,
+                        OpenHandle {
+                            file: Some(Arc::new(file)),
+                            from_diff: true,
+                        },
+                    );
+                    reply.created(&TTL, &attr, GENERATION, FileHandle(fh), FopenFlags::empty());
                 }
                 Err(err) => reply.error(Self::err_code(err)),
             }
@@ -1981,7 +1877,7 @@ impl Filesystem for OverlayFs {
                 mode: mode & 0o777,
                 present: true,
             });
-            match self.stat_path(&rel) {
+            match reply_try!(reply, self.stat_path(&rel)) {
                 Some((attr, _)) => reply.entry(&TTL, &attr, GENERATION),
                 None => reply.error(Errno::ENOENT),
             }
@@ -1997,10 +1893,9 @@ impl Filesystem for OverlayFs {
         match File::create(&path) {
             Ok(file) => {
                 let _ = file.set_permissions(PermissionsExt::from_mode(mode & 0o777));
-                match self.stat_path(&rel) {
-                    Some((attr, _)) => reply.entry(&TTL, &attr, GENERATION),
-                    None => reply.error(Errno::ENOENT),
-                }
+                let meta = reply_try!(reply, file.metadata().map_err(AnyhowError::from));
+                let attr = self.file_attr(&rel, &meta, 0);
+                reply.entry(&TTL, &attr, GENERATION);
             }
             Err(err) => reply.error(Self::err_code(err)),
         }
@@ -2044,7 +1939,7 @@ impl Filesystem for OverlayFs {
         match fs::create_dir(&path) {
             Ok(()) => {
                 let _ = fs::set_permissions(&path, PermissionsExt::from_mode(mode & 0o777));
-                match self.stat_path(&rel) {
+                match reply_try!(reply, self.stat_path(&rel)) {
                     Some((attr, _)) => reply.entry(&TTL, &attr, GENERATION),
                     None => reply.error(Errno::ENOENT),
                 }
@@ -2064,7 +1959,7 @@ impl Filesystem for OverlayFs {
         };
         self.xact_reader.invalidate(&rel);
 
-        if self.is_whiteouted(&rel) {
+        if reply_try!(reply, self.is_whiteouted(&rel).map_err(AnyhowError::from)) {
             reply.ok();
             return;
         }
@@ -2089,6 +1984,7 @@ impl Filesystem for OverlayFs {
             return;
         }
 
+        let needs_whiteout = reply_try!(reply, self.needs_whiteout(&rel));
         let diff_path = self.overlay.diff_root().join(&rel);
         if self.overlay.is_pg_datafile(&rel) {
             if let Err(err) = self.overlay.unlink_pg_datafile(&rel) {
@@ -2096,7 +1992,7 @@ impl Filesystem for OverlayFs {
                 return;
             }
             self.retire(&rel, pinned);
-            if self.path_exists_in_base(&rel) {
+            if needs_whiteout {
                 if let Err(err) = self.create_whiteout(&rel) {
                     reply.error(Self::err_code(err));
                     return;
@@ -2107,7 +2003,7 @@ impl Filesystem for OverlayFs {
             return;
         }
 
-        if diff_path.exists() {
+        if reply_try!(reply, diff_path.try_exists().map_err(AnyhowError::from)) {
             match fs::symlink_metadata(&diff_path) {
                 Ok(meta) if meta.is_dir() => {
                     reply.error(Errno::EISDIR);
@@ -2127,7 +2023,7 @@ impl Filesystem for OverlayFs {
         }
 
         self.retire(&rel, pinned);
-        if self.path_exists_in_base(&rel) || diff_path.exists() {
+        if needs_whiteout {
             if let Err(err) = self.create_whiteout(&rel) {
                 reply.error(Self::err_code(err));
                 return;
@@ -2150,7 +2046,7 @@ impl Filesystem for OverlayFs {
         };
         self.xact_reader.invalidate(&rel);
 
-        if self.is_whiteouted(&rel) {
+        if reply_try!(reply, self.is_whiteouted(&rel).map_err(AnyhowError::from)) {
             reply.ok();
             return;
         }
@@ -2172,15 +2068,16 @@ impl Filesystem for OverlayFs {
             }
         }
 
+        let needs_whiteout = reply_try!(reply, self.needs_whiteout(&rel));
         let diff_path = self.overlay.diff_root().join(&rel);
-        if diff_path.exists() {
+        if reply_try!(reply, diff_path.try_exists().map_err(AnyhowError::from)) {
             if let Err(err) = fs::remove_dir(&diff_path) {
                 reply.error(Self::err_code(err));
                 return;
             }
         }
 
-        if self.path_exists_in_base(&rel) || diff_path.exists() {
+        if needs_whiteout {
             if let Err(err) = self.create_whiteout(&rel) {
                 reply.error(Self::err_code(err));
                 return;
@@ -2219,7 +2116,10 @@ impl Filesystem for OverlayFs {
         self.xact_reader.invalidate(&src_rel);
         self.xact_reader.invalidate(&dst_rel);
 
-        if self.is_whiteouted(&src_rel) {
+        if reply_try!(
+            reply,
+            self.is_whiteouted(&src_rel).map_err(AnyhowError::from)
+        ) {
             reply.error(Errno::ENOENT);
             return;
         }
@@ -2253,7 +2153,7 @@ impl Filesystem for OverlayFs {
             }
         }
 
-        if self.stat_path(&src_rel).is_none() {
+        if reply_try!(reply, self.stat_path(&src_rel)).is_none() {
             reply.error(Errno::ENOENT);
             return;
         }
@@ -2300,6 +2200,7 @@ impl Filesystem for OverlayFs {
             return;
         }
 
+        let needs_whiteout = reply_try!(reply, self.needs_whiteout(&src_rel));
         if let Err(err) = self.ensure_diff_copy(&src_rel) {
             reply.error(Self::err_code(err));
             return;
@@ -2320,7 +2221,7 @@ impl Filesystem for OverlayFs {
             }
             self.retire(&dst_rel, pinned);
             self.move_inode(&src_rel, &dst_rel);
-            if self.path_exists_in_base(&src_rel) {
+            if needs_whiteout {
                 if let Err(err) = self.create_whiteout(&src_rel) {
                     reply.error(Self::err_code(err));
                     return;
@@ -2346,7 +2247,7 @@ impl Filesystem for OverlayFs {
             Ok(()) => {
                 self.retire(&dst_rel, pinned);
                 self.move_inode(&src_rel, &dst_rel);
-                if self.path_exists_in_base(&src_rel) {
+                if needs_whiteout {
                     if let Err(err) = self.create_whiteout(&src_rel) {
                         reply.error(Self::err_code(err));
                         return;
@@ -2395,7 +2296,7 @@ impl Filesystem for OverlayFs {
             }
         };
         self.xact_reader.invalidate(&rel);
-        if self.is_whiteouted(&rel) {
+        if reply_try!(reply, self.is_whiteouted(&rel).map_err(AnyhowError::from)) {
             reply.error(Errno::ENOENT);
             return;
         }
@@ -2405,10 +2306,10 @@ impl Filesystem for OverlayFs {
         // Wait for pending writes before modifying attributes
         self.pending_ops.wait_barrier(ino);
 
-        if (size.is_some() || mode.is_some()) && self.stat_path(&rel).is_none() {
+        let Some((mut attr, _)) = reply_try!(reply, self.stat_path(&rel)) else {
             reply.error(Errno::ENOENT);
             return;
-        }
+        };
 
         if is_wal {
             self.wal_state_upsert(&rel, |existing| {
@@ -2426,10 +2327,11 @@ impl Filesystem for OverlayFs {
                 }
                 state
             });
-            match self.stat_path(&rel) {
-                Some((attr, _)) => reply.attr(&TTL, &attr),
-                None => reply.error(Errno::ENOENT),
+            attr.size = size.unwrap_or(attr.size);
+            if let Some(bits) = mode {
+                attr.perm = (bits & 0o777) as u16;
             }
+            reply.attr(&TTL, &attr);
             return;
         }
 
@@ -2480,10 +2382,19 @@ impl Filesystem for OverlayFs {
             self.invalidate_path_caches(&rel);
         }
 
-        match self.stat_path(&rel) {
-            Some((attr, _)) => reply.attr(&attr_ttl(&rel), &attr),
-            None => reply.error(Errno::ENOENT),
+        // After a successful truncate the new EOF is authoritative. A second
+        // metadata lookup could turn success into an error after data was lost.
+        if let Some(len) = size {
+            attr.size = len;
+            attr.mtime = std::time::SystemTime::now();
         }
+        if let Some(bits) = mode {
+            attr.perm = (bits & 0o777) as u16;
+        }
+        if size.is_some() || mode.is_some() {
+            attr.ctime = std::time::SystemTime::now();
+        }
+        reply.attr(&Duration::ZERO, &attr);
     }
 
     fn flush(
@@ -2525,7 +2436,7 @@ impl Filesystem for OverlayFs {
                 return;
             }
         };
-        if self.is_whiteouted(&rel) {
+        if reply_try!(reply, self.is_whiteouted(&rel).map_err(AnyhowError::from)) {
             reply.error(Errno::ENOENT);
             return;
         }
@@ -2569,7 +2480,7 @@ impl Filesystem for OverlayFs {
             }
         };
         self.xact_reader.invalidate(&rel);
-        if self.is_whiteouted(&rel) {
+        if reply_try!(reply, self.is_whiteouted(&rel).map_err(AnyhowError::from)) {
             reply.error(Errno::ENOENT);
             return;
         }

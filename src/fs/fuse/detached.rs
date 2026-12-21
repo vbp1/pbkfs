@@ -71,7 +71,7 @@ impl OverlayFs {
             return Ok(None);
         }
         let (mut attr, from_diff) = self
-            .stat_path(rel)
+            .stat_path(rel)?
             .ok_or_else(|| io::Error::from_raw_os_error(ENOENT))?;
         attr.nlink = 0;
         let contents = if self.overlay.is_pg_datafile(rel) {
