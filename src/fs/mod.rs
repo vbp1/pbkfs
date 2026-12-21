@@ -12,7 +12,7 @@ pub mod fuse;
 pub mod overlay;
 pub mod pending;
 
-mod crc32c;
+pub(crate) mod crc32c;
 use crc32c::crc32c;
 
 /// Validate that `path` is an existing, empty directory — the preconditions for

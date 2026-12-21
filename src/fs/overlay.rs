@@ -8,7 +8,13 @@ mod header_map;
 mod lock_tests;
 mod locks;
 mod mapped_range;
+mod native;
 mod open_files;
+mod probe;
+pub(super) use probe::probe;
+mod source;
+
+pub(super) use source::BackupEntry;
 
 use block_index::BlockIndex;
 use header_map::HeaderMap;
@@ -73,6 +79,16 @@ fn parse_bool_env(var: &str, default: bool) -> bool {
 struct TruncateMarker {
     len: u64,
     base_end: u64,
+}
+
+impl TruncateMarker {
+    fn encode(self) -> String {
+        if self.base_end == 0 {
+            self.len.to_string()
+        } else {
+            format!("{}:{}", self.len, self.base_end)
+        }
+    }
 }
 
 #[repr(C)]
@@ -262,6 +278,7 @@ struct OverlayInner {
     diff: PathBuf,
     open_files: open_files::OpenFiles,
     layers: Vec<Layer>, // newest -> oldest
+    native: Option<crate::backup::pg_basebackup::Source>,
     block_size: NonZeroUsize,
     inflight: Mutex<HashSet<PathBuf>>, // tracks in-progress copy-ups per path
     cache: Mutex<HashMap<PathBuf, BlockCacheEntry>>,
@@ -343,11 +360,26 @@ impl Overlay {
         layers: Vec<Layer>,
         block_size: usize,
     ) -> Result<Self> {
+        Self::with_source(
+            base.as_ref().to_owned(),
+            diff.as_ref().to_owned(),
+            layers,
+            block_size,
+            None,
+        )
+    }
+
+    fn with_source(
+        base_path: PathBuf,
+        diff_root: PathBuf,
+        layers: Vec<Layer>,
+        block_size: usize,
+        native: Option<crate::backup::pg_basebackup::Source>,
+    ) -> Result<Self> {
         let block_size = NonZeroUsize::new(block_size)
             .ok_or_else(|| Error::Cli("block size cannot be zero".into()))?;
         let open_files = open_files::OpenFiles::new()?;
-        let base_path = base.as_ref().to_path_buf();
-        let diff_root = diff.as_ref().to_path_buf();
+        let no_wal = native.is_none() && parse_bool_env("PBKFS_NO_WAL", false);
         let data_path = diff_root.join("data");
         if !data_path.exists() {
             fs::create_dir_all(&data_path)?;
@@ -370,7 +402,8 @@ impl Overlay {
                 delta_index: DeltaIndex::new(),
                 delta_file_locks: LockTable::new(),
                 delta_block_locks: LockTable::new(),
-                no_wal: parse_bool_env("PBKFS_NO_WAL", false),
+                no_wal,
+                native,
             }),
         };
 
@@ -404,6 +437,15 @@ impl Overlay {
             return Ok(Some(fs::read(diff_path)?));
         }
 
+        if let Some(source) = self.native() {
+            if self.is_pg_datafile(rel) {
+                return match self.logical_len(rel)? {
+                    Some(len) => self.read_range(rel, 0, len.try_into()?),
+                    None => Ok(None),
+                };
+            }
+            return source.read_range(rel, 0, usize::MAX);
+        }
         let (base_path, compression, incremental) = match self.try_layer_path(rel)? {
             Some(v) => v,
             None => return Ok(None),
@@ -447,10 +489,18 @@ impl Overlay {
         // A new relation's backing file carries its name, not its pages.
         // Only ordinary files can bypass delta reconstruction here.
         let is_datafile = self.is_pg_datafile(rel);
-        let sources = is_datafile.then(|| self.page_sources(rel)).transpose()?;
-        let no_backup = match &sources {
-            Some(layers) => layers.is_empty(),
-            None => self.matching_layers(rel).is_empty(),
+        let source = self.backup_source();
+        let sources = is_datafile.then(|| source.page_sources(rel)).transpose()?;
+        let no_backup = if let Some(native) = self.native() {
+            if !is_datafile && !diff_path.try_exists()? {
+                return native.read_range(rel, offset, size);
+            }
+            !is_datafile || native.len(rel).is_none()
+        } else {
+            match &sources {
+                Some(layers) => layers.is_empty(),
+                None => self.matching_layers(rel).is_empty(),
+            }
         };
         // Keep the backing pages, marker and delta slots consistent across a range.
         let lock = is_datafile.then(|| self.file_lock(rel));
@@ -504,7 +554,7 @@ impl Overlay {
 
         if let Some(len) = logical_len {
             if offset >= len {
-                if is_datafile {
+                if is_datafile && self.native().is_none() {
                     // Serve zeroed blocks beyond logical length instead of EOF to
                     // let WAL replay extend relations without raising short reads.
                     debug!(
@@ -549,7 +599,7 @@ impl Overlay {
 
         if !should_materialize {
             if let Some(layers) = sources.filter(|_| !has_truncate_marker && end_offset > offset) {
-                let mapped = self.read_mapped_range(rel, offset, end_offset, &layers);
+                let mapped = source.read_range(rel, offset, end_offset, &layers);
                 if mapped.is_err() {
                     let (patch, full) = self.delta_paths(rel);
                     self.inner.open_files.forget_pair(&patch, &full);
@@ -680,7 +730,7 @@ impl Overlay {
         // For PostgreSQL transaction/status files we should not combine lengths
         // from multiple backups: use the diff file if present, otherwise the
         // file from the newest matching layer only.
-        if self.is_system_status_file(rel) {
+        if self.native().is_none() && self.is_system_status_file(rel) {
             let diff_path = self.inner.diff.join(rel);
             if let Ok(meta) = fs::metadata(&diff_path) {
                 return Ok(Some(meta.len()));
@@ -709,26 +759,22 @@ impl Overlay {
             Err(err) => return Err(err.into()),
         }
 
-        let mut best = 0;
-        for (idx, path) in self.matching_layers(rel) {
-            if let Ok(meta) = fs::metadata(&path) {
-                best = best.max(meta.len());
-                if !self.inner.layers[idx].incremental {
-                    return Ok(Some(best));
-                }
-            }
-        }
-
-        if best == 0 {
-            Ok(None)
-        } else {
-            Ok(Some(best))
-        }
+        self.backup_source().ordinary_len(rel)
     }
 
     // Caller holds the relation lock. Concurrent page writes may grow, but
     // cannot truncate, replace or remove this relation under a shared lock.
     fn unmarked_datafile_len(&self, rel: &Path) -> Result<Option<u64>> {
+        if let Some(source) = self.native() {
+            // A delta slot is not an EOF record. Keep exact lengths, including
+            // whole-file copies written by previous native versions.
+            let base = source.len(rel);
+            return match fs::metadata(self.inner.diff.join(rel)) {
+                Ok(meta) => Ok(Some(meta.len().max(base.unwrap_or(0)))),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(base),
+                Err(e) => Err(e.into()),
+            };
+        }
         if let Some(len) = self
             .inner
             .cache
@@ -741,14 +787,17 @@ impl Overlay {
         }
         // Never expose a dropped relation from an older layer. Newly created
         // relations have no backup entry and keep using the on-disk length.
-        let Some(meta) = self.top_layer_datafile_meta(rel) else {
+        let Some(length) = self.backup_source().relation_len(rel)? else {
             if self.inner.diff.join(rel).try_exists()? && self.matching_layers(rel).is_empty() {
                 return Ok(Some(self.diff_datafile_len(rel, None)?));
             }
             return Ok(None);
         };
-        let Some(len) = self.datafile_logical_len(rel, meta)? else {
-            return Ok(None);
+        let local = self.diff_datafile_len(rel, length.blocks)?;
+        let len = match length.bytes {
+            Some(bytes) => local.max(bytes),
+            None if local != 0 => local,
+            None => return Ok(None),
         };
         // An extension may have completed while the metadata was being read.
         let mut cache = self.inner.cache.lock().unwrap();
@@ -762,7 +811,7 @@ impl Overlay {
 
     fn diff_datafile_len(&self, rel: &Path, backup_blocks: Option<u64>) -> Result<u64> {
         fn delta_len(path: &Path) -> io::Result<Option<u64>> {
-            match fs::metadata(path) {
+            match probe(path, |p| fs::metadata(p)) {
                 Ok(meta) => Ok(Some(meta.len())),
                 Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
                 Err(err) => Err(err),
@@ -791,7 +840,7 @@ impl Overlay {
                     && patch % slot == 0
                     && patch / slot - 1 <= blocks
                     && full >= FULL_HEADER_SIZE
-                    && (full - FULL_HEADER_SIZE) % page == 0
+                    && (full - FULL_HEADER_SIZE).is_multiple_of(page)
                     && (full - FULL_HEADER_SIZE) / page <= blocks
             }
             _ => false,
@@ -847,101 +896,6 @@ impl Overlay {
         }
 
         Ok(best)
-    }
-
-    /// Combine the backup's logical length with any extensions in the diff.
-    fn datafile_logical_len(&self, rel: &Path, meta: FileMeta) -> Result<Option<u64>> {
-        let mut best = self.diff_datafile_len(rel, meta.n_blocks)?;
-        // The target's block count includes inherited pages and reflects truncation.
-        // Building a page index here would read every relation during readdirplus.
-        if let Some(blocks) = meta.n_blocks {
-            let len = blocks
-                .checked_mul(self.inner.block_size.get() as u64)
-                .ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "datafile length overflow")
-                })?;
-            return Ok(Some(best.max(len)));
-        }
-        // On incremental layers full_size may describe only the changed pages.
-        if !self.inner.layers[0].incremental {
-            if let Some(len) = meta.full_size {
-                if len % self.inner.block_size.get() as u64 == 0 {
-                    return Ok(Some(best.max(len)));
-                }
-            }
-        }
-
-        let matches = self.matching_layers(rel);
-        if matches.is_empty() {
-            return Ok(if best == 0 { None } else { Some(best) });
-        }
-
-        for (idx, path) in matches {
-            let layer = &self.inner.layers[idx];
-
-            // For per-page stored files (all pg_probackup main-fork datafiles),
-            // inspect BackupPageHeader stream to find highest block.
-            let stream_len = match self.pg_block_index(rel, &path) {
-                Err(err) if err.is::<MapError>() => return Err(err),
-                Ok(index) => index
-                    .last_block()
-                    .map(|block| self.block_offset(block as u64 + 1)),
-                _ => None,
-            };
-
-            // Use pg_probackup metadata (n_blocks/full_size) when available to
-            // avoid truncating to the limited set of changed pages present in
-            // an incremental page stream.
-            let meta_len = self
-                .file_meta_len(layer, rel)
-                .map(|len| self.block_offset(len));
-
-            let logical = match (stream_len, meta_len) {
-                (Some(s), Some(m)) => Some(s.max(m)),
-                (Some(s), None) => Some(s),
-                (None, Some(m)) => Some(m),
-                (None, None) => fs::metadata(&path).ok().map(|m| m.len()),
-            };
-
-            debug!(
-                path = %rel.display(),
-                layer = idx,
-                stream_len = stream_len.unwrap_or(0),
-                meta_len = meta_len.unwrap_or(0),
-                logical = logical.unwrap_or(0),
-                incremental = layer.incremental,
-                "logical_len_layer"
-            );
-
-            if let Some(len) = logical {
-                if let (Some(m), Some(s)) = (meta_len, stream_len) {
-                    if m > s {
-                        debug!(
-                            path = %rel.display(),
-                            layer = idx,
-                            meta_blocks = m / self.inner.block_size.get() as u64,
-                            stream_blocks = s / self.inner.block_size.get() as u64,
-                            "datafile_logical_len_from_metadata"
-                        );
-                    }
-                }
-
-                best = best.max(len);
-                // If we hit a full (non-incremental) layer, that's the base;
-                // later incrementals cannot extend logical length beyond it.
-                if !layer.incremental {
-                    break;
-                }
-            }
-        }
-
-        if best == 0 {
-            debug!(path = %rel.display(), best, "logical_len_result_none");
-            Ok(None)
-        } else {
-            debug!(path = %rel.display(), best, "logical_len_result");
-            Ok(Some(best))
-        }
     }
 
     /// Identify PostgreSQL "status" files where PostgreSQL tracks transaction
@@ -1107,6 +1061,12 @@ impl Overlay {
             if let Some(delta) = self.read_datafile_delta(rel, block_idx, marker)? {
                 return Ok(delta);
             }
+            if self.native().is_some() {
+                if let Some(page) = self.legacy_native_page(rel, block_idx, marker)? {
+                    return Ok(page.to_vec());
+                }
+                return Ok(self.read_base_block(rel, block_idx, marker)?.to_vec());
+            }
             if marker.is_some_and(|m| self.block_offset(block_idx) >= m.base_end) {
                 return Ok(vec![0u8; self.inner.block_size.get()]);
             }
@@ -1159,82 +1119,7 @@ impl Overlay {
             return Ok(self.read_base_block(rel, block_idx, marker)?.to_vec());
         }
 
-        // Cache lookup for known sources.
-        let mut source: Option<BlockSource> = None;
-        if let Ok(mut cache) = self.inner.cache.lock() {
-            if let Some(entry) = cache.get_mut(rel) {
-                if let Some(src) = entry.sources.get(&block_idx).copied() {
-                    self.inner
-                        .metrics
-                        .cache_hits
-                        .fetch_add(1, Ordering::Relaxed);
-                    source = Some(src);
-                } else {
-                    self.inner
-                        .metrics
-                        .cache_misses
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        }
-
-        if source.is_none() {
-            source = self.locate_block_source(rel, block_idx)?;
-        }
-
-        let mut source = match source {
-            Some(s) => s,
-            None => {
-                if self.is_pg_datafile(rel) {
-                    return Ok(vec![0u8; self.inner.block_size.get()]);
-                }
-                return Err(io::Error::from(io::ErrorKind::NotFound).into());
-            }
-        };
-
-        loop {
-            match self.read_block_from_source(rel, block_idx, source) {
-                Ok(data) => {
-                    if let Ok(mut cache) = self.inner.cache.lock() {
-                        cache
-                            .entry(rel.to_path_buf())
-                            .or_default()
-                            .sources
-                            .insert(block_idx, source);
-                    }
-                    return Ok(data);
-                }
-                Err(err) if self.should_retry_missing_block(rel, source, &err) => {
-                    debug!(
-                        path = %rel.display(),
-                        block = block_idx,
-                        source = ?source,
-                        error = ?err,
-                        "block_read_missing_retry"
-                    );
-                    if let Some(next_source) = self.fallback_block_source(rel, block_idx, source)? {
-                        if let Ok(mut cache) = self.inner.cache.lock() {
-                            if let Some(entry) = cache.get_mut(rel) {
-                                entry.sources.remove(&block_idx);
-                            }
-                        }
-                        source = next_source;
-                        continue;
-                    }
-                    return Err(err);
-                }
-                Err(err) => {
-                    debug!(
-                        path = %rel.display(),
-                        block = block_idx,
-                        source = ?source,
-                        error = ?err,
-                        "block_read_error"
-                    );
-                    return Err(err);
-                }
-            }
-        }
+        self.backup_source().read_block(rel, block_idx)
     }
 
     fn read_block_from_source(
@@ -1727,6 +1612,9 @@ impl Overlay {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
+        if self.native().is_some() && self.is_pg_datafile(rel) {
+            return self.replace_native_relation(rel, contents);
+        }
         fs::write(path, contents)?;
         self.invalidate_cache(rel);
         Ok(())
@@ -1783,19 +1671,49 @@ impl Overlay {
         let (patch_path, full_path) = self.delta_paths(rel);
         let block_size = self.inner.block_size.get() as u64;
         let file_lock = self.file_lock(rel);
-        let shared = file_lock.read();
+        // Rollback can truncate either delta file, even for a write inside EOF.
+        // Serialize native writes per relation, not across the whole mount.
+        let native = self.native().is_some();
+        let mut exclusive = native.then(|| file_lock.write());
+        let shared = (!native).then(|| file_lock.read());
         let mut marker = self.truncate_marker(rel)?;
-        let end = offset.saturating_add(data.len() as u64);
+        let end = offset
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::EFBIG))?;
         let new_relation = marker.is_none()
-            && self.top_layer_datafile_meta(rel).is_none()
+            && !self.top_layer_has_datafile(rel)
             && self.matching_layers(rel).is_empty();
         // Acquire exclusive access before changing any slots if this write must
         // also publish a length. A truncate may win the lock in between.
-        let _exclusive;
-        if new_relation || marker.is_some_and(|m| end > m.len) {
-            drop(shared);
-            _exclusive = file_lock.write();
-            marker = self.truncate_marker(rel)?;
+        let mut first_extension = false;
+        let mut extend_inode = false;
+        let extending_native = self
+            .native()
+            .and_then(|s| s.len(rel))
+            .filter(|len| marker.is_none() && end > *len);
+        if new_relation || extending_native.is_some() || marker.is_some_and(|m| end > m.len) {
+            if exclusive.is_none() {
+                drop(shared);
+                exclusive = Some(file_lock.write());
+                marker = self.truncate_marker(rel)?;
+            }
+            if let (None, Some(base_end)) = (marker, extending_native) {
+                if base_end % block_size != 0
+                    || self
+                        .unmarked_datafile_len(rel)?
+                        .is_some_and(|len| len > base_end)
+                {
+                    // Retain the padded original dictionary, even for the last
+                    // slot. Never force a FULL rewrite just to publish EOF.
+                    extend_inode = true;
+                } else {
+                    first_extension = true;
+                    marker = Some(TruncateMarker {
+                        len: base_end,
+                        base_end,
+                    });
+                }
+            }
         }
         // A write can be the first access after a remount. Load existing slots
         // before opening (and potentially creating) either delta file.
@@ -1805,6 +1723,81 @@ impl Overlay {
                 .open_files
                 .writers(&bitmap, &patch_path, &full_path)?;
 
+        let apply = || -> Result<()> {
+            self.write_delta_slots(
+                rel,
+                offset,
+                data,
+                marker,
+                &bitmap,
+                (&patch_file, &full_file),
+            )?;
+            // A zero-filled extension can have no slots at all.
+            if let Some(marker) = marker {
+                if first_extension || end > marker.len {
+                    let len = end.max(marker.len);
+                    let published =
+                        self.write_truncate_marker(rel, TruncateMarker { len, ..marker });
+                    // Failed publication must not let record_write suppress a retry.
+                    self.invalidate_cache(rel);
+                    published?;
+                }
+            } else if new_relation || extend_inode {
+                let file = fs::OpenOptions::new()
+                    .create(true)
+                    .truncate(false)
+                    .write(true)
+                    .open(self.inner.diff.join(rel))?;
+                if end > file.metadata()?.len() {
+                    file.set_len(end)?;
+                    self.mark_dirty_path(self.inner.diff.join(rel));
+                }
+            }
+
+            Ok(())
+        };
+        if !native {
+            return apply();
+        }
+        debug_assert!(exclusive.is_some());
+        let block = offset / block_size;
+        let count = usize::try_from(end.div_ceil(block_size) - block)?;
+        let patch = native::DeltaTail::save(
+            &patch_file,
+            (block + 1) * PATCH_SLOT_SIZE as u64,
+            count * PATCH_SLOT_SIZE,
+        )?;
+        let full = native::DeltaTail::save(
+            &full_file,
+            FULL_HEADER_SIZE + block * block_size,
+            count * PAGE_SIZE,
+        )?;
+        if let Err(error) = apply() {
+            self.inner.delta_index.invalidate(&patch_path);
+            self.invalidate_cache(rel);
+            // Do not remove a FULL reference if restoring the payload failed.
+            if let Err(rollback) = full
+                .restore(&full_file)
+                .and_then(|_| patch.restore(&patch_file))
+            {
+                anyhow::bail!("write to {rel:?} failed: {error:#}; rollback failed: {rollback}");
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn write_delta_slots(
+        &self,
+        rel: &Path,
+        offset: u64,
+        data: &[u8],
+        marker: Option<TruncateMarker>,
+        bitmap: &crate::fs::delta::BlockBitmap,
+        (patch_file, full_file): (&fs::File, &fs::File),
+    ) -> Result<()> {
+        let (patch_path, full_path) = self.delta_paths(rel);
+        let block_size = self.inner.block_size.get() as u64;
         let mut scratch = [0; ENCODE_CAPACITY];
         let mut written = 0usize;
         while written < data.len() {
@@ -1821,9 +1814,9 @@ impl Overlay {
                 let old_kind = bitmap.get(block_no);
                 // Validate existing slots even when the write replaces the whole page.
                 let previous = match old_kind {
-                    0b00 => None,
-                    0b01 => Some(read_full_page(&full_file, block_no)?),
-                    0b10 => Some(read_patched_page(&patch_file, block_no, &base)?),
+                    0b00 => self.legacy_native_page(rel, block_no, marker)?,
+                    0b01 => Some(read_full_page(full_file, block_no)?),
+                    0b10 => Some(read_patched_page(patch_file, block_no, &base)?),
                     _ => {
                         return Err(Error::InvalidPatchFile {
                             reason: "reserved bitmap bits 11 encountered".into(),
@@ -1840,18 +1833,38 @@ impl Overlay {
                     &merged
                 };
 
-                let delta = encode_delta_into(&base, new_page, &mut scratch)?;
+                // A native FULL slot may preserve a partial boundary page.
+                // Keep its reference: publishing PATCH/Empty first would leave
+                // an orphan FULL payload if hole punching is unsupported.
+                let delta = if old_kind == 0b01 && self.native().is_some() {
+                    EncodedDelta::Full
+                } else {
+                    encode_delta_into(&base, new_page, &mut scratch)?
+                };
+                // An empty slot would expose a different legacy page. Encode
+                // the original byte at offset zero as a normal v2 patch: the
+                // result equals the base, without publishing a new FULL pair.
+                let unchanged = [0, base[0]];
+                let delta = if matches!(delta, EncodedDelta::Empty)
+                    && self
+                        .legacy_native_page(rel, block_no, marker)?
+                        .is_some_and(|page| page != base)
+                {
+                    EncodedDelta::PatchV2(&unchanged)
+                } else {
+                    delta
+                };
                 match delta {
                     EncodedDelta::Empty => {
                         if old_kind != 0 {
-                            write_empty_slot(&patch_file, block_no)?;
+                            write_empty_slot(patch_file, block_no)?;
                             self.mark_dirty_path(patch_path.clone());
                             if old_kind == 0b01 {
                                 self.inner
                                     .metrics
                                     .delta_punch_holes
                                     .fetch_add(1, Ordering::Relaxed);
-                                if let Err(err) = punch_full_hole(&full_file, block_no) {
+                                if let Err(err) = punch_full_hole(full_file, block_no) {
                                     self.inner
                                         .metrics
                                         .delta_punch_hole_failures
@@ -1870,9 +1883,9 @@ impl Overlay {
                     }
                     EncodedDelta::PatchV2(payload) | EncodedDelta::PatchLz4(payload) => {
                         if matches!(delta, EncodedDelta::PatchLz4(_)) {
-                            bitmap.write_lz4_slot(&patch_file, block_no, payload)?;
+                            bitmap.write_lz4_slot(patch_file, block_no, payload)?;
                         } else {
-                            write_patch_slot(&patch_file, block_no, payload)?;
+                            write_patch_slot(patch_file, block_no, payload)?;
                         }
                         self.mark_dirty_path(patch_path.clone());
                         if old_kind == 0b01 {
@@ -1880,7 +1893,7 @@ impl Overlay {
                                 .metrics
                                 .delta_punch_holes
                                 .fetch_add(1, Ordering::Relaxed);
-                            let punch_res = punch_full_hole(&full_file, block_no);
+                            let punch_res = punch_full_hole(full_file, block_no);
                             if let Err(err) = &punch_res {
                                 self.inner
                                     .metrics
@@ -1895,7 +1908,8 @@ impl Overlay {
                             }
                             // If punch succeeded, try to shrink tail if this was the highest block.
                             if punch_res.is_ok() {
-                                if let Err(err) = shrink_full_tail(&full_file, block_no) {
+                                let _tail = bitmap.open_writers.lock();
+                                if let Err(err) = shrink_full_tail(full_file, block_no) {
                                     warn!(
                                         path = %rel.display(),
                                         block = block_no,
@@ -1921,8 +1935,10 @@ impl Overlay {
                             .fetch_max(payload.len() as u64, Ordering::Relaxed);
                     }
                     EncodedDelta::Full => {
-                        write_full_page(&full_file, block_no, new_page)?;
-                        write_full_ref_slot(&patch_file, block_no)?;
+                        // Do not race a tail size check followed by ftruncate.
+                        let _tail = bitmap.open_writers.lock();
+                        write_full_page(full_file, block_no, new_page)?;
+                        write_full_ref_slot(patch_file, block_no)?;
                         self.mark_dirty_path(full_path.clone());
                         self.mark_dirty_path(patch_path.clone());
                         bitmap.set(block_no, 0b01);
@@ -1937,22 +1953,6 @@ impl Overlay {
             // Avoid treating datafile blocks as fully materialized diff entries.
             self.record_write(rel, absolute, chunk_len);
             written += chunk_len;
-        }
-
-        // A zero-filled extension can have no slots at all.
-        if let Some(marker) = marker {
-            if end > marker.len {
-                self.write_truncate_marker(rel, TruncateMarker { len: end, ..marker })?;
-            }
-        } else if new_relation {
-            let file = fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(self.inner.diff.join(rel))?;
-            if end > file.metadata()?.len() {
-                file.set_len(end)?;
-            }
         }
 
         Ok(())
@@ -2236,6 +2236,16 @@ impl Overlay {
         if let Some(parent) = diff_path.parent() {
             fs::create_dir_all(parent)?;
         }
+        if let Some(page) = partial.as_ref().filter(|_| self.native().is_some()) {
+            return self.truncate_native_partial(
+                rel,
+                TruncateMarker {
+                    len: size,
+                    base_end,
+                },
+                page,
+            );
+        }
         self.inner.open_files.forget_pair(&patch_path, &full_path);
         self.inner.delta_index.invalidate(&patch_path);
         self.invalidate_cache(rel);
@@ -2297,6 +2307,15 @@ impl Overlay {
     /// Move the datafile and delta artifacts. Locks stay with their paths so
     /// callers already waiting on either name still synchronize with new ones.
     pub fn rename_pg_datafile(&self, src: &Path, dst: &Path) -> Result<()> {
+        self.rename_relation(src, dst, || Ok(()))
+    }
+
+    pub(super) fn rename_relation(
+        &self,
+        src: &Path,
+        dst: &Path,
+        publish: impl FnOnce() -> io::Result<()>,
+    ) -> Result<()> {
         if src == dst {
             return Ok(());
         }
@@ -2335,6 +2354,9 @@ impl Overlay {
             fs::create_dir_all(parent)?;
         }
 
+        if self.native().is_some() {
+            return self.rename_native_base(src, dst, publish);
+        }
         // A diff-only source uses a zero dictionary. Preserve that boundary
         // when its new name would otherwise resolve to a backup relation.
         if !src_truncate_marker.try_exists()?
@@ -2349,6 +2371,7 @@ impl Overlay {
         self.invalidate_cache(dst);
         self.inner.open_files.forget_pair(&src_patch, &src_full);
         self.inner.open_files.forget_pair(&dst_patch, &dst_full);
+        publish()?;
         // Remove existing destination artifacts to allow regular-file overwrite.
         let _ = fs::remove_file(&dst_patch);
         let _ = fs::remove_file(&dst_full);
@@ -2480,33 +2503,7 @@ impl Overlay {
             return Ok([0u8; PAGE_SIZE]);
         }
 
-        for source in self.page_sources(rel)?.iter() {
-            let layer = &self.inner.layers[source.layer];
-            let path = &source.path;
-            if source.has_pagemap {
-                let map = fs::read(path.with_extension("pagemap"))?;
-                if map
-                    .get((block_idx / 8) as usize)
-                    .is_none_or(|byte| byte & (1 << (block_idx % 8)) == 0)
-                {
-                    continue;
-                }
-            }
-            let data = if layer.incremental {
-                self.read_pg_data_block(rel, path, layer.compression, block_idx)?
-            } else {
-                self.read_full_block(rel, path, layer.compression, block_idx)?
-            };
-            if let Some(data) = data {
-                return Ok(self.pad_block(&data));
-            }
-        }
-
-        if self.is_pg_datafile(rel) {
-            return Ok([0u8; PAGE_SIZE]);
-        }
-
-        Err(io::Error::from(io::ErrorKind::NotFound).into())
+        self.backup_source().page(rel, block_idx)
     }
 
     fn pad_block(&self, data: &[u8]) -> [u8; PAGE_SIZE] {
@@ -2565,7 +2562,7 @@ impl Overlay {
             return Ok(None);
         }
         let path = self.truncate_marker_path(rel);
-        let raw = match fs::read_to_string(&path) {
+        let raw = match probe(&path, |p| fs::read_to_string(p)) {
             Ok(raw) => raw,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 self.inner
@@ -2599,11 +2596,7 @@ impl Overlay {
 
     fn write_truncate_marker(&self, rel: &Path, marker: TruncateMarker) -> Result<()> {
         let path = self.truncate_marker_path(rel);
-        let value = if marker.base_end == 0 {
-            marker.len.to_string()
-        } else {
-            format!("{}:{}", marker.len, marker.base_end)
-        };
+        let value = marker.encode();
         // Concurrent stat calls must never observe a partially written marker.
         let temp = path.with_file_name(format!(".pbkfs-truncate-{}", uuid::Uuid::new_v4()));
         if let Err(err) = fs::write(&temp, value).and_then(|_| fs::rename(&temp, &path)) {
@@ -2635,7 +2628,11 @@ impl Overlay {
 
     pub fn top_layer_has_datafile(&self, relative: impl AsRef<Path>) -> bool {
         let rel = relative.as_ref();
-        self.is_pg_datafile(rel) && self.top_layer_datafile_meta(rel).is_some()
+        self.is_pg_datafile(rel)
+            && self.native().map_or_else(
+                || self.top_layer_datafile_meta(rel).is_some(),
+                |s| s.len(rel).is_some(),
+            )
     }
 
     fn top_layer_meta(&self, rel: &Path) -> Option<FileMeta> {
@@ -2952,6 +2949,9 @@ impl Overlay {
         let diff_path = self.inner.diff.join(rel);
         if diff_path.try_exists()? {
             return Ok(());
+        }
+        if let Some(source) = self.native() {
+            return self.copy_native(source, rel, &diff_path);
         }
         let Some((ref top_idx, ref top_path)) = self.first_layer(rel)? else {
             // If this looks like a main-fork relation file (datafile) but is
@@ -3530,7 +3530,9 @@ impl Overlay {
         };
         // Keep accepting bare relfilenodes and nested database paths.
         if let Some(root) = dir.next() {
-            if root == "pg_tblspc" {
+            if root == "pg_tblspc"
+                || (self.native().is_some() && root == crate::backup::pg_basebackup::SPACES)
+            {
                 let Some(version) = dir.nth(1) else {
                     return false;
                 };
@@ -3545,7 +3547,11 @@ impl Overlay {
         let stem = if let Some((left, right)) = fname.rsplit_once('.') {
             if right.is_empty()
                 || right.starts_with('0')
-                || right.len() > MAX_SEGMENT_DIGITS
+                || if self.native().is_some() {
+                    right.parse::<u32>().is_err()
+                } else {
+                    right.len() > MAX_SEGMENT_DIGITS
+                }
                 || !right.bytes().all(|c| c.is_ascii_digit())
             {
                 return false;
@@ -3722,8 +3728,12 @@ impl Overlay {
     fn first_layer(&self, rel: &Path) -> io::Result<Option<(usize, PathBuf)>> {
         for (idx, layer) in self.inner.layers.iter().enumerate() {
             let candidate = layer.root.join(rel);
-            if candidate.try_exists()? {
-                return Ok(Some((idx, candidate)));
+            match probe(&candidate, Path::try_exists) {
+                Ok(true) => return Ok(Some((idx, candidate))),
+                Ok(false) => (),
+                // A newer directory may shadow an older non-directory.
+                Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => break,
+                Err(e) => return Err(e),
             }
         }
         Ok(None)
@@ -3733,6 +3743,9 @@ impl Overlay {
         &self,
         rel: &Path,
     ) -> io::Result<Option<(PathBuf, Option<CompressionAlgorithm>, bool)>> {
+        if let Some(source) = self.native() {
+            return Ok(source.plain_path(rel).map(|path| (path, None, false)));
+        }
         Ok(self.first_layer(rel)?.map(|(idx, path)| {
             let layer = &self.inner.layers[idx];
             (path, layer.compression, layer.incremental)
@@ -3751,45 +3764,6 @@ impl Overlay {
             "waiting for copy-up to finish",
         ))
         .into())
-    }
-
-    // Do not hold the shared cache mutex during filesystem probes. Only
-    // publish a complete list: an NFS error must not hide a newer layer.
-    fn page_sources(&self, rel: &Path) -> Result<Arc<[PageSource]>> {
-        if let Some(sources) = self
-            .inner
-            .cache
-            .lock()
-            .unwrap()
-            .get(rel)
-            .and_then(|entry| entry.page_sources.clone())
-        {
-            return Ok(sources);
-        }
-        let mut sources = Vec::new();
-        for (idx, layer) in self.inner.layers.iter().enumerate() {
-            let path = layer.root.join(rel);
-            if path.try_exists()? {
-                let has_pagemap =
-                    layer.incremental && path.with_extension("pagemap").try_exists()?;
-                sources.push(PageSource {
-                    layer: idx,
-                    path,
-                    has_pagemap,
-                });
-            }
-        }
-        let sources: Arc<[PageSource]> = sources.into();
-        if !sources.is_empty() {
-            self.inner
-                .cache
-                .lock()
-                .unwrap()
-                .entry(rel.to_path_buf())
-                .or_default()
-                .page_sources = Some(sources.clone());
-        }
-        Ok(sources)
     }
 
     fn matching_layers(&self, rel: &Path) -> Vec<(usize, PathBuf)> {

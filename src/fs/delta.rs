@@ -650,12 +650,12 @@ pub fn write_full_page(file: &File, block_no: u64, page: &[u8]) -> Result<()> {
 ///
 /// Safe to call after converting FULL -> PATCH when we know the target block
 /// was stored as FULL. If the file length equals exactly the end of this block,
-/// we truncate back to the header size.
+/// remove only that page. The caller serializes this with other FULL writes.
 pub fn shrink_full_tail(file: &File, block_no: u64) -> io::Result<()> {
     let meta = file.metadata()?;
     let expected_end = FULL_HEADER_SIZE + (block_no + 1) * PAGE_SIZE as u64;
     if meta.len() == expected_end {
-        file.set_len(FULL_HEADER_SIZE)?;
+        file.set_len(full_offset(block_no))?;
     }
     Ok(())
 }
@@ -857,7 +857,7 @@ pub fn load_bitmap_from_patch(path: &Path) -> Result<BlockBitmap> {
         let n = (patch_bytes - offset).min(BATCH as u64) as usize;
         file.read_exact_at(&mut buf[..n], PATCH_SLOT_SIZE as u64 + offset)?;
         let start = offset / PATCH_SLOT_SIZE as u64;
-        for (i, slot) in buf[..n].chunks_exact(PATCH_SLOT_SIZE).enumerate() {
+        for (i, slot) in buf[..n].as_chunks::<PATCH_SLOT_SIZE>().0.iter().enumerate() {
             let block = start + i as u64;
             validate_lz4_header(slot, block)?;
             match slot[0] {
@@ -906,9 +906,9 @@ pub fn load_bitmap_from_patch(path: &Path) -> Result<BlockBitmap> {
             let n = (bytes - offset).min(BATCH as u64) as usize;
             full.read_exact_at(&mut buf[..n], FULL_HEADER_SIZE + offset)?;
             let start = offset / PAGE_SIZE as u64;
-            for (i, page) in buf[..n].chunks_exact(PAGE_SIZE).enumerate() {
+            for (i, page) in buf[..n].as_chunks::<PAGE_SIZE>().0.iter().enumerate() {
                 let blk = start + i as u64;
-                if bm.get(blk) != 0b01 && page != [0u8; PAGE_SIZE] {
+                if bm.get(blk) != 0b01 && *page != [0u8; PAGE_SIZE] {
                     return Err(Error::InvalidPatchFile {
                         reason: format!("full file has block {blk} without FULL_REF slot"),
                     }

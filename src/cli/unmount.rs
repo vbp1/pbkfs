@@ -10,7 +10,7 @@ use std::{
 
 use clap::Args;
 
-use crate::binding::paths_match;
+use crate::binding::{paths_match, Binding, DiffDir, LockMarker, LOCK_FILE};
 use crate::{Error, Result};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -152,6 +152,8 @@ fn unmount_with_timeout(
     force: bool,
     timeout: Option<Duration>,
 ) -> Result<()> {
+    // Check an explicit hint before even a forced detach of a broken endpoint.
+    let hint_marker = marker_for_target(mnt_path, diff_dir_hint)?;
     // Avoid pre-validating via `Path::exists/is_dir` because broken FUSE mountpoints may return
     // ENOTCONN ("Transport endpoint is not connected") on `stat(2)`. In that case, proceed to
     // best-effort unmount instead of failing fast.
@@ -168,7 +170,7 @@ fn unmount_with_timeout(
                     .contains("transport endpoint is not connected")
             {
                 system_unmount_with_force(mnt_path, force)?;
-                cleanup_lock_markers(diff_dir_hint);
+                remove_marker(hint_marker)?;
                 return Ok(());
             }
             if e.kind() == std::io::ErrorKind::NotFound {
@@ -179,14 +181,13 @@ fn unmount_with_timeout(
     }
 
     let pid_path = mnt_path.join(crate::cli::pid::DEFAULT_PID_FILE_REL);
-    let stat_path = mnt_path.join(crate::cli::pid::DEFAULT_STAT_FILE_REL);
     let record = match crate::cli::pid::read_pid_record(&pid_path) {
         Ok(record) => record,
         Err(err) => {
             // Broken mount endpoints may error with ENOTCONN ("Transport endpoint is not connected").
             if is_transport_endpoint_error(&err) {
                 system_unmount_with_force(mnt_path, force)?;
-                cleanup_lock_markers(diff_dir_hint);
+                remove_marker(hint_marker)?;
                 return Ok(());
             }
 
@@ -194,42 +195,30 @@ fn unmount_with_timeout(
             if let Some(io) = err.downcast_ref::<std::io::Error>() {
                 if io.kind() == std::io::ErrorKind::NotFound {
                     system_unmount_with_force(mnt_path, force)?;
-                    cleanup_lock_markers(diff_dir_hint);
+                    remove_marker(hint_marker)?;
                     return Ok(());
                 }
             }
 
             // Unknown failure reading pid file: fall back to system unmount.
             system_unmount_with_force(mnt_path, force)?;
-            cleanup_lock_markers(diff_dir_hint);
+            remove_marker(hint_marker)?;
             return Ok(());
         }
     };
 
-    let diff_dir = diff_dir_hint
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| record.diff_dir.clone());
-
+    let marker = if let Some(hint) = diff_dir_hint {
+        anyhow::ensure!(
+            paths_match(hint, &record.diff_dir),
+            "--diff-dir does not match the worker PID record"
+        );
+        hint_marker
+    } else {
+        marker_for_target(mnt_path, Some(&record.diff_dir))?
+    };
     let pid = record.pid;
     if crate::cli::pid::pid_matches_record(&record) {
-        // Best-effort safety: ensure binding owner matches PID before signalling.
-        if let Ok(diff_dir_obj) = crate::binding::DiffDir::new(&diff_dir) {
-            if let Ok(Some(binding)) = diff_dir_obj.load_binding() {
-                if binding.owner_pid != pid {
-                    return Err(Error::Cli(format!(
-                        "refusing to signal pid {pid}: PID file does not match binding owner"
-                    ))
-                    .into());
-                }
-                if !paths_match(mnt_path, binding.pbk_target_path.as_path()) {
-                    // Canonicalization differences are handled by mount reuse; be strict here.
-                    return Err(Error::Cli(
-                        "refusing to unmount: mount path does not match binding".into(),
-                    )
-                    .into());
-                }
-            }
-        }
+        crate::cli::pid::validate_binding(&record, mnt_path)?;
 
         // Graceful SIGTERM.
         if unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
@@ -268,12 +257,8 @@ fn unmount_with_timeout(
         system_unmount_with_force(mnt_path, force)?;
     }
 
-    // Cleanup lock/pid/stat files best-effort.
-    cleanup_lock_markers(Some(diff_dir.as_path()));
-    let _ = fs::remove_file(pid_path);
-    let _ = fs::remove_file(stat_path);
-
-    Ok(())
+    // The worker owns PID/stat in the diff. Never unlink paths exposed *after* unmount.
+    remove_marker(marker)
 }
 
 fn is_transport_endpoint_error(err: &anyhow::Error) -> bool {
@@ -287,10 +272,38 @@ fn is_transport_endpoint_error(err: &anyhow::Error) -> bool {
         .contains("transport endpoint is not connected")
 }
 
-fn cleanup_lock_markers(diff_dir: Option<&Path>) {
-    if let Some(diff_dir) = diff_dir {
-        let _ = fs::remove_file(diff_dir.join(crate::binding::LOCK_FILE));
+fn marker_for_target<'a>(
+    target: &Path,
+    diff: Option<&'a Path>,
+) -> Result<Option<(&'a Path, uuid::Uuid)>> {
+    let Some(diff) = diff else {
+        return Ok(None);
+    };
+    let Some(binding) = Binding::load(diff)? else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        paths_match(target, &binding.pbk_target_path),
+        "refusing to unmount: mount path does not match binding"
+    );
+    let path = diff.join(LOCK_FILE);
+    match fs::read(path) {
+        Ok(bytes) => {
+            let marker: LockMarker = serde_json::from_slice(&bytes)?;
+            Ok(Some((diff, marker.mount_id)))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
     }
+}
+
+fn remove_marker(marker: Option<(&Path, uuid::Uuid)>) -> Result<()> {
+    if let Some((path, id)) = marker {
+        if path.join(LOCK_FILE).try_exists()? {
+            DiffDir::new(path)?.lock()?.remove_marker(id)?;
+        }
+    }
+    Ok(())
 }
 
 fn system_unmount_with_force(mnt_path: &Path, force: bool) -> Result<()> {

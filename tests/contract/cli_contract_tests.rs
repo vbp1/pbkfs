@@ -329,6 +329,138 @@ fn unmount_rejects_invalid_wait_options() {
     }
 }
 
+fn cli_help(args: &[&str]) -> String {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_pbkfs"))
+        .args(args)
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{args:?}: {out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn help_examples_parse_as_cli_commands() {
+    let mut pages = vec![cli_help(&[]), cli_help(&["mount"])];
+    if cfg!(feature = "s3") {
+        pages.push(cli_help(&["pg-index"]));
+    }
+    for page in pages {
+        let mut examples = 0;
+        for line in page
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with("pbkfs "))
+        {
+            // The shell handles stdout redirection in the pg-index example.
+            let argv = line.split(" > ").next().unwrap().split_whitespace();
+            pbkfs::cli::clap_command()
+                .try_get_matches_from(argv)
+                .unwrap_or_else(|err| panic!("invalid example {line}: {err}"));
+            examples += 1;
+        }
+        assert!(examples > 0, "missing examples: {page}");
+    }
+}
+
+#[test]
+fn mount_help_describes_source_selection_and_reuse() {
+    let help = cli_help(&["mount"]);
+    for text in [
+        "--pg-basebackup <PATH>",
+        "--backup-root <PATH>",
+        "--pg-external <PATH>",
+        "pg_probackup only",
+        "--no-wal",
+        "--pg-basebackup /backups/I2 --backup-root /backups",
+        "--pg-basebackup /backups/FULL --pg-basebackup /backups/I1",
+        "pbkfs mount --wait -D /mnt/pgdata -d /data/pbk_diff",
+    ] {
+        assert!(help.contains(text), "missing {text:?}: {help}");
+    }
+}
+
+#[cfg(feature = "s3")]
+#[test]
+fn s3_cache_limit_is_explicit_checked_and_remote_only() {
+    for raw in [
+        "0MiB",
+        "-1MiB",
+        "1GB",
+        "1.5GiB",
+        "4",
+        "18446744073709551615GiB",
+    ] {
+        assert!(
+            pbkfs::cli::clap_command()
+                .try_get_matches_from(["pbkfs", "mount", "--s3-compressed-cache", raw])
+                .is_err(),
+            "{raw}"
+        );
+    }
+    for (raw, expected) in [("1MiB", 1u64 << 20), ("2GiB", 2u64 << 30)] {
+        let dir = tempdir().unwrap();
+        let diff = dir.path().join("diff");
+        let m = pbkfs::cli::clap_command()
+            .try_get_matches_from(["pbkfs", "mount", "--s3-compressed-cache", raw])
+            .unwrap();
+        assert_eq!(
+            m.subcommand_matches("mount")
+                .unwrap()
+                .get_one::<u64>("s3_compressed_cache"),
+            Some(&expected)
+        );
+        let e = mount_guarded(MountArgs {
+            mnt_path: Some(dir.path().into()),
+            diff_dir: Some(diff.clone()),
+            s3_compressed_cache: Some(expected),
+            pg_basebackup: vec!["/local".into()],
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(
+            e.to_string().contains("requires pg_basebackup on S3"),
+            "{e}"
+        );
+        assert!(!diff.exists());
+    }
+}
+
+#[test]
+fn help_matches_s3_build() {
+    let top = cli_help(&[]);
+    let mount = cli_help(&["mount"]);
+    assert_eq!(
+        mount.contains("--s3-compressed-cache <SIZE>"),
+        cfg!(feature = "s3")
+    );
+    assert!(top.contains("pg_probackup") && top.contains("pg_basebackup"));
+    if cfg!(feature = "s3") {
+        assert!(top.contains("pg-index"));
+        assert!(mount.contains("--pg-basebackup s3://"));
+        assert!(mount.contains("pbkfs-index.json is optional"));
+        assert!(mount.contains("only LIST and GET"));
+        let help = cli_help(&["pg-index"]);
+        for text in [
+            "stdout",
+            "pbkfs-index.json",
+            "backup_manifest",
+            "publish it last",
+            "pg-index /backups/FULL >",
+        ] {
+            assert!(help.contains(text), "missing {text:?}: {help}");
+        }
+    } else {
+        assert!(!top.contains("pg-index"));
+        assert!(!mount.contains("s3://"));
+        assert!(mount.contains("--features s3"));
+        assert!(pbkfs::cli::clap_command()
+            .find_subcommand("pg-index")
+            .is_none());
+    }
+}
+
 #[test]
 fn unmount_help_mentions_wait_options() -> pbkfs::Result<()> {
     let mut cmd = pbkfs::cli::clap_command();
@@ -372,11 +504,11 @@ fn stat_command_parses_and_flags_work() -> pbkfs::Result<()> {
 }
 
 #[test]
-fn mount_requires_target_and_store_paths() {
+fn mount_requires_diff_and_empty_target() {
     // Missing all required paths
     expect_error(
         &["pbkfs", "mount"],
-        Error::Cli("pbk_store is required".into()),
+        Error::Cli("diff_dir is required".into()),
     );
 
     // Non-empty target directory should fail fast
@@ -415,6 +547,11 @@ fn mount_errors_for_unknown_store_layout() {
 
     // No backups/ directory and no backups.json file.
     let err = mount_guarded(MountArgs {
+        pg_basebackup: vec![],
+        backup_root: None,
+        pg_external: vec![],
+        #[cfg(feature = "s3")]
+        s3_compressed_cache: None,
         pbk_store: Some(store.path().to_path_buf()),
         mnt_path: Some(target.path().to_path_buf()),
         diff_dir: Some(diff.path().to_path_buf()),
@@ -452,6 +589,11 @@ fn mount_sets_and_enforces_no_wal_binding_flag() {
 
     let _env = EnvGuard::new("PG_PROBACKUP_BIN", Some("/nonexistent/pg_probackup"));
     let first = mount_guarded(MountArgs {
+        pg_basebackup: vec![],
+        backup_root: None,
+        pg_external: vec![],
+        #[cfg(feature = "s3")]
+        s3_compressed_cache: None,
         pbk_store: Some(store.path().to_path_buf()),
         mnt_path: Some(target.path().to_path_buf()),
         diff_dir: Some(diff.path().to_path_buf()),
@@ -483,6 +625,11 @@ fn mount_sets_and_enforces_no_wal_binding_flag() {
     }
 
     let err = mount_guarded(MountArgs {
+        pg_basebackup: vec![],
+        backup_root: None,
+        pg_external: vec![],
+        #[cfg(feature = "s3")]
+        s3_compressed_cache: None,
         pbk_store: Some(store.path().to_path_buf()),
         mnt_path: Some(target.path().to_path_buf()),
         diff_dir: Some(diff.path().to_path_buf()),
@@ -559,6 +706,11 @@ JSON
         let _env = EnvGuard::new("PG_PROBACKUP_BIN", Some(script_path.to_str().unwrap()));
 
         let ctx = pbkfs::cli::mount::mount(MountArgs {
+            pg_basebackup: vec![],
+            backup_root: None,
+            pg_external: vec![],
+            #[cfg(feature = "s3")]
+            s3_compressed_cache: None,
             pbk_store: Some(store.path().to_path_buf()),
             mnt_path: Some(target.path().to_path_buf()),
             diff_dir: Some(diff.path().to_path_buf()),
@@ -641,6 +793,11 @@ JSON
     let _env = EnvGuard::new("PG_PROBACKUP_BIN", Some(script_path.to_str().unwrap()));
 
     let ctx = pbkfs::cli::mount::mount(MountArgs {
+        pg_basebackup: vec![],
+        backup_root: None,
+        pg_external: vec![],
+        #[cfg(feature = "s3")]
+        s3_compressed_cache: None,
         pbk_store: Some(store.path().to_path_buf()),
         mnt_path: Some(target.path().to_path_buf()),
         diff_dir: Some(diff.path().to_path_buf()),
@@ -798,6 +955,11 @@ fn mount_reuses_binding_with_diff_only_arguments() -> pbkfs::Result<()> {
         let _env = EnvGuard::new("PG_PROBACKUP_BIN", Some("/nonexistent/pg_probackup"));
 
         pbkfs::cli::mount::mount(MountArgs {
+            pg_basebackup: vec![],
+            backup_root: None,
+            pg_external: vec![],
+            #[cfg(feature = "s3")]
+            s3_compressed_cache: None,
             pbk_store: Some(store.path().to_path_buf()),
             mnt_path: Some(target.path().to_path_buf()),
             diff_dir: Some(diff.path().to_path_buf()),
@@ -821,8 +983,11 @@ fn mount_reuses_binding_with_diff_only_arguments() -> pbkfs::Result<()> {
     let persisted: serde_json::Value =
         serde_json::from_slice(&std::fs::read(diff_dir.binding_path())?)?;
     assert_eq!(persisted["diff_format_version"], 2);
-    assert_eq!("main", ctx.binding.instance_name);
-    assert_eq!("FULL1", ctx.chain.target_backup_id);
+    let pbkfs::binding::Binding::PgProbackup(record) = &ctx.binding else {
+        panic!()
+    };
+    assert_eq!("main", record.instance_name);
+    assert_eq!("FULL1", ctx.chain.as_ref().unwrap().target_backup_id);
 
     let contents = ctx
         .overlay
@@ -858,6 +1023,11 @@ fn mount_rejects_binding_mismatch_when_instance_differs() {
     binding.write_to_diff(&diff_dir).unwrap();
 
     let err = mount_guarded(MountArgs {
+        pg_basebackup: vec![],
+        backup_root: None,
+        pg_external: vec![],
+        #[cfg(feature = "s3")]
+        s3_compressed_cache: None,
         pbk_store: Some(store.path().to_path_buf()),
         mnt_path: Some(target.path().to_path_buf()),
         diff_dir: Some(diff.path().to_path_buf()),
@@ -903,6 +1073,11 @@ fn mount_rejects_binding_mismatch_when_backup_differs() {
     binding.write_to_diff(&diff_dir).unwrap();
 
     let err = mount_guarded(MountArgs {
+        pg_basebackup: vec![],
+        backup_root: None,
+        pg_external: vec![],
+        #[cfg(feature = "s3")]
+        s3_compressed_cache: None,
         pbk_store: Some(store.path().to_path_buf()),
         mnt_path: Some(target.path().to_path_buf()),
         diff_dir: Some(diff.path().to_path_buf()),
@@ -951,6 +1126,11 @@ fn mount_rejects_binding_mismatch_when_store_differs() {
     binding.write_to_diff(&diff_dir).unwrap();
 
     let err = mount_guarded(MountArgs {
+        pg_basebackup: vec![],
+        backup_root: None,
+        pg_external: vec![],
+        #[cfg(feature = "s3")]
+        s3_compressed_cache: None,
         pbk_store: Some(store_actual.path().to_path_buf()),
         mnt_path: Some(target.path().to_path_buf()),
         diff_dir: Some(diff.path().to_path_buf()),
@@ -1109,6 +1289,11 @@ fn mount_rejects_corrupt_chain_without_force() {
         let _env = EnvGuard::new("PG_PROBACKUP_BIN", Some("/nonexistent/pg_probackup"));
 
         pbkfs::cli::mount::mount(MountArgs {
+            pg_basebackup: vec![],
+            backup_root: None,
+            pg_external: vec![],
+            #[cfg(feature = "s3")]
+            s3_compressed_cache: None,
             pbk_store: Some(store.path().to_path_buf()),
             mnt_path: Some(target.path().to_path_buf()),
             diff_dir: Some(diff.path().to_path_buf()),
@@ -1150,6 +1335,11 @@ fn mount_allows_corrupt_chain_with_force() -> pbkfs::Result<()> {
         let _env = EnvGuard::new("PG_PROBACKUP_BIN", Some("/nonexistent/pg_probackup"));
 
         pbkfs::cli::mount::mount(MountArgs {
+            pg_basebackup: vec![],
+            backup_root: None,
+            pg_external: vec![],
+            #[cfg(feature = "s3")]
+            s3_compressed_cache: None,
             pbk_store: Some(store.path().to_path_buf()),
             mnt_path: Some(target.path().to_path_buf()),
             diff_dir: Some(diff.path().to_path_buf()),
@@ -1169,7 +1359,7 @@ fn mount_allows_corrupt_chain_with_force() -> pbkfs::Result<()> {
         })?
     };
 
-    assert_eq!("FULL1", ctx.chain.target_backup_id);
+    assert_eq!("FULL1", ctx.chain.as_ref().unwrap().target_backup_id);
 
     if let Some(handle) = ctx.fuse_handle {
         handle.unmount();
@@ -1197,7 +1387,7 @@ fn diff_format_rejected_before_side_effects_even_with_force() -> pbkfs::Result<(
     let binding_path = diff.path().join(pbkfs::binding::BINDING_FILE);
     let dirty = diff.path().join(pbkfs::fs::overlay::DIRTY_MARKER);
     fs::write(&dirty, b"preserve")?;
-    for version in [0, 3, 999] {
+    for version in [0, 3, 4, 999] {
         let mut record = serde_json::to_value(&binding)?;
         record["diff_format_version"] = version.into();
         let bytes = serde_json::to_vec(&record)?;
@@ -1234,5 +1424,467 @@ fn diff_format_rejected_before_side_effects_even_with_force() -> pbkfs::Result<(
         assert!(err.to_string().contains("unsupported diff format version"));
         assert_eq!(fs::read(&dirty)?, b"preserve");
     }
+    Ok(())
+}
+
+#[test]
+fn native_paths_parse_in_supplied_order_in_both_modes() -> pbkfs::Result<()> {
+    use pbkfs::cli::{parse_args, Command};
+    for mode in ["--console", "--wait"] {
+        let args = parse_args([
+            "pbkfs",
+            "mount",
+            "--pg-basebackup",
+            "/z",
+            "--pg-basebackup",
+            "/a",
+            "--pg-basebackup",
+            "/m",
+            "--pg-external",
+            "/extra/data",
+            "--pg-external",
+            "/extra/config",
+            "-D",
+            "/mnt",
+            "-d",
+            "/diff",
+            mode,
+        ])?;
+        let Command::Mount(m) = args.command else {
+            panic!()
+        };
+        assert_eq!(
+            m.pg_basebackup,
+            ["/z", "/a", "/m"].map(std::path::PathBuf::from)
+        );
+        assert_eq!(
+            m.pg_external,
+            ["/extra/data", "/extra/config"].map(std::path::PathBuf::from)
+        );
+        assert!(m.pbk_store.is_none() && m.instance.is_none() && m.backup_id.is_none());
+        assert_eq!(m.console, mode == "--console");
+    }
+    Ok(())
+}
+
+#[test]
+fn pg_external_requires_a_native_source_before_any_writes() -> pbkfs::Result<()> {
+    use std::{fs, process::Command};
+    let root = tempdir()?;
+    let target = root.path().join("mnt");
+    let store = root.path().join("store");
+    let diff = root.path().join("diff");
+    let log = root.path().join("log");
+    fs::create_dir(&target)?;
+    fs::create_dir(&store)?;
+    for mode in ["--console", "--wait"] {
+        for probackup in [false, true] {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_pbkfs"));
+            cmd.args(["mount", mode, "--force", "-D"])
+                .arg(&target)
+                .arg("-d")
+                .arg(&diff)
+                .arg("--log-file")
+                .arg(&log)
+                .arg("--pg-external")
+                .arg(root.path().join("config"));
+            if probackup {
+                cmd.arg("-B").arg(&store).args(["-I", "main", "-i", "FULL"]);
+            }
+            let out = cmd.output()?;
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !out.status.success() && err.contains("--pg-external"),
+                "{err}"
+            );
+            assert!(!diff.exists() && !log.exists());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn native_validation_precedes_worker_files_and_stale_recovery() -> pbkfs::Result<()> {
+    use pbkfs::binding::{Binding, NativeBinding, BINDING_FILE, LOCK_FILE};
+    use std::{fs, process::Command};
+    let root = tempdir()?;
+    let target = root.path().join("mnt");
+    let diff = root.path().join("diff");
+    let log = root.path().join("log");
+    let source = root.path().join("missing");
+    fs::create_dir(&target)?;
+    let invoke = |mode: &str, extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_pbkfs"))
+            .args(["mount", "-D"])
+            .arg(&target)
+            .arg("-d")
+            .arg(&diff)
+            .arg("--log-file")
+            .arg(&log)
+            .args([mode, "--force"])
+            .args(extra)
+            .output()
+    };
+    for mode in ["--console", "--wait"] {
+        for options in [
+            &["--backup-root", "/repo"][..],
+            &["--backup-root", "/repo", "-B", "/store"],
+            &[
+                "--backup-root",
+                "/repo",
+                "--pg-basebackup",
+                "a",
+                "--pg-basebackup",
+                "b",
+            ],
+            &[
+                "--backup-root",
+                "s3://bucket/repo",
+                "--pg-basebackup",
+                "/local",
+            ],
+        ] {
+            let out = invoke(mode, options)?;
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !out.status.success() && err.contains("--backup-root"),
+                "{err}"
+            );
+            assert!(!diff.exists() && !log.exists());
+        }
+        for extra in [
+            &["--no-wal"][..],
+            &["-B", "/store"],
+            &["-I", "main"],
+            &["-i", "FULL"],
+        ] {
+            let mut args = vec!["--pg-basebackup", source.to_str().unwrap()];
+            args.extend_from_slice(extra);
+            let out = invoke(mode, &args)?;
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !out.status.success() && err.contains("pg_basebackup"),
+                "{err}"
+            );
+            assert!(!diff.exists() && !log.exists());
+        }
+        let out = invoke(mode, &["--pg-basebackup", source.to_str().unwrap()])?;
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains(source.to_str().unwrap()));
+        assert!(!diff.exists() && !log.exists());
+    }
+    let native = NativeBinding::new(
+        std::slice::from_ref(&source),
+        &["a".repeat(64)],
+        &target,
+        0,
+        "host",
+    )?;
+    Binding::PgBasebackup(native).write_to_diff(&DiffDir::new(&diff)?)?;
+    let before = fs::read(diff.join(BINDING_FILE))?;
+    let dirty = diff.join(pbkfs::fs::overlay::DIRTY_MARKER);
+    fs::write(&dirty, "dirty")?;
+    fs::write(diff.join(LOCK_FILE), "stale")?;
+    for mode in ["--console", "--wait"] {
+        for (extra, expected) in [
+            (&[][..], source.to_str().unwrap()),
+            (&["--no-wal"], "--no-wal"),
+            (&["-B", "/store"], "--pbk-store"),
+        ] {
+            let out = invoke(mode, extra)?;
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success() && err.contains(expected), "{err}");
+            assert_eq!(fs::read(diff.join(BINDING_FILE))?, before);
+            assert_eq!(fs::read(diff.join(LOCK_FILE))?, b"stale");
+            assert_eq!(fs::read(&dirty)?, b"dirty");
+            assert_eq!(fs::read_dir(&diff)?.count(), 3);
+            assert!(!log.exists());
+        }
+    }
+    // Cleanup must not need access to the immutable source.
+    pbkfs::run(["pbkfs", "cleanup", "-d", diff.to_str().unwrap()])?;
+    assert_eq!(fs::read_dir(&diff)?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn incompatible_control_commands_leave_metadata_untouched() -> pbkfs::Result<()> {
+    use pbkfs::{
+        binding::{BINDING_FILE, LOCK_FILE},
+        cli::pid,
+    };
+    use std::{fs, process::Command};
+    let diff = tempdir()?;
+    let target = tempdir()?;
+    let binding = diff.path().join(BINDING_FILE);
+    let lock = diff.path().join(LOCK_FILE);
+    let stat = target.path().join(pid::DEFAULT_STAT_FILE_REL);
+    let bytes = br#"{"diff_format_version":999}"#;
+    fs::write(&binding, bytes)?;
+    fs::write(&lock, "keep")?;
+    // Use a non-running PID so a regression cannot signal the test process.
+    pid::prepare_pid_record(
+        &target.path().join(pid::DEFAULT_PID_FILE_REL),
+        diff.path(),
+        0,
+    )?;
+    fs::write(&stat, "snapshot")?;
+    for command in ["cleanup", "unmount", "stat"] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pbkfs"));
+        cmd.arg(command);
+        if command != "cleanup" {
+            cmd.arg("-D").arg(target.path());
+        }
+        if command != "stat" {
+            cmd.arg("-d").arg(diff.path()).arg("--force");
+        }
+        let out = cmd.output()?;
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && err.contains("unsupported diff format version 999"),
+            "{command}: {err}"
+        );
+        assert_eq!(fs::read(&binding)?, bytes);
+        assert_eq!(fs::read(&lock)?, b"keep");
+        assert_eq!(fs::read(&stat)?, b"snapshot");
+    }
+    Ok(())
+}
+
+#[test]
+fn rejects_output_aliases_before_creating_any_worker_file() -> pbkfs::Result<()> {
+    use std::{fs, os::unix::fs::symlink, process::Command};
+    let root = tempdir()?;
+    let store = root.path().join("store");
+    let alias = root.path().join("alias");
+    let target = root.path().join("mnt");
+    let diff = root.path().join("diff");
+    fs::create_dir(&store)?;
+    fs::create_dir(&target)?;
+    symlink(&store, &alias)?;
+    let witness = store.join("immutable");
+    fs::write(&witness, "keep")?;
+    let linked = root.path().join("hardlink");
+    fs::hard_link(&witness, &linked)?;
+    for (dir, flag, output) in [
+        (
+            alias.join("nested/diff"),
+            "--log-file",
+            root.path().join("log"),
+        ),
+        (target.join("diff"), "--log-file", root.path().join("log")),
+        (diff.clone(), "--log-file", alias.join("new/log")),
+        (diff.clone(), "--log-file", linked),
+        (diff.clone(), "--pid-file", "../../store/immutable".into()),
+        (
+            diff.clone(),
+            "--pid-file",
+            target.join("../store/immutable"),
+        ),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_pbkfs"))
+            .args(["mount", "-B"])
+            .arg(&store)
+            .args(["-I", "main", "-i", "FULL", "-D"])
+            .arg(&target)
+            .arg("-d")
+            .arg(&dir)
+            .arg(flag)
+            .arg(output)
+            .args(["--wait", "--force"])
+            .output()?;
+        assert!(!out.status.success(), "{flag} allowed");
+        assert!(!dir.exists());
+        assert!(!root.path().join("log").exists());
+        assert_eq!(fs::read(&witness)?, b"keep");
+        assert_eq!(fs::read_dir(&store)?.count(), 1);
+    }
+    fs::create_dir_all(diff.join("data"))?;
+    symlink(&store, diff.join("data/.pbkfs"))?;
+    let err = mount_guarded(MountArgs {
+        pbk_store: Some(store.clone()),
+        instance: Some("main".into()),
+        backup_id: Some("FULL".into()),
+        mnt_path: Some(target),
+        diff_dir: Some(diff),
+        ..Default::default()
+    })
+    .expect_err("worker directory points into a backup");
+    assert!(err.to_string().contains("worker path"), "{err}");
+    assert_eq!(fs::read_dir(&store)?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn mount_checks_nested_inodes_before_starting_either_worker() -> pbkfs::Result<()> {
+    use std::{fs, process::Command};
+    let root = tempdir()?;
+    let store = root.path().join("store");
+    let diff = root.path().join("diff");
+    let target = root.path().join("mnt");
+    let log = root.path().join("log");
+    fs::create_dir(&target)?;
+    fs::create_dir_all(store.join("base/5"))?;
+    fs::create_dir_all(diff.join("data/nested"))?;
+    let input = store.join("base/5/123");
+    fs::write(&input, "immutable")?;
+    fs::hard_link(&input, diff.join("data/nested/alias"))?;
+    for mode in ["--console", "--wait"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_pbkfs"))
+            .args(["mount", "-B"])
+            .arg(&store)
+            .args(["-I", "main", "-i", "FULL", "-D"])
+            .arg(&target)
+            .arg("-d")
+            .arg(&diff)
+            .arg("--log-file")
+            .arg(&log)
+            .args([mode, "--force", "--perf-unsafe"])
+            .output()?;
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && err.contains("overlap"), "{err}");
+        assert_eq!(fs::read(&input)?, b"immutable");
+        assert_eq!(fs::read_dir(&diff)?.count(), 1);
+        assert_eq!(fs::read_dir(diff.join("data"))?.count(), 1);
+        assert!(!log.exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn cleanup_does_not_create_a_missing_diff() -> pbkfs::Result<()> {
+    let root = tempdir()?;
+    let diff = root.path().join("missing/diff");
+    let err =
+        pbkfs::run(["pbkfs", "cleanup", "--force", "-d", diff.to_str().unwrap()]).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    assert!(!root.path().join("missing").try_exists()?);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Linux user and mount namespaces, unshare and mount"]
+fn bind_mount_aliases_are_rejected_before_writes_and_cleanup() -> pbkfs::Result<()> {
+    use pbkfs::binding::{NativeBinding, BINDING_FILE, LOCK_FILE};
+    use std::{fs, process::Command};
+    let root = tempdir()?;
+    let dir = root.path();
+    for path in [
+        "store/base/5",
+        "diff/data/.pbkfs",
+        "diff/data/custom",
+        "alias",
+        "mnt",
+    ] {
+        fs::create_dir_all(dir.join(path))?;
+    }
+    fs::write(dir.join("store/base/5/123"), "immutable")?;
+    fs::write(dir.join("log"), "original")?;
+    // The bind mount exists only in the child namespace, even on assertion failure.
+    let reject = |from: &str, to: &str, args: &[&str]| -> pbkfs::Result<()> {
+        let out = Command::new("unshare")
+            .current_dir(dir)
+            .args([
+                "--user",
+                "--map-root-user",
+                "--mount",
+                "--propagation",
+                "private",
+            ])
+            .args([
+                "sh",
+                "-ec",
+                r#"mount --bind "$1" "$2"; shift 2; exec "$@""#,
+                "sh",
+                from,
+                to,
+            ])
+            .arg(env!("CARGO_BIN_EXE_pbkfs"))
+            .args(args)
+            .output()?;
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && err.contains("overlap"),
+            "{from} -> {to}, {args:?}: {err}"
+        );
+        Ok(())
+    };
+    let mount = |from: &str, to: &str, mode: &str, diff: &str, pid: &str, log: &str| {
+        let mut args = vec![
+            "mount", mode, "--force", "-B", "store", "-I", "main", "-i", "FULL",
+        ];
+        args.extend([
+            "-D",
+            "mnt",
+            "-d",
+            diff,
+            "--pid-file",
+            pid,
+            "--log-file",
+            log,
+        ]);
+        reject(from, to, &args)
+    };
+    for (from, to, diff, pid) in [
+        ("store", "alias", "alias", "pid"),
+        ("store/base/5", "alias", "alias/new/diff", "pid"),
+        ("diff/data/custom", "store", "diff", "pid"),
+        ("diff/data/custom", "mnt", "diff", "pid"),
+        ("mnt", "alias", "alias/subdir", "pid"),
+        ("store/base/5", "diff/data/custom", "diff", "custom/pid"),
+        ("store/base/5", "diff/data/.pbkfs", "diff", "pid"),
+        (
+            "diff/data/.pbkfs",
+            "diff/data/custom",
+            "diff",
+            "custom/stat",
+        ),
+    ] {
+        for mode in ["--console", "--wait"] {
+            mount(from, to, mode, diff, pid, "log")?;
+        }
+    }
+    for (from, to, log) in [
+        ("store/base/5", "alias", "alias/new/log"),
+        ("store/base/5/123", "log", "log"),
+        ("diff", "alias", "alias/.pbkfs-binding.json"),
+        ("diff", "alias", "alias/.pbkfs-lock"),
+        ("diff", "alias", "alias/.pbkfs-dirty"),
+        ("diff", "alias", "alias/data/.pbkfs/worker.pid"),
+        ("diff", "alias", "alias/data/.pbkfs/stat"),
+    ] {
+        mount(from, to, "--wait", "diff", ".pbkfs/worker.pid", log)?;
+    }
+    assert_eq!(fs::read(dir.join("log"))?, b"original");
+    assert_eq!(fs::read_dir(dir.join("diff"))?.count(), 1);
+    assert_eq!(fs::read_dir(dir.join("diff/data/.pbkfs"))?.count(), 0);
+    assert_eq!(fs::read_dir(dir.join("diff/data/custom"))?.count(), 0);
+
+    let binding = NativeBinding::new(
+        &[dir.join("store")],
+        &["a".repeat(64)],
+        &dir.join("mnt"),
+        0,
+        "host",
+    )?;
+    let bytes = serde_json::to_vec(&binding)?;
+    let diff = dir.join("diff");
+    fs::write(diff.join(BINDING_FILE), &bytes)?;
+    fs::write(diff.join(LOCK_FILE), "stale")?;
+    for (from, to) in [
+        ("diff", "store"),
+        ("diff/data", "store"),
+        ("diff", "store/base/5"),
+        ("store/base/5", "diff/data/custom"),
+    ] {
+        reject(from, to, &["cleanup", "--force", "-d", "diff"])?;
+        assert_eq!(fs::read(diff.join(BINDING_FILE))?, bytes);
+        assert_eq!(fs::read(diff.join(LOCK_FILE))?, b"stale");
+    }
+    assert_eq!(fs::read(dir.join("store/base/5/123"))?, b"immutable");
+    assert_eq!(fs::read_dir(dir.join("store/base/5"))?.count(), 1);
     Ok(())
 }
