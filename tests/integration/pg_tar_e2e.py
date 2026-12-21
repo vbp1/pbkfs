@@ -1,7 +1,11 @@
 """Standalone Linux E2E: PostgreSQL 17–19 tar backups vs. a writable pbkfs mount."""
 
+import argparse
 import ctypes
+from ctypes import POINTER, byref, c_char_p, c_size_t, c_uint, c_void_p
+import gzip
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -93,10 +97,96 @@ def snapshot():
     return entries
 
 
+def bind(fn, result, *args):
+    fn.restype = result
+    fn.argtypes = args
+    return fn
+
+
+def decoder_check(archive, is_error, error_name):
+    bind(is_error, c_uint, c_size_t)
+    bind(error_name, c_char_p, c_size_t)
+
+    def check(code):
+        if is_error(code):
+            raise RuntimeError(f'{archive}: {error_name(code).decode()}')
+        return code
+
+    return check
+
+
+def decode_lz4(archive, src, dst, out):
+    check = decoder_check(archive, lib.LZ4F_isError, lib.LZ4F_getErrorName)
+    create = bind(lib.LZ4F_createDecompressionContext, c_size_t, POINTER(c_void_p), c_uint)
+    free = bind(lib.LZ4F_freeDecompressionContext, c_size_t, c_void_p)
+    decode = bind(lib.LZ4F_decompress, c_size_t, c_void_p, c_void_p, POINTER(c_size_t),
+                  c_void_p, POINTER(c_size_t), c_void_p)
+    ctx = c_void_p()
+    check(create(byref(ctx), 100))  # LZ4F_VERSION
+    try:
+        pos = 0
+        while True:
+            consumed, produced = c_size_t(len(src) - pos), c_size_t(len(dst))
+            remaining = check(decode(ctx, dst, byref(produced), byref(src, pos), byref(consumed), None))
+            pos += consumed.value
+            out.write(dst[:produced.value])
+            if not remaining:
+                require(pos == len(src), f'trailing data in {archive}')
+                break
+            require(consumed.value or produced.value, f'truncated LZ4 frame in {archive}')
+    finally:
+        status = free(ctx)
+    require(status == 0, f'incomplete LZ4 frame in {archive}: {status}')
+
+
+class ZstdBuffer(ctypes.Structure):
+    # ZSTD_inBuffer and ZSTD_outBuffer share the same layout.
+    _fields_ = [('data', c_void_p), ('size', c_size_t), ('pos', c_size_t)]
+
+
+def decode_zstd(archive, src, dst, out):
+    check = decoder_check(archive, lib.ZSTD_isError, lib.ZSTD_getErrorName)
+    create = bind(lib.ZSTD_createDStream, c_void_p)
+    init = bind(lib.ZSTD_initDStream, c_size_t, c_void_p)
+    free = bind(lib.ZSTD_freeDStream, c_size_t, c_void_p)
+    decode = bind(lib.ZSTD_decompressStream, c_size_t, c_void_p, POINTER(ZstdBuffer), POINTER(ZstdBuffer))
+    ctx = create()
+    require(ctx, 'ZSTD_createDStream failed')
+    try:
+        check(init(ctx))
+        source = ZstdBuffer(ctypes.addressof(src), len(src), 0)
+        while True:
+            pos = source.pos
+            target = ZstdBuffer(ctypes.addressof(dst), len(dst), 0)
+            remaining = check(decode(ctx, byref(target), byref(source)))
+            out.write(dst[:target.pos])
+            if not remaining:
+                require(source.pos == source.size, f'trailing data in {archive}')
+                break
+            require(source.pos > pos or target.pos, f'truncated zstd frame in {archive}')
+    finally:
+        status = free(ctx)
+    check(status)
+
+
+def tar_input(archive):
+    if archive.suffix == '.tar':
+        return archive.open('rb')
+    # Read through the codec trailer even if tar ends earlier. WAL can span gzip members.
+    data = archive.read_bytes()
+    if archive.suffix == '.gz':
+        return io.BytesIO(gzip.decompress(data))
+    out = io.BytesIO()
+    decode = {'.lz4': decode_lz4, '.zst': decode_zstd}[archive.suffix]
+    decode(archive, ctypes.create_string_buffer(data, len(data)), ctypes.create_string_buffer(1 << 20), out)
+    out.seek(0)
+    return out
+
+
 def extract(archive, dest):
     # Only materialize directories and new regular files. No links, ownership or modes from tar.
     dest.mkdir(exist_ok=True)
-    with tarfile.open(archive, 'r:') as tar:
+    with tar_input(archive) as raw, tarfile.open(fileobj=raw, mode='r:') as tar:
         for member in tar:
             rel = Path(member.name)
             require(rel.parts and not rel.is_absolute() and '..' not in rel.parts,
@@ -116,12 +206,16 @@ def unpack(layer, oid, major, stream):
     if major >= 18:
         # PG18's pg_waldump cannot read tar. Verify WAL on the unpacked copy below.
         run('pg_verifybackup', '-Ft', *(['-n'] if major == 18 else []), layer)
-    extract(layer / 'base.tar', data)
-    wal = layer / 'pg_wal.tar'
-    require(wal.exists() == stream, f'unexpected WAL layout in {layer}')
+    base = layer / f'base.tar{suffix}'
+    tablespace = layer / f'{oid}.tar{suffix}'
+    # pg_basebackup only compresses separately streamed WAL with gzip.
+    wal = layer / ('pg_wal.tar.gz' if codec == 'gzip' else 'pg_wal.tar')
+    expected = {base, tablespace, layer / MANIFEST} | ({wal} if stream else set())
+    require(set(layer.iterdir()) == expected, f'unexpected archive layout in {layer}: expected {expected}')
+    extract(base, data)
     if stream:
         extract(wal, data / 'pg_wal')
-    extract(layer / f'{oid}.tar', space)
+    extract(tablespace, space)
     # Never restore to the location in tablespace_map. Keep the map intact for its checksum.
     require((data / MAP).read_text() == f'{oid} {root}/space\n', f'unexpected {layer}/{MAP}')
     (data / 'pg_tblspc' / oid).symlink_to(space)
@@ -153,17 +247,22 @@ def mount_cmd(inc=None):
     return [pbkfs, 'mount', *chain, '-d', diff, '-D', mnt, '--wait']
 
 
-def reject_bad_header(inc):
+def reject_bad_archive(inc):
     bad = root / 'bad'
     shutil.copytree(inc, bad)
-    with (bad / 'base.tar').open('r+b') as archive:
-        archive.seek(148)  # First header's checksum field; leave every payload intact.
-        archive.write(b'0000000\0')
+    with (bad / f'base.tar{suffix}').open('r+b') as archive:
+        if codec:
+            archive.truncate(archive.seek(0, os.SEEK_END) - 1)
+            expected = 'read tar index'
+        else:
+            archive.seek(148)  # First header's checksum field; leave every payload intact.
+            archive.write(b'0000000\0')
+            expected = 'tar checksum'
     before = diff.stat().st_ctime_ns
     result = sp.run(mount_cmd(bad), stderr=sp.PIPE, text=True, timeout=45)
     print(result.stderr, end='')
-    require(result.returncode == 1 and 'pbkfs error:' in result.stderr and 'tar checksum' in result.stderr,
-            f'expected tar checksum rejection, exit {result.returncode}')
+    require(result.returncode == 1 and 'pbkfs error:' in result.stderr and expected in result.stderr,
+            f'expected {expected} rejection, exit {result.returncode}')
     deadline = monotonic() + 5
     for pid in children():
         while not os.waitpid(pid, os.WNOHANG)[0]:
@@ -256,7 +355,8 @@ def main():
         SELECT pg_relation_filepath('sample');
     """))
     require(relation.parts[0] == 'pg_tblspc' and relation.parts[1].isdigit(), relation)
-    base = ['pg_basebackup', '-Ft', '-c', 'fast', '-D']
+    compression = ['-Z', codec] if codec else []
+    base = ['pg_basebackup', '-Ft', *compression, '-c', 'fast', '-D']
     run(*base, full, '-Xs')
     sql('UPDATE sample SET i=0 WHERE i=3; CHECKPOINT;')
     # Both I1 backups depend directly on FULL. Only the last layer supplies recovery WAL.
@@ -267,9 +367,9 @@ def main():
     stop(pg)
     before = snapshot()
     plain_full = unpack(full, relation.parts[1], major, stream=True)
-    reject_bad_header(fetch)
+    reject_bad_archive(fetch)
     for inc, mode in cases:
-        print(f'PostgreSQL {major}: FULL + I1 {mode}', flush=True)
+        print(f'PostgreSQL {major}: FULL + I1 {mode}', *compression, flush=True)
         exercise(inc, plain_full, relation, major, stream=mode == '-Xs')
         require(snapshot() == before, f'input files or SHA-256 changed after {mode}')
 
@@ -278,6 +378,13 @@ def interrupted(sig, frame):
     raise InterruptedError(f'received signal {sig}')
 
 
+suffixes = {'gzip': '.gz', 'lz4': '.lz4', 'zstd': '.zst'}
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('codec', nargs='?', choices=suffixes, help='pg_basebackup -Z compression')
+codec = parser.parse_args().codec
+suffix = suffixes[codec] if codec else ''
+if codec in ('lz4', 'zstd'):
+    lib = ctypes.CDLL(f'lib{codec}.so.1')
 pbkfs = Path(os.environ['PBKFS_BIN'])
 fusermount = shutil.which('fusermount3') or shutil.which('fusermount')
 require(os.geteuid() and fusermount and os.access('/dev/fuse', os.R_OK | os.W_OK),

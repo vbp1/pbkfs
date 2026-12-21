@@ -1,6 +1,10 @@
 //! A PostgreSQL tar directory. Inventory paths use the manifest spelling;
 //! reads use the same projected names as plain layers with tablespaces.
 use super::*;
+use super::{
+    codecs::Codec,
+    compressed::{Cache, Stream},
+};
 use fuser::FileType;
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
@@ -15,8 +19,28 @@ pub(crate) struct ArchiveAttr {
 }
 
 #[derive(Debug)]
+enum Backing {
+    Direct(Arc<File>),
+    Compressed(Stream),
+}
+
+const FORMATS: [(&str, Option<Codec>); 4] = [
+    (".tar", None),
+    (".tar.gz", Some(Codec::Gzip)),
+    (".tar.lz4", Some(Codec::Lz4)),
+    (".tar.zst", Some(Codec::Zstd)),
+];
+
+fn format(name: &str) -> Result<(&str, Option<Codec>)> {
+    FORMATS
+        .iter()
+        .find_map(|(ext, codec)| name.strip_suffix(ext).map(|stem| (stem, *codec)))
+        .with_context(|| format!("unexpected archive {name}"))
+}
+
+#[derive(Debug)]
 pub(super) struct Member {
-    archive: Arc<File>,
+    archive: Arc<Backing>,
     offset: u64,
     size: u64,
 }
@@ -41,7 +65,12 @@ impl Input<'_> {
                 if offset > member.size || data.len() as u64 > member.size - offset {
                     return Err(io::ErrorKind::UnexpectedEof.into());
                 }
-                member.archive.read_exact_at(data, member.offset + offset)
+                match &*member.archive {
+                    Backing::Direct(file) => file.read_exact_at(data, member.offset + offset),
+                    Backing::Compressed(stream) => {
+                        stream.read_exact_at(data, member.offset + offset)
+                    }
+                }
             }
         }
     }
@@ -108,11 +137,21 @@ fn map_oids(bytes: &[u8]) -> Result<HashSet<u32>> {
 }
 
 impl Archive {
+    pub fn present(root: &Path) -> io::Result<bool> {
+        for (ext, _) in FORMATS {
+            if root.join(format!("base{ext}")).try_exists()? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub fn scan(
         root: &Path,
         files: &mut HashMap<PathBuf, u64>,
         dirs: &mut HashSet<PathBuf>,
         links: &mut Links,
+        cache: &Cache,
     ) -> Result<Self> {
         let mut archive = Self::default();
         archive.digest.update(b"pbkfs:pg_basebackup:tar\0");
@@ -129,10 +168,11 @@ impl Archive {
             );
             names.insert(name);
         }
-        ensure!(
-            names.remove(MANIFEST) && names.remove("base.tar"),
-            "expected backup_manifest and base.tar"
-        );
+        ensure!(names.remove(MANIFEST), "expected backup_manifest");
+        let base = FORMATS
+            .iter()
+            .find_map(|(ext, _)| names.take(&format!("base{ext}")))
+            .context("expected base.tar archive")?;
         let manifest = regular(&root.join(MANIFEST))?;
         files.insert(MANIFEST.into(), manifest.metadata()?.len());
         let dir_attr = ArchiveAttr {
@@ -143,23 +183,26 @@ impl Archive {
         dirs.insert(PathBuf::new());
         archive.attrs.insert(PathBuf::new(), dir_attr);
         let mut spaces = HashSet::new();
-        for name in std::iter::once(String::from("base.tar")).chain(names) {
+        let mut stems = HashSet::new();
+        for name in std::iter::once(base).chain(names) {
+            let (stem, codec) = format(&name)?;
+            ensure!(
+                stems.insert(stem.to_owned()),
+                "duplicate tar archive {stem}"
+            );
             let path = root.join(&name);
             let archive_file = Arc::new(regular(&path)?);
             let len = archive_file.metadata()?.len();
-            let prefix = match name.as_str() {
-                "base.tar" => PathBuf::new(),
-                "pg_wal.tar" => {
+            let prefix = match stem {
+                "base" => PathBuf::new(),
+                "pg_wal" => {
                     ensure!(
                         !files.keys().any(|p| p.starts_with("pg_wal")),
                         "WAL present in both base.tar and pg_wal.tar"
                     );
                     PathBuf::from("pg_wal")
                 }
-                _ => {
-                    let id = name
-                        .strip_suffix(".tar")
-                        .with_context(|| format!("unexpected archive {name}"))?;
+                id => {
                     let oid = id.parse::<u32>()?;
                     ensure!(
                         oid != 0 && id == oid.to_string() && spaces.insert(oid),
@@ -185,14 +228,21 @@ impl Archive {
             };
             archive.digest.update(Sha256::digest(name.as_bytes()));
             archive.digest.update(len.to_le_bytes());
-            let members = tar::scan(
-                |offset, buf| {
-                    archive_file.read_exact_at(buf, offset)?;
-                    archive.digest.update(buf);
-                    Ok(())
-                },
-                Some(len),
-            )
+            let archive_file = Arc::new(match codec {
+                Some(codec) => Backing::Compressed(Stream::new(archive_file, codec, cache)),
+                None => Backing::Direct(archive_file),
+            });
+            let members = match &*archive_file {
+                Backing::Compressed(stream) => stream.scan(&mut archive.digest),
+                Backing::Direct(archive_file) => tar::scan(
+                    |offset, buf| {
+                        archive_file.read_exact_at(buf, offset)?;
+                        archive.digest.update(buf);
+                        Ok(())
+                    },
+                    Some(len),
+                ),
+            }
             .with_context(|| format!("read tar index {path:?}"))?;
             for m in members {
                 let rel = prefix.join(&m.path);

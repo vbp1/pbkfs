@@ -4,6 +4,8 @@
 
 use crate::fs::crc32c;
 mod archive;
+mod codecs;
+mod compressed;
 mod tar;
 pub(crate) use archive::ArchiveAttr;
 use archive::{Archive, Input};
@@ -74,6 +76,7 @@ impl Chain {
         };
         let mut layers = Vec::new();
         let mut previous = None;
+        let cache = compressed::Cache::default();
         for (i, path) in roots.iter().enumerate() {
             let root = canonical_root(path)
                 .with_context(|| format!("invalid pg_basebackup root {}", path.display()))?;
@@ -83,7 +86,7 @@ impl Chain {
                 root.display()
             );
             let (inventory, layer, links, archive) =
-                Inventory::load(&root, previous, i + 1 == roots.len(), &targets)
+                Inventory::load(&root, previous, i + 1 == roots.len(), &targets, &cache)
                     .with_context(|| format!("invalid pg_basebackup layer {}", root.display()))?;
             previous = Some((layer.cluster, layer.wal));
             chain.roots.push(root);
@@ -235,12 +238,15 @@ impl Inventory {
         previous: Option<(Cluster, WalRange)>,
         last: bool,
         allowed: &HashSet<PathBuf>,
+        cache: &compressed::Cache,
     ) -> Result<(Self, Layer, Links, Option<Archive>)> {
         let mut files = HashMap::new();
         let mut dirs = HashSet::new();
         let mut links = Links::default();
-        let archive = if root.join("base.tar").try_exists()? {
-            Some(Archive::scan(root, &mut files, &mut dirs, &mut links)?)
+        let archive = if Archive::present(root)? {
+            Some(Archive::scan(
+                root, &mut files, &mut dirs, &mut links, cache,
+            )?)
         } else {
             links = Links::scan(root, allowed, &mut files, &mut dirs)?;
             None

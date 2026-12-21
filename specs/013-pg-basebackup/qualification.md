@@ -102,3 +102,10 @@ reference, including tablespace content. The generated manifest and consumed
 tablespace map are not PGDATA files. Both servers completed WAL recovery.
 SQL, writes, restart, remount, cleanup, unchanged source hashes and rejection
 of a corrupt header before modifying the diff passed for each major version.
+
+Repeat the command with `gzip`, `lz4` or `zstd` as its final argument. The
+reference extractor needs Python gzip and the system `liblz4.so.1` and
+`libzstd.so.1` libraries. All twelve major/format combinations passed both
+WAL layouts, including rejection of a compressed archive shortened by one
+byte before changing the diff. Unit tests also exercised cache eviction,
+backward reads and truncated frames. Static review found no P0/P1 issues.

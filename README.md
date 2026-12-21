@@ -60,8 +60,8 @@ Use local, immutable, trusted `pg_basebackup` directories on Linux x86-64:
 a FULL, then its direct incremental descendants in order. Use the same
 cluster, checksum setting, 8 KiB pages, 1 GiB relation segments and
 16 MiB WAL segments. Keep the manifest in each directory and all required WAL
-in the last one. Use plain or uncompressed tar directories. Compressed backups
-and remote storage are outside this scope.
+in the last one. Use plain or tar directories, including PostgreSQL gzip, LZ4
+and Zstandard compression.
 Use one PostgreSQL major version throughout the chain, including the server
 used to start the mount. No `pg_probackup` is needed.
 
@@ -105,6 +105,14 @@ Fetched WAL lives in `base.tar`. Use the original PostgreSQL archives, not
 repacked tar files. PBKFS indexes headers and reads file ranges in place. It
 uses tablespace OIDs, never the original locations in `tablespace_map`.
 Use a fresh diff if you change the packaging of a layer.
+
+For compressed tar files keep the original `.tar.gz`, `.tar.lz4` or `.tar.zst`
+suffix. The WAL archive can use different compression or none. Each mount
+streams through every compressed archive to index it and validate its end.
+PBKFS does not unpack files on disk. It caches up to 64 MiB of decompressed
+blocks in memory across the chain, in addition to the index and decoder
+buffers. A miss may replay a stream from the beginning. Prefer plain or
+uncompressed tar for large random-access workloads.
 
 For PostgreSQL 17, verify a separately unpacked reference with the matching
 `pg_verifybackup`. PostgreSQL 18 can check the tar files with `-Ft -n` but

@@ -77,7 +77,7 @@ both arrays on every remount. The required legacy fields are absent so that
 pg_probackup-only readers cannot mistake v3 for a legacy binding. There is no
 upgrade or downgrade between source types.
 
-**Native tar inputs.** A layer containing `base.tar` is a PostgreSQL tar
+**Native tar inputs.** A layer containing `base.tar` (optionally suffixed by `.gz`, `.lz4` or `.zst`) is a PostgreSQL tar
 set. The reader indexes header offsets, checksums and lengths, validates
 manifest paths before projecting names, and serves bounded positional reads.
 The tar-specific fingerprint includes archive names, sizes, headers and the
@@ -85,6 +85,14 @@ tablespace map. The map is consumed before recovery; its absolute locations
 are never opened. All member data stays under the recorded root, so tar alone
 uses v3. Existing plain fingerprints and delta formats are unchanged. Older
 readers cannot validate a tar layer as plain; cleanup still protects its root.
+
+Compressed tar offsets refer to the decoded stream. The initial scan checks
+both tar terminators, exact decoded length and codec termination. Accept
+multiple gzip members (streamed WAL), one LZ4 frame or one Zstandard frame.
+A chain shares one forward decoder and a FIFO of 256 × 256 KiB buffers keyed
+by archive ID and decoded page number. A miss behind the cursor or in another
+archive reopens a decoder at byte zero using positional reads. Only complete
+reads or clean EOF enter the cache. Neither the cache nor the index persists.
 
 **External inputs (directory version 4).** Before writing worker data, publish
 v4 for a new diff when at least one layer has an external target. In addition
