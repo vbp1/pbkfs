@@ -1,9 +1,9 @@
 # pbkfs architecture
 
-pbkfs is a Rust FUSE filesystem that exposes a `pg_probackup` or PostgreSQL 17–19 plain backup chain as a PostgreSQL-ready data directory. The original backup store stays immutable; all modifications are redirected into a writable *diff* directory via a copy-on-write overlay.
+pbkfs is a Rust FUSE filesystem that exposes a `pg_probackup` or PostgreSQL 17–19 plain or tar backup chain as a PostgreSQL-ready data directory. The original backup store stays immutable; all modifications are redirected into a writable *diff* directory via a copy-on-write overlay.
 
 ## Goals
-- Mount `pg_probackup` and plain `pg_basebackup` FULL + incremental chains as a readable PostgreSQL data directory.
+- Mount `pg_probackup` and `pg_basebackup` (plain or tar) FULL + incremental chains as a readable PostgreSQL data directory.
 - Keep the backup store (`pbk_store`) immutable; write all changes into `pbk_diff`.
 - Provide deterministic ownership/binding so one `pbk_diff` is used by at most one live mount.
 - Support background daemon mode for “mount-and-return” workflows with stable control endpoints.
@@ -76,6 +76,15 @@ and `identity` holds one SHA256 hex string per root in the same order. Check
 both arrays on every remount. The required legacy fields are absent so that
 pg_probackup-only readers cannot mistake v3 for a legacy binding. There is no
 upgrade or downgrade between source types.
+
+**Native tar inputs.** A layer containing `base.tar` is a PostgreSQL tar
+set. The reader indexes header offsets, checksums and lengths, validates
+manifest paths before projecting names, and serves bounded positional reads.
+The tar-specific fingerprint includes archive names, sizes, headers and the
+tablespace map. The map is consumed before recovery; its absolute locations
+are never opened. All member data stays under the recorded root, so tar alone
+uses v3. Existing plain fingerprints and delta formats are unchanged. Older
+readers cannot validate a tar layer as plain; cleanup still protects its root.
 
 **External inputs (directory version 4).** Before writing worker data, publish
 v4 for a new diff when at least one layer has an external target. In addition
@@ -154,7 +163,7 @@ does not prove they can read every file. See the
 ### Native PostgreSQL 17–19 source
 
 `src/backup/pg_basebackup/` is the native reader. Before creating worker files,
-`Chain::load` inventories each plain directory and checks the manifest v2
+`Chain::load` inventories each plain or tar directory and checks the manifest v2
 checksum, `PG_VERSION`, `backup_label`, `global/pg_control` CRC and geometry,
 cluster identity, immediate parent start LSN and non-overlapping WAL ranges.
 `PG_VERSION` selects the x86-64 control layout, catalog version, CRC offset,

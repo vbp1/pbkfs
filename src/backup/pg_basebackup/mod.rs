@@ -1,8 +1,12 @@
-//! PostgreSQL 17–19 plain backups, ordered FULL first. Inputs must be immutable
+//! PostgreSQL 17–19 plain and tar backups, ordered FULL first. Inputs must be immutable
 //! and independently verified with pg_verifybackup: loading checks structure
 //! and recovery metadata, not relation contents or WAL records.
 
 use crate::fs::crc32c;
+mod archive;
+mod tar;
+pub(crate) use archive::ArchiveAttr;
+use archive::{Archive, Input};
 mod links;
 mod manifest;
 use links::Links;
@@ -13,7 +17,7 @@ pub use source::Source;
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -36,6 +40,7 @@ pub struct Chain {
     identity: Vec<String>,
     inventories: Vec<Inventory>,
     paths: Vec<Links>,
+    archives: Vec<Option<Archive>>,
     external: Vec<PathBuf>,
 }
 
@@ -64,6 +69,7 @@ impl Chain {
             identity: Vec::new(),
             inventories: Vec::new(),
             paths: Vec::new(),
+            archives: Vec::new(),
             external: Vec::new(),
         };
         let mut layers = Vec::new();
@@ -76,13 +82,14 @@ impl Chain {
                 "duplicate backup root {}",
                 root.display()
             );
-            let (inventory, layer, links) =
+            let (inventory, layer, links, archive) =
                 Inventory::load(&root, previous, i + 1 == roots.len(), &targets)
                     .with_context(|| format!("invalid pg_basebackup layer {}", root.display()))?;
             previous = Some((layer.cluster, layer.wal));
             chain.roots.push(root);
             chain.external.extend(links.external().cloned());
             chain.paths.push(links);
+            chain.archives.push(archive);
             layers.push(layer);
             chain.inventories.push(inventory);
         }
@@ -107,6 +114,13 @@ impl Chain {
 
     pub fn external(&self) -> &[PathBuf] {
         &self.external
+    }
+
+    fn open(&self, i: usize, rel: &Path) -> io::Result<Input<'_>> {
+        match &self.archives[i] {
+            Some(archive) => archive.open(rel),
+            None => open_input(&self.backing(i, rel)).map(Input::Plain),
+        }
     }
 
     fn backing(&self, i: usize, rel: &Path) -> PathBuf {
@@ -221,10 +235,20 @@ impl Inventory {
         previous: Option<(Cluster, WalRange)>,
         last: bool,
         allowed: &HashSet<PathBuf>,
-    ) -> Result<(Self, Layer, Links)> {
+    ) -> Result<(Self, Layer, Links, Option<Archive>)> {
         let mut files = HashMap::new();
         let mut dirs = HashSet::new();
-        let links = Links::scan(root, allowed, &mut files, &mut dirs)?;
+        let mut links = Links::default();
+        let archive = if root.join("base.tar").try_exists()? {
+            Some(Archive::scan(root, &mut files, &mut dirs, &mut links)?)
+        } else {
+            links = Links::scan(root, allowed, &mut files, &mut dirs)?;
+            None
+        };
+        let open = |rel: &Path| match &archive {
+            Some(archive) if rel != Path::new(MANIFEST) => archive.open(rel),
+            _ => open_input(&links.input(root, rel)).map(Input::Plain),
+        };
         for name in ["base", "global", "pg_tblspc", "pg_wal"] {
             ensure!(dirs.contains(Path::new(name)), "missing directory {name}");
         }
@@ -233,13 +257,7 @@ impl Inventory {
                 .get(Path::new(name))
                 .with_context(|| format!("missing {name}"))?;
             ensure!(size <= max, "invalid {name} size {size}, maximum {max}");
-            let mut data = Vec::new();
-            open_input(&links.input(root, Path::new(name)))?.read_to_end(&mut data)?;
-            ensure!(
-                data.len() as u64 == size,
-                "size changed while reading {name}"
-            );
-            Ok(data)
+            open(Path::new(name))?.read_all(size)
         };
         let version = read(VERSION, 3).context(VERSION)?;
         let control = read(CONTROL, 8192).context(CONTROL)?;
@@ -277,7 +295,7 @@ impl Inventory {
             );
         }
         if last {
-            wal.check_segments(root, &files, cluster)?;
+            wal.check_segments(&files, cluster, open)?;
         }
 
         // Bind the actual bytes, even when the manifest uses a short CRC.
@@ -294,15 +312,23 @@ impl Inventory {
             None
         };
         for name in RECOVERY {
-            if links.file_size(&files, Path::new(name)).is_some() {
+            if let Some(size) = links.file_size(&files, Path::new(name)) {
                 hash.update(name.as_bytes());
+                let file = open(Path::new(name))?;
                 let mut digest = Sha256::new();
-                io::copy(
-                    &mut open_input(&links.input(root, Path::new(name)))?,
-                    &mut digest,
-                )?;
+                let mut buffer = [0; 32768];
+                ensure!(file.len()? == size, "size changed for {name}");
+                for pos in (0..size).step_by(buffer.len()) {
+                    let n = (size - pos).min(buffer.len() as u64) as usize;
+                    file.read_exact_at(&mut buffer[..n], pos)?;
+                    digest.update(&buffer[..n]);
+                }
                 hash.update(digest.finalize());
             }
+        }
+        if let Some(archive) = &archive {
+            archive.hash(&mut hash);
+            files.remove(Path::new("tablespace_map"));
         }
         links.hash(&mut hash);
         let layer = Layer {
@@ -322,7 +348,7 @@ impl Inventory {
                 dirs.insert(PathBuf::from(SPACES));
             }
         }
-        Ok((Self { files, dirs, label }, layer, links))
+        Ok((Self { files, dirs, label }, layer, links, archive))
     }
 }
 

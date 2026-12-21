@@ -566,7 +566,8 @@ fn first_wal_segment_may_have_a_prefix_from_an_older_timeline() -> anyhow::Resul
     let path = root.join(&rel);
     fs::rename(wal(root, 1), &path)?;
     let segments = HashMap::from([(rel, WAL_SIZE)]);
-    let check = || wal_range.check_segments(root, &segments, cluster);
+    let open = |p: &Path| open_input(&root.join(p)).map(Input::Plain);
+    let check = || wal_range.check_segments(&segments, cluster, open);
     assert!(check().is_err());
     let file = File::options().write(true).open(path)?;
     let mut page = [0; 24];
@@ -578,7 +579,7 @@ fn first_wal_segment_may_have_a_prefix_from_an_older_timeline() -> anyhow::Resul
     file.write_all_at(&1u32.to_le_bytes(), 8192 + 4)?;
     assert!(check().is_err());
     for start in ["0/1002030", "0/1000040"] {
-        WalRange::new(cluster, 2, start, "0/1004000")?.check_segments(root, &segments, cluster)?;
+        WalRange::new(cluster, 2, start, "0/1004000")?.check_segments(&segments, cluster, open)?;
     }
     file.write_all_at(&3u32.to_le_bytes(), 4)?;
     assert!(check().is_err());

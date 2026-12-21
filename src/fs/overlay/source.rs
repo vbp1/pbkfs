@@ -4,13 +4,16 @@ use super::{
     BlockSource, FileMeta, MapError, Overlay, PageSource, MAX_OID_DIGITS, MAX_SEGMENT_DIGITS,
     PAGE_SIZE,
 };
+use crate::backup::pg_basebackup::ArchiveAttr;
 use crate::Result;
+use fuser::FileType;
 use std::sync::{atomic::Ordering, Arc};
 use std::{collections::HashSet, fs, io, path::Path};
 use tracing::debug;
 
 pub(in crate::fs) enum BackupEntry {
     Stored(fs::Metadata),
+    Archive(ArchiveAttr),
     MetadataOnlyRelation,
 }
 
@@ -39,6 +42,9 @@ impl BackupSource<'_> {
 
     pub(in crate::fs) fn lookup(&self, rel: &Path) -> io::Result<Option<BackupEntry>> {
         if let Some(source) = self.0.native() {
+            if let Some(attr) = source.archive_attr(rel) {
+                return Ok(Some(BackupEntry::Archive(attr)));
+            }
             return source.metadata(rel).map(|m| m.map(BackupEntry::Stored));
         }
         // Old WAL segments must never be exposed through a direct lookup.
@@ -69,7 +75,12 @@ impl BackupSource<'_> {
         names: &mut HashSet<std::ffi::OsString>,
     ) -> io::Result<()> {
         if let Some(source) = self.0.native() {
-            if source.metadata(rel)?.is_some_and(|m| m.is_dir()) {
+            let directory = match self.lookup(rel)? {
+                Some(BackupEntry::Stored(meta)) => meta.is_dir(),
+                Some(BackupEntry::Archive(attr)) => attr.kind == FileType::Directory,
+                _ => false,
+            };
+            if directory {
                 names.extend(
                     source
                         .children(rel)?

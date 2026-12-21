@@ -34,6 +34,7 @@ use libc::{EIO, ENOENT};
 use serde::Serialize;
 use tracing::{debug, error};
 
+use crate::backup::pg_basebackup::ArchiveAttr;
 use crate::fs::overlay::{probe, BackupEntry, Overlay};
 use crate::fs::pending::{Mutation, PendingOps};
 use crate::Result;
@@ -1175,10 +1176,19 @@ impl OverlayFs {
         // any pages at backup time).
         let diff_candidate = self.overlay.diff_root().join(rel);
         let (meta, from_diff) = match probe(&diff_candidate, |p| fs::symlink_metadata(p)) {
-            Ok(m) => (m, true),
+            Ok(m) => {
+                // The diff root always exists, but its umask must not dictate PGDATA permissions.
+                if rel.as_os_str().is_empty() {
+                    if let Some(attr) = self.overlay.native().and_then(|s| s.archive_attr(rel)) {
+                        return self.archive_stat(rel, attr).map(Some);
+                    }
+                }
+                (m, true)
+            }
             Err(err) if err.kind() == io::ErrorKind::NotFound => match source.lookup(rel)? {
                 None => return Ok(None),
                 Some(BackupEntry::Stored(meta)) => (meta, false),
+                Some(BackupEntry::Archive(attr)) => return self.archive_stat(rel, attr).map(Some),
                 Some(BackupEntry::MetadataOnlyRelation) => {
                     self.overlay.ensure_copy_up(rel)?;
                     (fs::symlink_metadata(&diff_candidate)?, true)
@@ -1191,16 +1201,9 @@ impl OverlayFs {
         // parent must not extend the reported EOF.
         // Relations have their own logical length across layers and deltas.
         let logical_size = if meta.is_symlink() && !from_diff && self.overlay.native().is_some() {
-            self.overlay
-                .native()
-                .and_then(|s| s.read_link(rel))
-                .ok_or_else(|| io::Error::from_raw_os_error(EIO))?
-                .as_os_str()
-                .len() as u64
+            self.native_size(rel, FileType::Symlink)?
         } else if meta.is_file() && self.overlay.native().is_some() {
-            self.overlay
-                .logical_len_for(rel)?
-                .ok_or_else(|| io::Error::from_raw_os_error(EIO))?
+            self.native_size(rel, FileType::RegularFile)?
         } else if meta.is_file() && self.overlay.is_pg_datafile(rel) {
             self.overlay.logical_len_for(rel)?.unwrap_or(meta.len())
         } else {
@@ -1211,6 +1214,53 @@ impl OverlayFs {
         let id = (from_diff && meta.is_file() && XactReader::eligible(rel))
             .then(|| (meta.dev(), meta.ino()));
         Ok(Some((attr, from_diff, id)))
+    }
+
+    fn native_size(&self, rel: &Path, kind: FileType) -> Result<u64> {
+        let size = match kind {
+            FileType::RegularFile => self.overlay.logical_len_for(rel)?,
+            FileType::Symlink => self
+                .overlay
+                .native()
+                .and_then(|s| s.read_link(rel))
+                .map(|target| target.as_os_str().len() as u64),
+            FileType::Directory => Some(0),
+            _ => None,
+        };
+        size.ok_or_else(|| io::Error::from_raw_os_error(EIO).into())
+    }
+
+    fn archive_stat(&self, rel: &Path, entry: ArchiveAttr) -> Result<StatEntry> {
+        let size = self.native_size(rel, entry.kind)?;
+        let mtime = Overlay::archive_mtime(entry.mtime)?;
+        // SAFETY: these calls take no arguments and always return the effective IDs.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let attr = FileAttr {
+            ino: INodeNo(self.get_or_insert_ino(rel)),
+            size,
+            blocks: size.div_ceil(512),
+            atime: mtime,
+            mtime,
+            ctime: mtime,
+            crtime: mtime,
+            kind: entry.kind,
+            perm: if rel.as_os_str().is_empty() {
+                0o700
+            } else {
+                entry.mode as u16
+            },
+            nlink: if entry.kind == FileType::Directory {
+                2
+            } else {
+                1
+            },
+            uid,
+            gid,
+            rdev: 0,
+            blksize: 4096,
+            flags: 0,
+        };
+        Ok((attr, false, None))
     }
 
     fn file_attr(&self, rel: &Path, meta: &fs::Metadata, logical_size: u64) -> FileAttr {

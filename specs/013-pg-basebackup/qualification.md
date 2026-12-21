@@ -87,3 +87,18 @@ the input trees, link targets, metadata and file hashes intact. A unit test
 checks manifests listing internal aliases, including a file link below a
 directory link. `CREATE TABLESPACE` runs only on the source cluster before
 FULL. The mount does not support creating or replaying new tablespace links.
+
+## PostgreSQL tar directories
+
+With the same prerequisites as the external-target test, run:
+
+```bash
+PBKFS_BIN="$PWD/target/release/pbkfs" python3 -IB tests/integration/pg_tar_e2e.py
+```
+
+On PostgreSQL 17.11, 18.6 and 19.0, FULL with streamed WAL and both I1
+variants (`-Xs` and `-Xfetch`) matched the separately unpacked and combined
+reference, including tablespace content. The generated manifest and consumed
+tablespace map are not PGDATA files. Both servers completed WAL recovery.
+SQL, writes, restart, remount, cleanup, unchanged source hashes and rejection
+of a corrupt header before modifying the diff passed for each major version.

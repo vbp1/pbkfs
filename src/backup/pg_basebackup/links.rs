@@ -25,7 +25,7 @@ fn space(rel: &Path) -> bool {
     rel.parent() == Some(Path::new("pg_tblspc"))
 }
 
-fn reserved(rel: &Path) -> bool {
+pub(super) fn reserved(rel: &Path) -> bool {
     rel.starts_with(SPACES)
         || rel.starts_with(WAL)
         || rel.starts_with(".pbkfs")
@@ -39,6 +39,19 @@ fn reserved(rel: &Path) -> bool {
 }
 
 impl Links {
+    pub fn archive_space(&mut self, name: &Path, archive: &Path, oid: &str) {
+        let visible = Path::new(SPACES).join(oid);
+        self.entries.insert(
+            name.to_owned(),
+            Link {
+                physical: archive.to_owned(),
+                relative: Path::new("..").join(&visible),
+                visible,
+                external: false,
+            },
+        );
+    }
+
     pub fn scan(
         root: &Path,
         allowed: &HashSet<PathBuf>,
@@ -242,7 +255,11 @@ impl Links {
 
     pub fn project(&self, path: PathBuf) -> PathBuf {
         for prefix in path.ancestors() {
-            if let Some(link) = self.entries.get(prefix).filter(|l| l.external) {
+            if let Some(link) = self
+                .entries
+                .get(prefix)
+                .filter(|l| l.external || space(prefix))
+            {
                 if prefix == path {
                     return link.visible.clone();
                 }

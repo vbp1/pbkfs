@@ -1,14 +1,11 @@
 //! PG17–19 pg_combinebackup/reconstruct.c semantics without a dense source map.
 
-use std::fs::File;
-use std::io::Read;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
 
 use super::super::postgres::{BLOCK, SEGMENT_BLOCKS};
-use super::super::{open_input, Chain, SPACES};
+use super::super::{Chain, Input, SPACES};
 
 const MAGIC: u32 = 0xd3ae1f0d;
 const PAGE: u64 = BLOCK as u64;
@@ -92,10 +89,9 @@ struct Increment {
 }
 
 impl Increment {
-    fn load(path: &Path, size: u64) -> Result<Self> {
-        let mut file = open_input(path)?;
+    fn load(file: Input<'_>, size: u64) -> Result<Self> {
         let mut fixed = [0; 12];
-        file.read_exact(&mut fixed)?;
+        file.read_exact_at(&mut fixed, 0)?;
         let magic = u32::from_le_bytes(fixed[..4].try_into().unwrap());
         let count = u32::from_le_bytes(fixed[4..8].try_into().unwrap());
         let limit = u32::from_le_bytes(fixed[8..].try_into().unwrap());
@@ -111,13 +107,13 @@ impl Increment {
             (12 + 4 * u64::from(count)).next_multiple_of(PAGE)
         };
         let expected = header + u64::from(count) * PAGE;
-        let actual = file.metadata()?.len();
+        let actual = file.len()?;
         ensure!(
             size == expected && actual == expected,
             "invalid incremental length {actual}, manifest {size}, expected {expected}"
         );
         let mut bytes = vec![0; header as usize - 12];
-        file.read_exact(&mut bytes)?;
+        file.read_exact_at(&mut bytes, 12)?;
         let (map, padding) = bytes.split_at(count as usize * 4);
         ensure!(
             padding.iter().all(|b| *b == 0),
@@ -161,8 +157,8 @@ impl Relation {
         }
     }
 
-    pub fn append(&mut self, path: &Path, size: u64) -> Result<()> {
-        let increment = Increment::load(path, size)
+    pub fn append(&mut self, path: &Path, file: Input<'_>, size: u64) -> Result<()> {
+        let increment = Increment::load(file, size)
             .with_context(|| format!("invalid incremental {}", path.display()))?;
         self.increments.push(increment);
         Ok(())
@@ -223,7 +219,7 @@ impl Relation {
     ) -> Result<()> {
         let first = chain.roots().len() - self.increments.len() - 1;
         let roots = &chain.roots()[first..];
-        let mut files: Vec<Option<File>> = (0..roots.len()).map(|_| None).collect();
+        let mut files: Vec<Option<Input<'_>>> = (0..roots.len()).map(|_| None).collect();
         let end = (offset + out.len() as u64).div_ceil(PAGE) as u32;
         while !out.is_empty() {
             let span = self.span((offset / PAGE) as u32, end);
@@ -233,14 +229,14 @@ impl Relation {
             let (run, rest) = out.split_at_mut(length);
             if let Some((slot, position)) = span.source {
                 if files[slot].is_none() {
-                    let path = if slot == 0 {
-                        chain.backing(first + slot, rel)
+                    let name = if slot == 0 {
+                        rel.to_owned()
                     } else {
-                        chain.backing(first + slot, &container(rel))
+                        container(rel)
                     };
-                    files[slot] = Some(
-                        open_input(&path).with_context(|| format!("open {}", path.display()))?,
-                    );
+                    files[slot] = Some(chain.open(first + slot, &name).with_context(|| {
+                        format!("open {} in {}", name.display(), roots[slot].display())
+                    })?);
                 }
                 let physical = position + offset % PAGE;
                 files[slot]

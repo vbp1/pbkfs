@@ -85,7 +85,7 @@ pub struct MountArgs {
     #[arg(short = 'B', long = "pbk-store")]
     pub pbk_store: Option<PathBuf>,
 
-    /// Plain PostgreSQL 17–19 backup. Repeat in order: FULL, then each incremental.
+    /// PostgreSQL 17–19 plain or tar directory. Repeat in order: FULL, then each incremental.
     /// Reuse a bound native diff by omitting all source options.
     #[arg(long = "pg-basebackup", value_name = "PATH")]
     pub pg_basebackup: Vec<PathBuf>,

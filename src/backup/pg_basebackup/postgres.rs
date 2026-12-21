@@ -1,12 +1,11 @@
 //! On-disk offsets for PostgreSQL 17–19, x86-64, default build geometry.
 
 use std::collections::HashMap;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
 
-use super::{crc32c::crc32c, open_input};
+use super::{crc32c::crc32c, Input};
 
 pub(super) const BLOCK: u32 = 8192;
 pub(super) const SEGMENT_BLOCKS: u32 = 131072;
@@ -312,11 +311,11 @@ impl WalRange {
         )
     }
 
-    pub fn check_segments(
+    pub fn check_segments<'a>(
         &self,
-        root: &Path,
         files: &HashMap<PathBuf, u64>,
         cluster: Cluster,
+        open: impl Fn(&Path) -> std::io::Result<Input<'a>>,
     ) -> Result<()> {
         for seg in self.start.lsn / WAL_SEGMENT..=(self.end - 1) / WAL_SEGMENT {
             let path = Path::new("pg_wal").join(self.filename(seg));
@@ -329,7 +328,7 @@ impl WalRange {
             );
             // XLogLongPageHeaderData identifies a segment without scanning its records.
             let mut h = [0; 40];
-            let file = open_input(&root.join(&path))?;
+            let file = open(&path)?;
             file.read_exact_at(&mut h, 0)
                 .with_context(|| format!("read WAL header {path:?}"))?;
             let info = u16::from_le_bytes([h[2], h[3]]);

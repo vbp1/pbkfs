@@ -53,7 +53,7 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Subcommands {
-    /// Mount a pg_probackup or plain pg_basebackup chain with copy-on-write diff storage.
+    /// Mount a pg_probackup or pg_basebackup (plain or tar) chain with copy-on-write diff storage.
     /// Runs in background by default; use `--console` to stay in the foreground.
     Mount(mount::MountArgs),
     /// Unmount a previously mounted pbkfs target.

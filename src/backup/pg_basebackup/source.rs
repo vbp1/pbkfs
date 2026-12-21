@@ -6,12 +6,13 @@ mod incremental;
 use std::collections::HashMap;
 use std::fs;
 use std::io;
+#[cfg(test)]
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
 
-use super::{open_input, Chain, LABEL};
+use super::{ArchiveAttr, Chain, LABEL};
 use incremental::{container, logical_path, Relation};
 
 enum Entry {
@@ -69,7 +70,7 @@ impl Source {
                             root.join(physical).display()
                         ),
                     };
-                    relation.append(&chain.backing(i, &physical), size)?;
+                    relation.append(&physical, chain.open(i, &physical)?, size)?;
                     (rel, Entry::Incremental(relation))
                 } else if physical == Path::new(LABEL) {
                     // pg_combinebackup's write_backup_label preserves all other bytes.
@@ -145,9 +146,23 @@ impl Source {
         self.chain.paths.last()?.target(rel)
     }
 
+    pub(crate) fn archive_attr(&self, rel: &Path) -> Option<ArchiveAttr> {
+        let archive = self.chain.archives.last()?.as_ref()?;
+        if self.directories.contains_key(rel) || self.read_link(rel).is_some() {
+            return archive.attr(rel);
+        }
+        match self.files.get(rel)? {
+            Entry::Incremental(_) => archive.attr(&container(rel)),
+            _ => archive.attr(rel),
+        }
+    }
+
     /// Physical attributes of a known entry. The empty relative path is the
     /// root. A carrier disappearing after indexing is an I/O error, not None.
     pub fn metadata(&self, rel: &Path) -> io::Result<Option<fs::Metadata>> {
+        if self.chain.archives.last().is_some_and(Option::is_some) {
+            return Ok(None);
+        }
         if self.read_link(rel).is_some() {
             let meta = fs::symlink_metadata(self.backing(rel))?;
             if !meta.is_symlink() {
@@ -188,6 +203,9 @@ impl Source {
 
     /// Only directly readable, untransformed regular files have a plain path.
     pub fn plain_path(&self, rel: &Path) -> Option<PathBuf> {
+        if self.chain.archives.last()?.is_some() {
+            return None;
+        }
         match self.files.get_key_value(rel) {
             Some((name, Entry::Plain(_))) => Some(self.backing(name)),
             _ => None,
@@ -210,11 +228,11 @@ impl Source {
         data.resize(count, 0);
         match entry {
             Entry::Plain(_) => {
-                let path = self.backing(name);
-                open_input(&path)
+                self.chain
+                    .open(self.chain.roots.len() - 1, name)
                     .and_then(|file| file.read_exact_at(&mut data, offset))
                     .with_context(|| {
-                        format!("read {} at {offset} ({count} bytes)", path.display())
+                        format!("read {} at {offset} ({count} bytes)", name.display())
                     })?;
             }
             Entry::Label(label) => {

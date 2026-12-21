@@ -1,10 +1,10 @@
 # pbkfs
 
-pbkfs is a Rust FUSE filesystem that mounts pg_probackup or plain PostgreSQL 17–19 pg_basebackup backups as a PostgreSQL-ready data directory with copy-on-write diffs. Source directories stay immutable; all writes flow to a writable `pbk_diff`, enabling fast analysis or recovery drills without restoring full copies.
+pbkfs is a Rust FUSE filesystem that mounts pg_probackup or PostgreSQL 17–19 pg_basebackup backups (plain or tar) as a PostgreSQL-ready data directory with copy-on-write diffs. Source directories stay immutable; all writes flow to a writable `pbk_diff`, enabling fast analysis or recovery drills without restoring full copies.
 
 ## Current Status
 - CLI commands implemented: `mount`, `unmount`, `cleanup`, `stat`.
-- Supports FULL and incremental chains from pg_probackup (including mixed compression) or PostgreSQL 17–19 plain backups. Each diff belongs to one source chain and one live mount at a time.
+- Supports FULL and incremental chains from pg_probackup (including mixed compression) or PostgreSQL 17–19 plain and tar backups. Each diff belongs to one source chain and one live mount at a time.
 - Target platform: Linux with libfuse3-compatible tooling.
 
 ## Prerequisites
@@ -54,14 +54,14 @@ down, minimum 1) and cannot exceed it. For the previous 16/12 settings, set
 `PBKFS_FUSE_MAX_BACKGROUND=16` and leave the threshold unset. The kernel may
 cap the effective values. PBKFS does not change the kernel's readahead window.
 
-### PostgreSQL 17–19 plain backups
+### PostgreSQL 17–19 native backups
 
 Use local, immutable, trusted `pg_basebackup` directories on Linux x86-64:
 a FULL, then its direct incremental descendants in order. Use the same
 cluster, checksum setting, 8 KiB pages, 1 GiB relation segments and
 16 MiB WAL segments. Keep the manifest in each directory and all required WAL
-in the last one. Archives, compressed backups and remote storage are outside
-this scope.
+in the last one. Use plain or uncompressed tar directories. Compressed backups
+and remote storage are outside this scope.
 Use one PostgreSQL major version throughout the chain, including the server
 used to start the mount. No `pg_probackup` is needed.
 
@@ -97,6 +97,19 @@ For foreground operation replace `--wait` with `--console`. Do not combine
 these paths with `-B`, `-I`, `-i` or `--no-wal`. On first access the mount
 presents the logical files of the newest backup, without `backup_manifest` or
 incremental containers. PostgreSQL performs WAL recovery when it starts.
+
+**PostgreSQL tar directories.** Pass the layer directory to `--pg-basebackup`,
+not the path of an individual archive. Keep `backup_manifest`, `base.tar`,
+any `<oid>.tar` tablespaces and (for streamed WAL) `pg_wal.tar` together.
+Fetched WAL lives in `base.tar`. Use the original PostgreSQL archives, not
+repacked tar files. PBKFS indexes headers and reads file ranges in place. It
+uses tablespace OIDs, never the original locations in `tablespace_map`.
+Use a fresh diff if you change the packaging of a layer.
+
+For PostgreSQL 17, verify a separately unpacked reference with the matching
+`pg_verifybackup`. PostgreSQL 18 can check the tar files with `-Ft -n` but
+requires an unpacked reference to check WAL. PostgreSQL 19 also verifies
+WAL in tar format. See [the verification example](tests/integration/pg_tar_e2e.py).
 
 **Tablespaces, WAL and symbolic links.** For plain backups keep the original
 `pg_tblspc/<oid>` and `pg_wal` links and each layer's separate, immutable

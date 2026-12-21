@@ -1,0 +1,279 @@
+//! A PostgreSQL tar directory. Inventory paths use the manifest spelling;
+//! reads use the same projected names as plain layers with tablespaces.
+use super::*;
+use fuser::FileType;
+use std::os::unix::fs::FileExt;
+use std::sync::Arc;
+
+const MAP: &str = "tablespace_map";
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ArchiveAttr {
+    pub kind: FileType,
+    pub mode: u32,
+    pub mtime: u64,
+}
+
+#[derive(Debug)]
+pub(super) struct Member {
+    archive: Arc<File>,
+    offset: u64,
+    size: u64,
+}
+
+pub(super) enum Input<'a> {
+    Plain(File),
+    Member(&'a Member),
+}
+
+impl Input<'_> {
+    pub fn len(&self) -> io::Result<u64> {
+        match self {
+            Self::Plain(file) => Ok(file.metadata()?.len()),
+            Self::Member(member) => Ok(member.size),
+        }
+    }
+
+    pub fn read_exact_at(&self, data: &mut [u8], offset: u64) -> io::Result<()> {
+        match self {
+            Self::Plain(file) => file.read_exact_at(data, offset),
+            Self::Member(member) => {
+                if offset > member.size || data.len() as u64 > member.size - offset {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                member.archive.read_exact_at(data, member.offset + offset)
+            }
+        }
+    }
+
+    pub fn read_all(&self, size: u64) -> Result<Vec<u8>> {
+        ensure!(self.len()? == size, "source size changed");
+        let mut data = Vec::new();
+        data.try_reserve_exact(size.try_into()?)?;
+        data.resize(size as usize, 0);
+        self.read_exact_at(&mut data, 0)?;
+        ensure!(self.len()? == size, "source size changed while reading");
+        Ok(data)
+    }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Archive {
+    members: HashMap<PathBuf, Member>,
+    attrs: HashMap<PathBuf, ArchiveAttr>,
+    digest: Sha256,
+}
+
+fn regular(path: &Path) -> Result<File> {
+    let meta = fs::symlink_metadata(path)?;
+    ensure!(
+        meta.is_file() && meta.nlink() == 1,
+        "expected regular archive input {path:?}"
+    );
+    Ok(open_input(path)?)
+}
+
+fn map_oids(bytes: &[u8]) -> Result<HashSet<u32>> {
+    // Paths can contain escaped newlines. Never interpret them as local paths.
+    let mut oids = HashSet::new();
+    let mut start = 0;
+    let mut escaped = false;
+    for (i, &byte) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if byte == b'\\' {
+            escaped = true;
+            continue;
+        }
+        if byte != b'\n' {
+            continue;
+        }
+        let line = &bytes[start..i];
+        let sep = line
+            .iter()
+            .position(|b| *b == b' ')
+            .context("invalid tablespace_map entry")?;
+        let id = std::str::from_utf8(&line[..sep])?;
+        let oid = id.parse::<u32>()?;
+        ensure!(
+            oid != 0 && id == oid.to_string() && sep + 1 < line.len() && oids.insert(oid),
+            "invalid or duplicate tablespace {id}"
+        );
+        start = i + 1;
+    }
+    ensure!(start == bytes.len(), "truncated tablespace_map");
+    Ok(oids)
+}
+
+impl Archive {
+    pub fn scan(
+        root: &Path,
+        files: &mut HashMap<PathBuf, u64>,
+        dirs: &mut HashSet<PathBuf>,
+        links: &mut Links,
+    ) -> Result<Self> {
+        let mut archive = Self::default();
+        archive.digest.update(b"pbkfs:pg_basebackup:tar\0");
+        let mut names = std::collections::BTreeSet::new();
+        for entry in fs::read_dir(root)? {
+            let entry = entry?;
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("non-UTF-8 archive name"))?;
+            ensure!(
+                entry.file_type()?.is_file(),
+                "unexpected tar directory entry {name}"
+            );
+            names.insert(name);
+        }
+        ensure!(
+            names.remove(MANIFEST) && names.remove("base.tar"),
+            "expected backup_manifest and base.tar"
+        );
+        let manifest = regular(&root.join(MANIFEST))?;
+        files.insert(MANIFEST.into(), manifest.metadata()?.len());
+        let dir_attr = ArchiveAttr {
+            kind: FileType::Directory,
+            mode: 0o700,
+            mtime: 0,
+        };
+        dirs.insert(PathBuf::new());
+        archive.attrs.insert(PathBuf::new(), dir_attr);
+        let mut spaces = HashSet::new();
+        for name in std::iter::once(String::from("base.tar")).chain(names) {
+            let path = root.join(&name);
+            let archive_file = Arc::new(regular(&path)?);
+            let len = archive_file.metadata()?.len();
+            let prefix = match name.as_str() {
+                "base.tar" => PathBuf::new(),
+                "pg_wal.tar" => {
+                    ensure!(
+                        !files.keys().any(|p| p.starts_with("pg_wal")),
+                        "WAL present in both base.tar and pg_wal.tar"
+                    );
+                    PathBuf::from("pg_wal")
+                }
+                _ => {
+                    let id = name
+                        .strip_suffix(".tar")
+                        .with_context(|| format!("unexpected archive {name}"))?;
+                    let oid = id.parse::<u32>()?;
+                    ensure!(
+                        oid != 0 && id == oid.to_string() && spaces.insert(oid),
+                        "invalid tablespace archive {name}"
+                    );
+                    let prefix = Path::new("pg_tblspc").join(id);
+                    links.archive_space(&prefix, &path, id);
+                    ensure!(dirs.insert(prefix.clone()), "duplicate tablespace {id}");
+                    archive.attrs.insert(SPACES.into(), dir_attr);
+                    archive
+                        .attrs
+                        .insert(links.project(prefix.clone()), dir_attr);
+                    archive.attrs.insert(
+                        prefix.clone(),
+                        ArchiveAttr {
+                            kind: FileType::Symlink,
+                            mode: 0o777,
+                            mtime: 0,
+                        },
+                    );
+                    prefix
+                }
+            };
+            archive.digest.update(Sha256::digest(name.as_bytes()));
+            archive.digest.update(len.to_le_bytes());
+            let members = tar::scan(
+                |offset, buf| {
+                    archive_file.read_exact_at(buf, offset)?;
+                    archive.digest.update(buf);
+                    Ok(())
+                },
+                Some(len),
+            )
+            .with_context(|| format!("read tar index {path:?}"))?;
+            for m in members {
+                let rel = prefix.join(&m.path);
+                ensure!(
+                    !links::reserved(&rel)
+                        && rel != Path::new(MANIFEST)
+                        && !(prefix.as_os_str().is_empty()
+                            && rel.starts_with("pg_tblspc")
+                            && rel != Path::new("pg_tblspc")),
+                    "invalid archive member {rel:?}"
+                );
+                let projected = links.project(rel.clone());
+                let kind = if m.directory {
+                    ensure!(
+                        dirs.insert(rel.clone()),
+                        "duplicate archive directory {rel:?}"
+                    );
+                    FileType::Directory
+                } else {
+                    ensure!(
+                        files.insert(rel.clone(), m.size).is_none(),
+                        "duplicate archive file {rel:?}"
+                    );
+                    archive.members.insert(
+                        projected.clone(),
+                        Member {
+                            archive: archive_file.clone(),
+                            offset: m.offset,
+                            size: m.size,
+                        },
+                    );
+                    FileType::RegularFile
+                };
+                ensure!(
+                    archive
+                        .attrs
+                        .insert(
+                            projected,
+                            ArchiveAttr {
+                                kind,
+                                mode: m.mode,
+                                mtime: m.mtime
+                            }
+                        )
+                        .is_none(),
+                    "conflicting tar entry {rel:?}"
+                );
+            }
+        }
+        for rel in files.keys().chain(dirs.iter()) {
+            if let Some(parent) = rel.parent() {
+                ensure!(
+                    dirs.contains(parent),
+                    "missing tar parent {parent:?} for {rel:?}"
+                );
+            }
+        }
+        if let Some(&size) = files.get(Path::new(MAP)) {
+            let bytes = archive.open(Path::new(MAP))?.read_all(size)?;
+            ensure!(
+                map_oids(&bytes)? == spaces,
+                "tablespace_map does not match tablespace archives"
+            );
+            archive.digest.update(Sha256::digest(bytes));
+        } else {
+            ensure!(spaces.is_empty(), "missing tablespace_map");
+        }
+        Ok(archive)
+    }
+
+    pub fn open(&self, rel: &Path) -> io::Result<Input<'_>> {
+        self.members
+            .get(rel)
+            .map(Input::Member)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+    }
+
+    pub fn attr(&self, rel: &Path) -> Option<ArchiveAttr> {
+        self.attrs.get(rel).copied()
+    }
+    pub fn hash(&self, hash: &mut Sha256) {
+        hash.update(self.digest.clone().finalize());
+    }
+}

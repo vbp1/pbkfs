@@ -2,6 +2,7 @@
 use super::*;
 use crate::backup::pg_basebackup::Source;
 
+const COPY_CHUNK: u64 = 1024 * 1024;
 const RENAME_PREFIX: &str = ".pbkfs-rename-";
 
 impl Overlay {
@@ -41,22 +42,50 @@ impl Overlay {
         self.inner.native.as_ref()
     }
 
+    pub(in crate::fs) fn archive_mtime(seconds: u64) -> io::Result<std::time::SystemTime> {
+        std::time::SystemTime::UNIX_EPOCH
+            .checked_add(Duration::from_secs(seconds))
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::EOVERFLOW))
+    }
+
     // Only ordinary files are copied up. Publish the complete file at once;
     // never let a failed source read leave a short file shadowing the backup.
     pub(super) fn copy_native(&self, source: &Source, rel: &Path, dst: &Path) -> Result<()> {
+        use fuser::FileType;
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let meta = source
-            .metadata(rel)?
-            .ok_or(io::ErrorKind::NotFound)
-            .map_err(io::Error::from)?;
-        if meta.is_dir() {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        let (directory, permissions, modified) = if let Some(attr) = source.archive_attr(rel) {
+            // Tablespace links exist only in the mounted namespace.
+            if attr.kind == FileType::Symlink {
+                return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP).into());
+            }
+            (
+                attr.kind == FileType::Directory,
+                fs::Permissions::from_mode(attr.mode),
+                Some(Self::archive_mtime(attr.mtime)?),
+            )
+        } else {
+            let meta = source
+                .metadata(rel)?
+                .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+            (meta.is_dir(), meta.permissions(), None)
+        };
+        if directory {
             fs::create_dir_all(dst)?;
+            if let Some(mtime) = modified {
+                let dir = fs::File::open(dst)?;
+                dir.set_modified(mtime)?;
+                dir.set_permissions(permissions)?;
+            }
             return Ok(());
         }
         if self.is_pg_datafile(rel) {
             return Ok(());
         }
+        let len = source
+            .len(rel)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
         let parent = dst
             .parent()
             .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
@@ -68,9 +97,6 @@ impl Overlay {
             .mode(0o600)
             .open(&temp)?;
         let result = (|| -> Result<()> {
-            let len = source
-                .len(rel)
-                .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
             if let Some(path) = source.plain_path(rel) {
                 let mut input = fs::File::open(path)?;
                 anyhow::ensure!(
@@ -79,12 +105,26 @@ impl Overlay {
                     rel.display()
                 );
             } else {
-                let data = source
-                    .read_range(rel, 0, len.try_into()?)?
-                    .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
-                out.write_all(&data)?;
+                let mut offset = 0;
+                while offset < len {
+                    let count = (len - offset).min(COPY_CHUNK) as usize;
+                    let data = source
+                        .read_range(rel, offset, count)?
+                        .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+                    anyhow::ensure!(
+                        data.len() == count,
+                        "copy-up of {} at {offset}: expected {count} bytes, got {}",
+                        rel.display(),
+                        data.len()
+                    );
+                    out.write_all(&data)?;
+                    offset += count as u64;
+                }
             }
-            out.set_permissions(meta.permissions())?;
+            if let Some(mtime) = modified {
+                out.set_modified(mtime)?;
+            }
+            out.set_permissions(permissions)?;
             fs::rename(&temp, dst)?;
             Ok(())
         })();
