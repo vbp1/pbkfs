@@ -34,10 +34,13 @@ pub(super) struct RelationLength {
 impl BackupSource<'_> {
     /// pg_probackup restore skips the database map at the data root.
     pub(in crate::fs) fn hides(&self, rel: &Path) -> bool {
-        rel == Path::new("database_map")
+        self.0.native().is_none() && rel == Path::new("database_map")
     }
 
     pub(in crate::fs) fn lookup(&self, rel: &Path) -> io::Result<Option<BackupEntry>> {
+        if let Some(source) = self.0.native() {
+            return source.metadata(rel).map(|m| m.map(BackupEntry::Stored));
+        }
         // Old WAL segments must never be exposed through a direct lookup.
         if rel.parent() == Some(Path::new("pg_wal")) {
             let Some(layer) = self.0.inner.layers.first() else {
@@ -65,6 +68,17 @@ impl BackupSource<'_> {
         rel: &Path,
         names: &mut HashSet<std::ffi::OsString>,
     ) -> io::Result<()> {
+        if let Some(source) = self.0.native() {
+            if source.metadata(rel)?.is_some_and(|m| m.is_dir()) {
+                names.extend(
+                    source
+                        .children(rel)?
+                        .into_iter()
+                        .map(std::ffi::OsString::from),
+                );
+            }
+            return Ok(());
+        }
         for (idx, layer) in self.0.inner.layers.iter().enumerate() {
             let entries = match super::probe(&layer.root.join(rel), |p| fs::read_dir(p)) {
                 Ok(entries) => Some(entries),
@@ -106,6 +120,9 @@ impl BackupSource<'_> {
 
     pub(super) fn ordinary_len(&self, rel: &Path) -> Result<Option<u64>> {
         let overlay = self.0;
+        if let Some(source) = overlay.native() {
+            return Ok(source.len(rel));
+        }
         let mut best = 0;
         for (idx, path) in overlay.matching_layers(rel) {
             if let Ok(meta) = fs::metadata(&path) {
@@ -124,6 +141,12 @@ impl BackupSource<'_> {
     }
 
     pub(super) fn relation_len(&self, rel: &Path) -> Result<Option<RelationLength>> {
+        if let Some(source) = self.0.native() {
+            return Ok(source.len(rel).map(|len| RelationLength {
+                blocks: Some(len / PAGE_SIZE as u64),
+                bytes: Some(len),
+            }));
+        }
         let Some(meta) = self.0.top_layer_datafile_meta(rel) else {
             return Ok(None);
         };
@@ -230,6 +253,16 @@ impl BackupSource<'_> {
 
     pub(super) fn page(&self, rel: &Path, block_idx: u64) -> Result<[u8; PAGE_SIZE]> {
         let overlay = self.0;
+        if let Some(native) = overlay.native() {
+            let offset = overlay.block_offset(block_idx);
+            if native.len(rel).is_none_or(|len| offset >= len) {
+                return Ok([0; PAGE_SIZE]);
+            }
+            let page = native
+                .read_range(rel, offset, PAGE_SIZE)?
+                .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+            return Ok(page.as_slice().try_into()?);
+        }
         for source in self.page_sources(rel)?.iter() {
             let layer = &overlay.inner.layers[source.layer];
             let path = &source.path;
@@ -261,6 +294,9 @@ impl BackupSource<'_> {
 
     pub(super) fn read_block(&self, rel: &Path, block_idx: u64) -> Result<Vec<u8>> {
         let overlay = self.0;
+        if overlay.native().is_some() {
+            return Ok(self.page(rel, block_idx)?.to_vec());
+        }
         // Cache lookup for known sources.
         let mut source: Option<BlockSource> = None;
         if let Ok(mut cache) = overlay.inner.cache.lock() {

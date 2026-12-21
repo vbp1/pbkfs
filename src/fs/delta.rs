@@ -650,12 +650,12 @@ pub fn write_full_page(file: &File, block_no: u64, page: &[u8]) -> Result<()> {
 ///
 /// Safe to call after converting FULL -> PATCH when we know the target block
 /// was stored as FULL. If the file length equals exactly the end of this block,
-/// we truncate back to the header size.
+/// remove only that page. The caller serializes this with other FULL writes.
 pub fn shrink_full_tail(file: &File, block_no: u64) -> io::Result<()> {
     let meta = file.metadata()?;
     let expected_end = FULL_HEADER_SIZE + (block_no + 1) * PAGE_SIZE as u64;
     if meta.len() == expected_end {
-        file.set_len(FULL_HEADER_SIZE)?;
+        file.set_len(full_offset(block_no))?;
     }
     Ok(())
 }

@@ -159,6 +159,25 @@ impl Overlay {
         out: &mut [u8],
         filled: &mut [bool],
     ) -> Result<bool> {
+        if let Some(source) = self.native() {
+            let mut start = 0;
+            while start < filled.len() {
+                if filled[start] {
+                    start += 1;
+                    continue;
+                }
+                let mut end = start + 1;
+                while end < filled.len() && !filled[end] {
+                    end += 1;
+                }
+                let pos = offset + (start * PAGE_SIZE) as u64;
+                if let Some(bytes) = source.read_range(rel, pos, (end - start) * PAGE_SIZE)? {
+                    out[start * PAGE_SIZE..start * PAGE_SIZE + bytes.len()].copy_from_slice(&bytes);
+                }
+                start = end;
+            }
+            return Ok(true);
+        }
         let first = offset / self.inner.block_size.get() as u64;
         let last = first + filled.len() as u64 - 1;
         let mut missing = filled.iter().filter(|&&done| !done).count();

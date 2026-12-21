@@ -1190,7 +1190,11 @@ impl OverlayFs {
         // The regular-file handle reads only the selected layer. A longer
         // parent must not extend the reported EOF.
         // Relations have their own logical length across layers and deltas.
-        let logical_size = if meta.is_file() && self.overlay.is_pg_datafile(rel) {
+        let logical_size = if meta.is_file() && self.overlay.native().is_some() {
+            self.overlay
+                .logical_len_for(rel)?
+                .ok_or_else(|| io::Error::from_raw_os_error(EIO))?
+        } else if meta.is_file() && self.overlay.is_pg_datafile(rel) {
             self.overlay.logical_len_for(rel)?.unwrap_or(meta.len())
         } else {
             meta.len()
@@ -2209,19 +2213,43 @@ impl Filesystem for OverlayFs {
             reply.error(Self::err_code(err));
             return;
         }
-        if let Err(err) = self.clear_whiteout(&dst_rel) {
-            reply.error(Self::err_code(err));
-            return;
+        let staged = is_relation && self.overlay.native().is_some();
+        if !staged {
+            if let Err(err) = self.clear_whiteout(&dst_rel) {
+                reply.error(Self::err_code(err));
+                return;
+            }
         }
 
         if is_relation {
-            if let Err(err) = self.overlay.rename_pg_datafile(&src_rel, &dst_rel) {
+            let mut pinned = pinned;
+            let publish = || {
+                if staged {
+                    if needs_whiteout {
+                        self.create_whiteout(&src_rel)?;
+                    }
+                    if let Err(err) = self.clear_whiteout(&dst_rel) {
+                        if needs_whiteout {
+                            self.clear_whiteout(&src_rel)?;
+                        }
+                        return Err(err);
+                    }
+                    // File replacement is committed. Retire the old inode even
+                    // if removing the staging directory subsequently fails.
+                    self.retire(&dst_rel, pinned.take());
+                    self.move_inode(&src_rel, &dst_rel);
+                }
+                Ok(())
+            };
+            if let Err(err) = self.overlay.rename_relation(&src_rel, &dst_rel, publish) {
                 reply.error(Self::err_from_anyhow(err));
                 return;
             }
-            self.retire(&dst_rel, pinned);
-            self.move_inode(&src_rel, &dst_rel);
-            if needs_whiteout {
+            if !staged {
+                self.retire(&dst_rel, pinned);
+                self.move_inode(&src_rel, &dst_rel);
+            }
+            if needs_whiteout && !staged {
                 if let Err(err) = self.create_whiteout(&src_rel) {
                     reply.error(Self::err_code(err));
                     return;

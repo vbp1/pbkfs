@@ -298,3 +298,140 @@ fn failed_reads_never_turn_into_zeros_older_pages_or_missing_entries() {
     fs::write(roots[2].join("PG_VERSION"), []).unwrap();
     assert!(s.read_range(Path::new("PG_VERSION"), 0, 3).is_err());
 }
+
+#[test]
+fn overlay_keeps_native_dictionaries_and_detaches_on_rename() -> Result<()> {
+    use crate::fs::overlay::Overlay;
+    let (_tmp, roots) = fixture(2);
+    fs::write(roots[0].join(REL), pages(b"AB"))?;
+    increment(&roots[1].join(INC), 2, &[(1, b'C')]);
+    let dst = Path::new("base/5/43");
+    fs::write(roots[1].join(dst), pages(b"DE"))?;
+    let diff = tempfile::tempdir()?;
+    let open = || Overlay::new_with_pg_basebackup(source(&roots)?, diff.path());
+    let o = open()?;
+    let rel = Path::new(REL);
+    let mut expected = pages(b"AC");
+    assert_eq!(o.read(rel)?, Some(expected.clone()));
+    assert_eq!(o.read_range(rel, 2 * B as u64, 1)?, Some(vec![]));
+    assert!(!o.diff_root().join(rel).exists());
+    assert!(o.read(INC)?.is_none());
+    let label = o.read(LABEL)?.unwrap();
+    assert!(!std::str::from_utf8(&label)?.contains("INCREMENTAL FROM"));
+    o.ensure_copy_up(Path::new(LABEL))?;
+    assert_eq!(fs::read(o.diff_root().join(LABEL))?, label);
+    o.write_at(rel, 7, b"xyz")?;
+    expected[7..10].copy_from_slice(b"xyz");
+    assert_eq!(o.read(rel)?, Some(expected.clone()));
+    drop(o);
+    let o = open()?;
+    assert_eq!(o.read(rel)?, Some(expected.clone()));
+    o.rename_pg_datafile(rel, dst)?;
+    drop(o);
+    let o = open()?;
+    assert_eq!(o.read(dst)?, Some(expected.clone()));
+    o.truncate_pg_datafile(dst, 48)?;
+    o.truncate_pg_datafile(dst, 2 * B as u64)?;
+    expected[48..].fill(0);
+    assert_eq!(o.read(dst)?, Some(expected));
+    Ok(())
+}
+
+#[test]
+fn native_rename_preserves_earlier_full_pages_on_tail_rewrite() -> Result<()> {
+    use crate::fs::overlay::Overlay;
+    let (_tmp, roots) = fixture(1);
+    fs::write(roots[0].join(REL), pages(b"AB"))?;
+    let dst = Path::new("base/5/43");
+    let diff = tempfile::tempdir()?;
+    let open = || Overlay::new_with_pg_basebackup(source(&roots)?, diff.path());
+    let o = open()?;
+    o.rename_pg_datafile(Path::new(REL), dst)?;
+    let mut tail = [0; B];
+    tail[1] = 9;
+    o.write_at(dst, B as u64, &tail)?;
+    o.fsync_path(dst, false)?;
+    drop(o);
+    let data = open()?.read(dst)?.unwrap();
+    assert!(data[..B].iter().all(|b| *b == b'A'));
+    assert!(data[B..] == tail);
+    Ok(())
+}
+
+#[test]
+fn native_zero_extension_survives_sync_and_reopen() -> Result<()> {
+    use crate::fs::overlay::Overlay;
+    let (_tmp, roots) = fixture(1);
+    fs::write(roots[0].join(REL), pages(b"A"))?;
+    let rel = Path::new(REL);
+    let diff = tempfile::tempdir()?;
+    let open = || Overlay::new_with_pg_basebackup(source(&roots)?, diff.path());
+    let o = open()?;
+    o.write_at(rel, B as u64, &[0; B])?;
+    o.fsync_path(rel, false)?;
+    drop(o);
+    let o = open()?;
+    assert_eq!(o.logical_len_for(rel)?, Some(2 * B as u64));
+    assert!(o.read(rel)?.unwrap() == pages(&[b'A', 0]));
+    Ok(())
+}
+
+#[test]
+fn native_failed_rename_keeps_original_pairs() -> Result<()> {
+    use crate::fs::overlay::Overlay;
+    let (_tmp, roots) = fixture(1);
+    let src = Path::new(REL);
+    let dst = Path::new("base/5/43");
+    let path = roots[0].join(src);
+    fs::write(&path, pages(b"AB"))?;
+    fs::write(roots[0].join(dst), pages(b"CD"))?;
+    let diff = tempfile::tempdir()?;
+    let open = || Overlay::new_with_pg_basebackup(source(&roots)?, diff.path());
+    let o = open()?;
+    o.write_at(src, 0, b"x")?;
+    o.write_at(dst, 0, b"y")?;
+    File::options().write(true).open(&path)?.set_len(B as u64)?;
+    assert!(o.rename_pg_datafile(src, dst).is_err());
+    drop(o);
+    fs::write(&path, pages(b"AB"))?;
+    let o = open()?;
+    for (rel, mut expected, first) in [(src, pages(b"AB"), b'x'), (dst, pages(b"CD"), b'y')] {
+        expected[0] = first;
+        assert!(o.read(rel)?.unwrap() == expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn native_extension_retries_failed_marker_publication() -> Result<()> {
+    retry_extension(0)
+}
+
+#[test]
+fn native_extension_survives_clearing_a_retried_patch() -> Result<()> {
+    retry_extension(1)
+}
+
+fn retry_extension(value: u8) -> Result<()> {
+    use crate::fs::overlay::Overlay;
+    let (_tmp, roots) = fixture(1);
+    fs::write(roots[0].join(REL), pages(b"A"))?;
+    let rel = Path::new(REL);
+    let diff = tempfile::tempdir()?;
+    let open = || Overlay::new_with_pg_basebackup(source(&roots)?, diff.path());
+    let o = open()?;
+    assert_eq!(o.logical_len_for(rel)?, Some(B as u64));
+    let marker = o.diff_root().join(format!("{REL}.pbkfs-truncate0"));
+    fs::create_dir_all(&marker)?;
+    let mut page = [0; B];
+    page[0] = value;
+    let append = || o.write_at(rel, B as u64, &page);
+    assert!(append().is_err());
+    fs::remove_dir(&marker)?;
+    append()?;
+    o.write_at(rel, B as u64, &[0; B])?;
+    o.fsync_path(rel, false)?;
+    drop(o);
+    assert_eq!(open()?.logical_len_for(rel)?, Some(2 * B as u64));
+    Ok(())
+}

@@ -8,6 +8,7 @@ mod header_map;
 mod lock_tests;
 mod locks;
 mod mapped_range;
+mod native;
 mod open_files;
 mod probe;
 pub(super) use probe::probe;
@@ -267,6 +268,7 @@ struct OverlayInner {
     diff: PathBuf,
     open_files: open_files::OpenFiles,
     layers: Vec<Layer>, // newest -> oldest
+    native: Option<crate::backup::pg_basebackup::Source>,
     block_size: NonZeroUsize,
     inflight: Mutex<HashSet<PathBuf>>, // tracks in-progress copy-ups per path
     cache: Mutex<HashMap<PathBuf, BlockCacheEntry>>,
@@ -348,11 +350,26 @@ impl Overlay {
         layers: Vec<Layer>,
         block_size: usize,
     ) -> Result<Self> {
+        Self::with_source(
+            base.as_ref().to_owned(),
+            diff.as_ref().to_owned(),
+            layers,
+            block_size,
+            None,
+        )
+    }
+
+    fn with_source(
+        base_path: PathBuf,
+        diff_root: PathBuf,
+        layers: Vec<Layer>,
+        block_size: usize,
+        native: Option<crate::backup::pg_basebackup::Source>,
+    ) -> Result<Self> {
         let block_size = NonZeroUsize::new(block_size)
             .ok_or_else(|| Error::Cli("block size cannot be zero".into()))?;
         let open_files = open_files::OpenFiles::new()?;
-        let base_path = base.as_ref().to_path_buf();
-        let diff_root = diff.as_ref().to_path_buf();
+        let no_wal = native.is_none() && parse_bool_env("PBKFS_NO_WAL", false);
         let data_path = diff_root.join("data");
         if !data_path.exists() {
             fs::create_dir_all(&data_path)?;
@@ -375,7 +392,8 @@ impl Overlay {
                 delta_index: DeltaIndex::new(),
                 delta_file_locks: LockTable::new(),
                 delta_block_locks: LockTable::new(),
-                no_wal: parse_bool_env("PBKFS_NO_WAL", false),
+                no_wal,
+                native,
             }),
         };
 
@@ -409,6 +427,15 @@ impl Overlay {
             return Ok(Some(fs::read(diff_path)?));
         }
 
+        if let Some(source) = self.native() {
+            if self.is_pg_datafile(rel) {
+                return match self.logical_len(rel)? {
+                    Some(len) => self.read_range(rel, 0, len.try_into()?),
+                    None => Ok(None),
+                };
+            }
+            return source.read_range(rel, 0, usize::MAX);
+        }
         let (base_path, compression, incremental) = match self.try_layer_path(rel)? {
             Some(v) => v,
             None => return Ok(None),
@@ -454,9 +481,16 @@ impl Overlay {
         let is_datafile = self.is_pg_datafile(rel);
         let source = self.backup_source();
         let sources = is_datafile.then(|| source.page_sources(rel)).transpose()?;
-        let no_backup = match &sources {
-            Some(layers) => layers.is_empty(),
-            None => self.matching_layers(rel).is_empty(),
+        let no_backup = if let Some(native) = self.native() {
+            if !is_datafile && !diff_path.try_exists()? {
+                return native.read_range(rel, offset, size);
+            }
+            !is_datafile || native.len(rel).is_none()
+        } else {
+            match &sources {
+                Some(layers) => layers.is_empty(),
+                None => self.matching_layers(rel).is_empty(),
+            }
         };
         // Keep the backing pages, marker and delta slots consistent across a range.
         let lock = is_datafile.then(|| self.file_lock(rel));
@@ -510,7 +544,7 @@ impl Overlay {
 
         if let Some(len) = logical_len {
             if offset >= len {
-                if is_datafile {
+                if is_datafile && self.native().is_none() {
                     // Serve zeroed blocks beyond logical length instead of EOF to
                     // let WAL replay extend relations without raising short reads.
                     debug!(
@@ -686,7 +720,7 @@ impl Overlay {
         // For PostgreSQL transaction/status files we should not combine lengths
         // from multiple backups: use the diff file if present, otherwise the
         // file from the newest matching layer only.
-        if self.is_system_status_file(rel) {
+        if self.native().is_none() && self.is_system_status_file(rel) {
             let diff_path = self.inner.diff.join(rel);
             if let Ok(meta) = fs::metadata(&diff_path) {
                 return Ok(Some(meta.len()));
@@ -1612,15 +1646,30 @@ impl Overlay {
         let mut marker = self.truncate_marker(rel)?;
         let end = offset.saturating_add(data.len() as u64);
         let new_relation = marker.is_none()
-            && self.top_layer_datafile_meta(rel).is_none()
+            && !self.top_layer_has_datafile(rel)
             && self.matching_layers(rel).is_empty();
         // Acquire exclusive access before changing any slots if this write must
         // also publish a length. A truncate may win the lock in between.
         let _exclusive;
-        if new_relation || marker.is_some_and(|m| end > m.len) {
+        let mut first_extension = false;
+        let extending_native = self
+            .native()
+            .and_then(|s| s.len(rel))
+            .filter(|len| marker.is_none() && end > *len);
+        if new_relation || extending_native.is_some() || marker.is_some_and(|m| end > m.len) {
             drop(shared);
             _exclusive = file_lock.write();
             marker = self.truncate_marker(rel)?;
+            if let (None, Some(base_end)) = (marker, extending_native) {
+                // A zero extension has no slots. Keep the original dictionary
+                // boundary and publish the new length under the same lock.
+                self.invalidate_cache(rel);
+                let len = self.unmarked_datafile_len(rel)?.unwrap_or(base_end);
+                // A failed publication can leave a slot beyond the base. Its
+                // length is not durable once the page reverts to all zeros.
+                first_extension = true;
+                marker = Some(TruncateMarker { len, base_end });
+            }
         }
         // A write can be the first access after a remount. Load existing slots
         // before opening (and potentially creating) either delta file.
@@ -1720,6 +1769,7 @@ impl Overlay {
                             }
                             // If punch succeeded, try to shrink tail if this was the highest block.
                             if punch_res.is_ok() {
+                                let _tail = bitmap.open_writers.lock();
                                 if let Err(err) = shrink_full_tail(&full_file, block_no) {
                                     warn!(
                                         path = %rel.display(),
@@ -1746,6 +1796,8 @@ impl Overlay {
                             .fetch_max(payload.len() as u64, Ordering::Relaxed);
                     }
                     EncodedDelta::Full => {
+                        // Do not race a tail size check followed by ftruncate.
+                        let _tail = bitmap.open_writers.lock();
                         write_full_page(&full_file, block_no, new_page)?;
                         write_full_ref_slot(&patch_file, block_no)?;
                         self.mark_dirty_path(full_path.clone());
@@ -1766,8 +1818,12 @@ impl Overlay {
 
         // A zero-filled extension can have no slots at all.
         if let Some(marker) = marker {
-            if end > marker.len {
-                self.write_truncate_marker(rel, TruncateMarker { len: end, ..marker })?;
+            if first_extension || end > marker.len {
+                let len = end.max(marker.len);
+                let published = self.write_truncate_marker(rel, TruncateMarker { len, ..marker });
+                // Failed publication must not let record_write suppress a retry.
+                self.invalidate_cache(rel);
+                published?;
             }
         } else if new_relation {
             let file = fs::OpenOptions::new()
@@ -2122,6 +2178,15 @@ impl Overlay {
     /// Move the datafile and delta artifacts. Locks stay with their paths so
     /// callers already waiting on either name still synchronize with new ones.
     pub fn rename_pg_datafile(&self, src: &Path, dst: &Path) -> Result<()> {
+        self.rename_relation(src, dst, || Ok(()))
+    }
+
+    pub(super) fn rename_relation(
+        &self,
+        src: &Path,
+        dst: &Path,
+        publish: impl FnOnce() -> io::Result<()>,
+    ) -> Result<()> {
         if src == dst {
             return Ok(());
         }
@@ -2160,6 +2225,9 @@ impl Overlay {
             fs::create_dir_all(parent)?;
         }
 
+        if self.native().is_some() {
+            return self.rename_native_base(src, dst, publish);
+        }
         // A diff-only source uses a zero dictionary. Preserve that boundary
         // when its new name would otherwise resolve to a backup relation.
         if !src_truncate_marker.try_exists()?
@@ -2174,6 +2242,7 @@ impl Overlay {
         self.invalidate_cache(dst);
         self.inner.open_files.forget_pair(&src_patch, &src_full);
         self.inner.open_files.forget_pair(&dst_patch, &dst_full);
+        publish()?;
         // Remove existing destination artifacts to allow regular-file overwrite.
         let _ = fs::remove_file(&dst_patch);
         let _ = fs::remove_file(&dst_full);
@@ -2434,7 +2503,11 @@ impl Overlay {
 
     pub fn top_layer_has_datafile(&self, relative: impl AsRef<Path>) -> bool {
         let rel = relative.as_ref();
-        self.is_pg_datafile(rel) && self.top_layer_datafile_meta(rel).is_some()
+        self.is_pg_datafile(rel)
+            && self.native().map_or_else(
+                || self.top_layer_datafile_meta(rel).is_some(),
+                |s| s.len(rel).is_some(),
+            )
     }
 
     fn top_layer_meta(&self, rel: &Path) -> Option<FileMeta> {
@@ -2751,6 +2824,9 @@ impl Overlay {
         let diff_path = self.inner.diff.join(rel);
         if diff_path.try_exists()? {
             return Ok(());
+        }
+        if let Some(source) = self.native() {
+            return self.copy_native(source, rel, &diff_path);
         }
         let Some((ref top_idx, ref top_path)) = self.first_layer(rel)? else {
             // If this looks like a main-fork relation file (datafile) but is
@@ -3536,6 +3612,9 @@ impl Overlay {
         &self,
         rel: &Path,
     ) -> io::Result<Option<(PathBuf, Option<CompressionAlgorithm>, bool)>> {
+        if let Some(source) = self.native() {
+            return Ok(source.plain_path(rel).map(|path| (path, None, false)));
+        }
         Ok(self.first_layer(rel)?.map(|(idx, path)| {
             let layer = &self.inner.layers[idx];
             (path, layer.compression, layer.incremental)

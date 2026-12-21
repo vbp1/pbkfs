@@ -79,7 +79,15 @@ impl OverlayFs {
             Contents::Relation(self.overlay.pin_relation(rel, attr.size)?)
         } else if self.no_wal && Self::is_pg_wal_child(rel) && self.wal_state_get(rel).is_some() {
             Contents::VirtualWal
-        } else if from_diff {
+        } else if from_diff
+            || self
+                .overlay
+                .native()
+                .is_some_and(|s| s.plain_path(rel).is_none())
+        {
+            if !from_diff {
+                self.overlay.ensure_copy_up(rel)?;
+            }
             let path = self.overlay.diff_root().join(rel);
             Contents::Regular(OpenOptions::new().read(true).write(true).open(path)?)
         } else {
