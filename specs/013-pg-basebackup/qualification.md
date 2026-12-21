@@ -1,16 +1,49 @@
 # Native backup qualification
 
+## Rust integration tests, 2026-12-21
+
+Run the [two opt-in Cargo targets](../../README.md#real-pg_basebackup-tests)
+separately. Each owns its child processes, starts PostgreSQL on a private
+Unix socket, compares the mounted tree with PostgreSQL tools and checks
+that no mounts or children remain. The S3 target starts MinIO on loopback
+and tests a different incremental at the same URI without changing the
+endpoint or credentials. It checks the object contents after each phase.
+
+On Linux x86-64 offload, Cargo built the targets with Rust 1.85.1. The
+default (gates unset) and invalid-configuration checks ran through Cargo.
+The real runs used the resulting optimized test executables and matching
+`pbkfs` in private PID, mount and network namespaces without Python.
+`POSTGRES_BIN_DIR=/no/such/bin` and explicitly requesting S3 without the
+feature both failed as expected. Interrupting a PostgreSQL 17 run during
+a mount returned an error and left no processes, mounts or temporary tree.
+
+| PostgreSQL | Local suite | MinIO: plain and four tar formats, two WAL modes each |
+| --- | --- | --- |
+| 17.11 | Passed, 210,000 rows | 10/10 |
+| 18.6 | Passed, 1,000,000 rows | 10/10 |
+| 19.0 | Passed, 210,000 rows | 10/10 |
+
+All 30 MinIO cases matched the reference and rejected the substituted
+backup on remount. The clients used MinIO RELEASE.2025-09-07T16-13-09Z
+and mc RELEASE.2025-08-13T08-35-41Z. No AWS account was used.
+
+The PostgreSQL 18.6 local run used the default feature set without S3 and
+`PBKFS_E2E_LARGE=1`. Both explicit and discovered chains matched 997 files
+on one timeline and 1,000 across promotion. Both recovery comparisons
+matched all 20,348,894 COPY bytes. The filesystem did not support FICLONE,
+so no optional clone timings were collected.
+
 ## Automatic chain selection, 2026-12-21
 
 On offload, four real FUSE runs used PostgreSQL 18.6 and the same Rust 1.85.1
-debug binary with `s3` enabled. The plain `pg_basebackup_e2e.py` promotion
+debug binary with `s3` enabled. The plain promotion
 case mounted FULL → I1 → I2 both explicitly and via I2 plus `--backup-root`.
 Both mounts matched `pg_combinebackup` (999 files, 325,848,262 bytes, excluding
 the generated manifest). The discovered binding contained the ordered chain.
 Repeating the command worked. A different tip, missing parent or ambiguous
 parent failed without changing the diff.
 
-The `pg_tar_e2e.py` cases covered local Zstandard, MinIO plain and MinIO
+The archive and S3 cases covered local Zstandard, MinIO plain and MinIO
 Zstandard. They used explicit selection for fetched WAL and discovery for
 streamed WAL. Comparison with the reference, WAL recovery, SQL, writes,
 restart, remount and unchanged source content passed. Nested S3 manifest
@@ -25,7 +58,7 @@ first in `PATH`, follow the [prerequisites](acceptance.md) and run this command
 for the matching major (17, 18 or 19):
 
 ```bash
-PBKFS_BIN="$PWD/target/release/pbkfs" bash tests/integration/pg_basebackup_e2e.sh --major 17
+PBKFS_E2E_PG_MAJOR=17 PBKFS_E2E_PG_BASEBACKUP=1 cargo test --release --test integration_pg_basebackup_e2e_tests -- --nocapture
 ```
 
 The test verified FULL → I1 → I2 with `pg_verifybackup` and compared mounted
@@ -48,7 +81,7 @@ No change to on-disk PBKFS formats is required.
 
 ## Timeline changes between layers
 
-Run the same test with `--promote` (for example, `--major 19 --promote`).
+The same test also exercises a promotion between FULL and I1.
 The standby starts before FULL and replays its end LSN before promotion.
 I1 and I2 are taken on timeline 2. The test asserts the parent label and
 compares the mounted files with the matching `pg_combinebackup` output.
@@ -82,12 +115,7 @@ also rejects a parent whose WAL extends one byte beyond the earlier fork.
 
 ## External targets in one mount
 
-Use a disposable Linux environment with real FUSE, Python 3, a non-root user
-and the matching PostgreSQL tools first in `PATH`:
-
-```bash
-PBKFS_BIN="$PWD/target/release/pbkfs" bash tests/integration/pg_external_e2e.sh
-```
+The local Cargo suite includes [external targets](../../tests/integration/native_pg/archive.rs) with a pre-existing tablespace.
 
 The test passed on 17.11, 18.6 and 19.0. FULL and I1 used distinct external
 tablespace directories. Every reference file except the generated manifest
@@ -107,11 +135,7 @@ FULL. The mount does not support creating or replaying new tablespace links.
 
 ## PostgreSQL tar directories
 
-With the same prerequisites as the external-target test, run:
-
-```bash
-PBKFS_BIN="$PWD/target/release/pbkfs" python3 -IB tests/integration/pg_tar_e2e.py
-```
+The local Cargo suite exercises both WAL layouts for each archive format.
 
 On PostgreSQL 17.11, 18.6 and 19.0, FULL with streamed WAL and both I1
 variants (`-Xs` and `-Xfetch`) matched the separately unpacked and combined
@@ -120,9 +144,8 @@ tablespace map are not PGDATA files. Both servers completed WAL recovery.
 SQL, writes, restart, remount, cleanup, unchanged source hashes and rejection
 of a corrupt header before modifying the diff passed for each major version.
 
-Repeat the command with `gzip`, `lz4` or `zstd` as its final argument. The
-reference extractor needs Python gzip and the system `liblz4.so.1` and
-`libzstd.so.1` libraries. All twelve major/format combinations passed both
+The Rust reference extractor uses `flate2`, `lz4_flex` and `zstd` without
+the PBKFS backup reader. All twelve major/format combinations passed both
 WAL layouts, including rejection of a compressed archive shortened by one
 byte before changing the diff. Unit tests also exercised cache eviction,
 backward reads and truncated frames. Static review found no P0/P1 issues.

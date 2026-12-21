@@ -27,6 +27,29 @@ cargo test
 cargo audit
 ```
 
+### Real pg_basebackup tests
+
+The Rust tests create disposable clusters, backups, mounts and diffs. They
+skip by default. Run as a non-root Linux user with `/dev/fuse` access,
+`fusermount3` or `fusermount`, and a short, absolute `TMPDIR` with space
+for several copies. The local test covers promotion, crash recovery,
+existing tablespaces, external WAL and all four tar variants. Put matching
+PostgreSQL 17, 18 or 19 tools in `PATH`
+or set `POSTGRES_BIN_DIR` to their absolute directory. Use a build with
+gzip, LZ4 and Zstandard support. An explicitly enabled test fails if a
+prerequisite is missing. Neither suite needs Python or pg_probackup.
+
+```bash
+PBKFS_E2E_PG_BASEBACKUP=1 cargo test --test integration_pg_basebackup_e2e_tests -- --nocapture
+PBKFS_E2E_S3=1 cargo test --features s3 --test integration_pg_basebackup_s3_e2e_tests -- --nocapture
+```
+
+The S3 suite starts a private MinIO server on loopback. Install `minio`
+and `mc` in `PATH` or set `PBKFS_MINIO_BIN` and `PBKFS_MC_BIN` to absolute
+executable paths. No external bucket or AWS credentials are needed. Use
+`--release` for faster hashing and compression. See [test settings and
+coverage](specs/013-pg-basebackup/acceptance.md).
+
 ## Usage
 pbkfs supports two mount modes:
 - **Background (default):** `pbkfs mount` forks a worker and returns after it starts. Use `--wait`/`--timeout` to wait for mount completion.
@@ -142,7 +165,7 @@ uncompressed tar for large random-access workloads.
 For PostgreSQL 17, verify a separately unpacked reference with the matching
 `pg_verifybackup`. PostgreSQL 18 can check the tar files with `-Ft -n` but
 requires an unpacked reference to check WAL. PostgreSQL 19 also verifies
-WAL in tar format. See [the verification example](tests/integration/pg_tar_e2e.py).
+WAL in tar format. See [the verification example](tests/integration/native_pg/archive.rs).
 
 **Tablespaces, WAL and symbolic links.** For plain backups keep the original
 `pg_tblspc/<oid>` and `pg_wal` links and each layer's separate, immutable

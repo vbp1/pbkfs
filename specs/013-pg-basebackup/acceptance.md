@@ -8,20 +8,24 @@ See [version, timeline, tablespace and archive qualification](qualification.md),
 
 Tested the source through `cabb8ea` on 2026-12-21 on Linux x86-64 offload,
 Rust 1.85.1, release profile, PostgreSQL 18.6, real FUSE. Run as a non-root
-user with read/write access to `/dev/fuse`, PostgreSQL 18 tools, Python 3.9+
-and fusermount3 in PATH. Use an isolated host with room for several copies of
-the test data in TMPDIR. From the repository root after a release build:
+user with [the real test prerequisites](../../README.md#real-pg_basebackup-tests).
+The Rust suite runs both a single timeline and a promoted replica, then
+external targets and all local archive variants. `PBKFS_E2E_PG_MAJOR`
+optionally pins the expected major (otherwise detected from `postgres`).
+`PBKFS_E2E_LARGE=1` selects one million rows instead of 210,000 for the
+plain chains and requires the default 8 KiB pages and 1 GiB segments:
 
 ```bash
-PBKFS_BIN="$PWD/target/release/pbkfs" bash tests/integration/pg_basebackup_e2e.sh
-PBKFS_BIN="$PWD/target/release/pbkfs" bash tests/integration/pg_basebackup_e2e.sh --large
+PBKFS_E2E_PG_BASEBACKUP=1 cargo test --release --test integration_pg_basebackup_e2e_tests -- --nocapture
+PBKFS_E2E_LARGE=1 PBKFS_E2E_PG_BASEBACKUP=1 cargo test --release --test integration_pg_basebackup_e2e_tests -- --nocapture
 ```
 
-The [test](../../tests/integration/pg_basebackup_e2e.py) creates private
+The [test](../../tests/integration/native_pg/plain.rs) creates private
 clusters and sockets, generates FULL → I1 → I2 and a different cluster, and
-runs pg_verifybackup. Exit 77 means the FUSE prerequisites are missing, not
-a pass. Both fixture sizes passed. The large case updates rows on opposite
-sides of the 1 GiB relation segment boundary.
+runs pg_verifybackup. Both fixture sizes passed in the baseline. The large
+case updates rows on opposite sides of the 1 GiB relation segment boundary.
+See the [Rust test results](qualification.md#rust-integration-tests-2026-12-21)
+for the subsequent Cargo migration.
 
 ## Correctness
 
@@ -70,19 +74,19 @@ there is no clone measurement. The legacy 8-thread, 64-block smoke check took
 
 ## Optional S3 transport
 
-On isolated loopback MinIO RELEASE.2025-09-07T16-13-09Z, run
-`tests/integration/pg_tar_e2e.py` with `--s3` and either `--plain`, no
-additional arguments (tar), `gzip`, `lz4` or `zstd`. Use a release binary
-built with `--features s3`, `/minio`, `/mc`, matching PostgreSQL tools and
-FUSE. The client does not use either test executable.
+The S3 test runs plain, tar, gzip, LZ4 and Zstandard on loopback (tested
+with MinIO RELEASE.2025-09-07T16-13-09Z). `minio` and `mc` are test-only
+tools. Each case uses fresh storage and generated credentials.
 
-PostgreSQL 18.6 passed all five variants with both fetched and streamed WAL,
-including byte comparison, existing tablespace, SQL, writes, file modes,
-remount, rejection of a changed URI or index and unchanged S3 contents.
-17.11 passed tar and Zstandard and 19.0 passed tar and LZ4. The Zstandard
-and LZ4 runs were repeated after the file-mode and native EOF fixes, including
-both WAL modes. A concurrent run hit the process limit on PostgreSQL startup; the
-isolated repeat passed. The HTTP tests check connection reuse and reject
+```bash
+PBKFS_E2E_S3=1 cargo test --release --features s3 --test integration_pg_basebackup_s3_e2e_tests -- --nocapture
+```
+
+PostgreSQL 17.11, 18.6 and 19.0 passed all five variants with both fetched
+and streamed WAL, including byte comparison, an existing tablespace, SQL,
+writes, file modes, remount, rejection of a changed URI or index and
+unchanged S3 contents. The [qualification report](qualification.md) lists
+the tested versions. The HTTP tests check connection reuse and reject
 malformed responses. This does not qualify AWS, credential rotation, TLS
 deployment or end-to-end performance against Enterprise.
 
@@ -107,8 +111,9 @@ index generation, FUSE, decompression, PostgreSQL and WAN latency.
 
 PostgreSQL 18.6 on x86-64, plain FULL → I1 → I2. The custom builds used
 128 pages per relation segment and matched the WAL page to the data page.
-The middle row is the standard build. Run `pg_basebackup_e2e.py` with the
-corresponding `--block-kib` and `--wal-mib` and matching server and tools.
+The middle row is the standard build. For a matching custom server and
+tools, set `PBKFS_E2E_BLOCK_KIB` (expected page size, default 8) and
+`PBKFS_E2E_WAL_MIB` (initdb WAL segment size, default 16).
 
 | Data / WAL page (KiB) | Relation segment (pages) | WAL segment (MiB) | FULL files | Combined files | Unchanged source entries |
 | ---: | ---: | ---: | ---: | ---: | ---: |
