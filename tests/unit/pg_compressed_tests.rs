@@ -36,6 +36,6 @@ fn tar_end_is_exact_even_if_trailing_bytes_are_zeroes() {
     let cache = Cache::default();
     for len in [1023, 1024, 1025] {
         let s = stream(&vec![0; len], &cache);
-        assert_eq!(s.scan(&mut Sha256::new()).is_ok(), len == 1024);
+        assert_eq!(s.scan(|_| {}).is_ok(), len == 1024);
     }
 }

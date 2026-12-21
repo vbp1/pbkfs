@@ -58,7 +58,7 @@ flowchart TD
     Source --> Native[pg_basebackup]
     Pro --> Store[(Local pbk_store)]
     Native -->|Plain files or tar| Local[(Local backup directories)]
-    Native -->|Indexed objects| Remote[Optional S3 client]
+    Native -->|Read-only objects| Remote[Optional S3 client]
     Remote -->|LIST and Range GET| Bucket[(S3 prefixes)]
 ```
 
@@ -95,7 +95,8 @@ control compatibility. Each delta file has its own version in its header.
 | pg_probackup binding | 1 (also if absent), 2 | Mount writes 2 before FUSE starts. |
 | Local pg_basebackup binding | 3, 4 | Write 4 for external targets, otherwise 3. Reuse keeps the version. |
 | S3 pg_basebackup binding | 5 | Write 5 on first mount only; no transition to or from local storage. |
-| S3 layer index | 1 | Generate locally. Publish last at a new immutable prefix. |
+| Optional S3 layer index | 1 | Build locally; publish last at a new prefix. |
+| Local S3 tar header cache | 1 | Versioned name. Rebuild, never upgrade. |
 | `.patch` | 2, 3 | The first `PATCH_LZ4` write upgrades that file to 3. |
 | `.full` | 1 | No change when a patch file upgrades. |
 
@@ -112,55 +113,71 @@ upgrade or downgrade between source types.
 
 ### S3 index publication and reuse
 
-Repeat the publication steps for each FULL or incremental layer. The
-operator controls uploads. PBKFS never writes to the bucket. See the
-[CLI instructions](README.md#s3-for-pg_basebackup).
+A [mount](README.md#s3-for-pg_basebackup) needs only LIST and GET. The
+worker selects direct or indexed reads independently for each layer. It never
+publishes objects. Discovery uses PostgreSQL manifests and backup labels.
 
 ```mermaid
 sequenceDiagram
-    participant Op as Backup operator
-    participant Index as pbkfs pg-index
-    participant S3 as S3 bucket
     participant Worker as Mount worker
+    participant S3 as S3 bucket
     participant Diff as Local diff
-    Op->>Index: Verified local plain or tar directory
-    Index-->>Op: JSON on stdout
-    Op->>S3: Upload layer under a fresh prefix
-    Op->>S3: Publish pbkfs-index.json last beside backup_manifest
-    Worker->>S3: List objects and read each selected index and metadata
-    Worker->>Worker: Check chain, object inventory and fingerprints
-    alt New diff
-        Worker->>Diff: Publish binding v5 under lock
-    else Remount
-        Worker->>Diff: Validate against the saved chain before reuse
+    Worker->>S3: List layer keys, sizes and ETags
+    alt Optional pbkfs-index.json present
+        Worker->>S3: Read and validate the v1 index
+    else Native tar without index
+        Worker->>Diff: Check for bound v1 tar headers
+        opt Cache absent
+            Worker->>S3: Read tar headers or decode compressed stream
+        end
+    else Plain without index
+        Worker->>Worker: Project object keys and standard directories
     end
-    Worker->>S3: Range GET with If-Match on a cache miss
-    Worker->>Worker: Check response range, ETag and chunk SHA-256
+    Worker->>S3: Read manifest and required recovery metadata
+    Worker->>Worker: Validate chain, block maps and layer identities
+    Worker->>Diff: Check and publish binding v5 under lock
+    Worker->>Diff: Publish any new local header caches
+    Worker->>S3: Range GET with If-Match on demand
 ```
 
-The index describes a single layer, not its position in a chain. Discovery
-uses manifests and backup labels. A missing or invalid index on a selected
-S3 layer aborts the mount; PBKFS does not build it from the bucket. The
-128 MiB limit applies to the serialized JSON, including the chunk hashes.
-A compressed member offset is a position in the decoded stream, not a seek
-point in the compressed object.
+Binding v5 stores `source.type = pg_basebackup_s3`, byte-exact ordered URIs
+and per-layer fingerprints. No new binding fields or upgrades are required.
+The direct fingerprint has its own domain and covers endpoint, URI, ordered
+keys, sizes, ETags, native metadata and, for tar, the original headers and
+tablespace map. The indexed fingerprint remains unchanged: endpoint, index
+ETag and bytes, indexed keys and ETags, and native metadata. Indexed readers
+without direct support reject a missing index. A mode change cannot reuse a
+diff. Readers predating v5 reject the binding. Cleanup treats URIs as remote.
 
-Binding v5 stores `source.type = pg_basebackup_s3`, byte-exact
-ordered URIs and per-layer fingerprints. The latter cover the endpoint,
-index ETag and bytes, indexed keys and ETags, and native chain metadata.
-The index includes physical lengths, SHA-256 per 1 MiB chunk, logical paths,
-member offsets, sizes, permissions, modification times and compressed-stream
-metadata prefixes. It is trusted input, not a signature. The checksum covers
-the deterministic JSON serialization of the layer. Never accept unsupported
-versions or publish a binding before validating the chain. Interrupted index
-uploads require a new prefix; old readers reject v5. Binding publication uses
-the same atomic protocol as v3/v4. Cleanup never uses URIs as local paths.
+Direct plain reads reconstruct only object parents and standard PostgreSQL
+directories. An empty tablespace with no keys has no discoverable OID; use
+an indexed layer or tar to preserve it. File attributes default to mode 0600
+and timestamp zero; directory permissions default to 0700.
+
+The optional index describes one layer. It includes object sizes, SHA-256
+per physical MiB, file paths, offsets, permissions, modification times and
+metadata prefixes for compressed streams. Its checksum covers deterministic
+JSON serialization of the layer. It is trusted input, not a signature.
+Reject invalid, unsupported or oversized (over 128 MiB) indexes. Never retry
+as a direct mount on an index error. Only indexed reads verify chunk hashes.
+
+For direct tar reads, `.pbkfs-tar-v1-<inventory digest>` in the diff stores a
+32-byte SHA-256 followed by original 512-byte headers in scan order, including
+terminators. The digest in the filename covers endpoint, URI and object
+inventory. Only a bound diff can supply headers. Replay verifies the checksum,
+reparses headers and checks the resulting chain against the binding before
+reuse. Corruption stops the mount; deletion permits a fresh scan. Publish
+under the diff lock by syncing a private file and renaming it after writing
+the binding. An interrupted write needs no migration: ignore temporary files,
+rebuild missing caches. Other cache versions have distinct names and are not
+read or overwritten. Cleanup removes caches along with the diff. These files
+are not required for correctness or compatibility.
 
 `src/storage` exposes positional reads and strict exact reads independently
 of FUSE. The optional S3 client creates a Tokio runtime **after** fork, pools
 HTTP/1 connections per bucket, limits concurrent GETs to eight and disables
 retries. Require a quoted LIST ETag, If-Match, 206, matching ETag, range,
-object size and body length. Each layer retains one checked physical chunk
+object size and body length. Each indexed layer retains one checked physical chunk
 independently of the shared decoded cache. Format adapters own metadata,
 logical file reconstruction and checksum policy, not the transport.
 
@@ -172,8 +189,8 @@ validates manifest paths before projecting names, and serves bounded reads.
 The tar-specific fingerprint includes archive names, sizes, headers and the
 tablespace map. The map is consumed before recovery; its absolute locations
 are never opened. All member data stays under the recorded root, so tar alone
-uses v3. Existing plain fingerprints and delta formats are unchanged. Older
-readers cannot validate a tar layer as plain; cleanup still protects its root.
+uses v3 for local inputs. Plain fingerprints and delta formats are unchanged.
+Older readers cannot validate tar as plain; cleanup still protects its root.
 
 Compressed tar offsets refer to the decoded stream. The initial scan checks
 both tar terminators, exact decoded length and codec termination. Accept
@@ -181,8 +198,8 @@ multiple gzip members (streamed WAL), one LZ4 frame or one Zstandard frame.
 A chain shares one forward decoder and a FIFO of 256 × 256 KiB buffers keyed
 by archive ID and decoded page number. A miss behind the cursor or in another
 archive reopens a decoder at byte zero using positional reads. Only complete
-reads or clean EOF enter the cache. The cache and the local tar index live
-only for the mount. The published S3 index stays in the bucket.
+reads or clean EOF enter the cache. The decoded cache and local tar index
+live only for the mount. Persistent S3 header caches contain no decoder state.
 
 ### External inputs (directory version 4)
 

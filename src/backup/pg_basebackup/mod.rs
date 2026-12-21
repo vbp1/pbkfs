@@ -59,13 +59,14 @@ impl Chain {
     }
 
     pub fn load_with_external(roots: &[PathBuf], allowed: &[PathBuf]) -> Result<Self> {
-        Self::load_selected(roots, allowed, None)
+        Self::load_selected(roots, allowed, None, None)
     }
 
     pub(crate) fn load_selected(
         roots: &[PathBuf],
         allowed: &[PathBuf],
         search: Option<&Path>,
+        _bound_diff: Option<&Path>,
     ) -> Result<Self> {
         let search = search
             .map(|base| discovery::scope(base, roots))
@@ -124,6 +125,8 @@ impl Chain {
                 &cache,
                 #[cfg(feature = "s3")]
                 &mut clients,
+                #[cfg(feature = "s3")]
+                _bound_diff,
             )
             .with_context(|| format!("invalid pg_basebackup layer {}", root.display()))?;
             if let (Some(base), Some(parent)) = (&search, layer.parent) {
@@ -351,6 +354,7 @@ impl Inventory {
         allowed: &HashSet<PathBuf>,
         cache: &compressed::Cache,
         #[cfg(feature = "s3")] clients: &mut crate::storage::s3::Clients,
+        #[cfg(feature = "s3")] bound_diff: Option<&Path>,
     ) -> Result<(Self, Layer, Links, Option<Archive>)> {
         let mut files = HashMap::new();
         let mut dirs = HashSet::new();
@@ -361,7 +365,7 @@ impl Inventory {
             #[cfg(feature = "s3")]
             {
                 Some(Archive::remote(
-                    root, &mut files, &mut dirs, &mut links, cache, clients,
+                    root, &mut files, &mut dirs, &mut links, cache, clients, bound_diff,
                 )?)
             }
         } else if Archive::present(root)? {

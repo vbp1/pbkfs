@@ -390,7 +390,12 @@ fn prepare(mut args: MountArgs, diff: PathBuf, previous: Option<Binding>) -> Res
                     .any(|p| crate::backup::pg_basebackup::is_remote(p)),
             "--perf-unsafe is not supported for pg_basebackup_s3"
         );
-        let source = Source::new(Chain::load_selected(roots, allowed, search)?)?;
+        let source = Source::new(Chain::load_selected(
+            roots,
+            allowed,
+            search,
+            existing.map(|_| diff.as_path()),
+        )?)?;
         let chain = source.chain();
         let binding = if let Some(b) = existing {
             b.validate_chain_with_external(chain.roots(), chain.identity(), chain.external())?;
@@ -450,7 +455,12 @@ fn prepare(mut args: MountArgs, diff: PathBuf, previous: Option<Binding>) -> Res
         Selection::PgProbackup(b) => vec![b.pbk_store_path.clone()],
         Selection::PgBasebackup(b, _) => b.source.inputs().cloned().collect(),
     };
-    let log = paths::validate(&args, &target, &diff, &inputs, &files)?;
+    let caches = match &selection {
+        #[cfg(feature = "s3")]
+        Selection::PgBasebackup(_, source) => source.header_paths(&diff),
+        _ => Vec::new(),
+    };
+    let log = paths::validate(&args, &target, &diff, &inputs, &files, &caches)?;
     Ok(Prepared {
         args,
         previous,
@@ -589,6 +599,12 @@ fn start(
                 b.header.refresh_for_reuse(&target, pid, host);
                 let binding = Binding::PgBasebackup(b);
                 locked.write_binding(&binding)?;
+                #[cfg(feature = "s3")]
+                let source = {
+                    let mut source = source;
+                    source.publish_headers(&diff_dir.path)?;
+                    source
+                };
                 start_worker()?;
                 info!(roots = ?source.chain().roots(), "pg_basebackup chain validated");
                 let overlay = with_overlay_options(&args, || {

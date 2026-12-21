@@ -128,6 +128,24 @@ impl Source {
         })
     }
 
+    #[cfg(feature = "s3")]
+    pub(crate) fn header_paths(&self, diff: &Path) -> Vec<PathBuf> {
+        self.chain
+            .archives
+            .iter()
+            .flatten()
+            .filter_map(|archive| archive.header_name().map(|name| diff.join(name)))
+            .collect()
+    }
+
+    #[cfg(feature = "s3")]
+    pub(crate) fn publish_headers(&mut self, diff: &Path) -> Result<()> {
+        for archive in self.chain.archives.iter_mut().flatten() {
+            archive.publish_headers(diff)?;
+        }
+        Ok(())
+    }
+
     pub fn chain(&self) -> &Chain {
         &self.chain
     }

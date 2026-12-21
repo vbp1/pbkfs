@@ -1,4 +1,4 @@
-//! Exercise indexed backups against a private loopback MinIO, never an ambient bucket.
+//! Exercise standard and optionally indexed backups against a private loopback MinIO, never an ambient bucket.
 #[cfg(all(target_os = "linux", feature = "s3"))]
 mod native_pg;
 

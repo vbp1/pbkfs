@@ -48,6 +48,7 @@ pub(super) fn validate(
     diff: &Path,
     inputs: &[PathBuf],
     files: &DaemonDefaults,
+    caches: &[PathBuf],
 ) -> Result<Option<PathBuf>> {
     let roots = inputs.iter().map(PathBuf::as_path).chain([target]);
     let protected = ProtectedTrees::check_diff(diff, roots, false)?;
@@ -67,6 +68,7 @@ pub(super) fn validate(
     for path in [&files.pid_diff, &files.stat_diff, &dirty, &lock, &binding]
         .into_iter()
         .chain(log.as_ref())
+        .chain(caches)
     {
         let location = worker_file(path)?;
         protected.check_path(&location)?;

@@ -1,5 +1,20 @@
 # Native backup qualification
 
+## Read-only S3 regression suite, 2026-12-21
+
+The [S3 suite](../../tests/integration/native_pg/archive.rs) runs each
+format and WAL mode twice: direct reads of the original backup and reads
+with a publisher-supplied v1 index. Only the fixture administrator writes
+to MinIO. The mount user has `ListBucket` and `GetObject` only. Direct
+plain tests change a relation byte without changing its length, key or
+manifest and check that the old diff cannot be reused. Direct tar tests
+reject a log path collision and corrupt cache, then delete the cache and
+check its reconstruction and the previously written SQL sample.
+
+The PostgreSQL 18.6 MinIO run passed both modes across all five formats
+and both WAL modes. The local suite also passed with S3 compiled in.
+These checks cover MinIO on loopback, not AWS.
+
 ## Rust integration tests, 2026-12-21
 
 Run the [two opt-in Cargo targets](../../README.md#real-pg_basebackup-tests)

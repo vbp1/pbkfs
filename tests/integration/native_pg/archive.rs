@@ -380,8 +380,8 @@ fn exercise(
     stop(pg, libc::SIGINT)?;
     lab.unmount(worker)
 }
-fn case(lab: &mut Lab, format: Format, remote: bool) -> Result<()> {
-    lab.reset(&format!("{format:?} S3={remote}"))?;
+fn case(lab: &mut Lab, format: Format, remote: bool, indexed: bool) -> Result<()> {
+    lab.reset(&format!("{format:?} S3={remote} indexed={indexed}"))?;
     let space = lab.root.join("space");
     fs::create_dir(&space)?;
     let pg = lab.init("primary")?;
@@ -440,7 +440,7 @@ fn case(lab: &mut Lab, format: Format, remote: bool) -> Result<()> {
         reject_damaged(lab, full, &layers[1], format)?;
     }
     if remote {
-        minio::prepare(lab, &layers)?;
+        minio::prepare(lab, &layers, indexed)?;
     }
     for (n, inc) in layers.iter().enumerate().skip(1) {
         let stream = n == 2;
@@ -475,7 +475,9 @@ fn case(lab: &mut Lab, format: Format, remote: bool) -> Result<()> {
         if external {
             return check_external(lab, &local, &gold, oid);
         }
-        let mode = if format == Plain {
+        let mode = if format == Plain && remote && !indexed {
+            0o600
+        } else if format == Plain {
             plain.join("restore.sh").metadata()?.mode() & 0o777
         } else {
             0o700
@@ -491,7 +493,47 @@ fn case(lab: &mut Lab, format: Format, remote: bool) -> Result<()> {
             let roots = [uri(full), uri(inc)];
             minio::serve(
                 lab,
-                |lab| exercise(lab, &roots, &gold, &relation, stream, mode),
+                |lab| {
+                    exercise(lab, &roots, &gold, &relation, stream, mode)?;
+                    if !indexed && format == Plain && stream {
+                        lab.server
+                            .as_ref()
+                            .context("missing MinIO")?
+                            .reject_new_etag(lab, &relation)?;
+                    }
+                    let caches = names(&lab.diff)?
+                        .into_iter()
+                        .filter(|n| n.starts_with(".pbkfs-tar-v1-"))
+                        .collect::<Vec<_>>();
+                    if !indexed && format != Plain {
+                        ensure!(caches.len() == 2, "missing local tar caches");
+                        let file = lab.diff.join(&caches[0]);
+                        if format == Tar && stream {
+                            lab.reject(
+                                lab.mount_cmd(&[], false).arg("--log-file").arg(&file),
+                                "paths must not overlap",
+                            )?;
+                            let original = fs::read(&file)?;
+                            let mut broken = original.clone();
+                            broken[32] ^= 1;
+                            fs::write(&file, broken)?;
+                            lab.reject(
+                                &mut lab.mount_cmd(&[], false),
+                                "invalid tar cache checksum",
+                            )?;
+                            fs::remove_file(&file)?;
+                            let worker = lab.mount(&mut lab.mount_cmd(&[], false))?;
+                            let pg = lab.start(&lab.mnt, "")?;
+                            check_sample(lab, true)?;
+                            stop(pg, libc::SIGINT)?;
+                            lab.unmount(worker)?;
+                            ensure!(fs::read(file)? == original, "tar cache not rebuilt");
+                        }
+                    } else {
+                        ensure!(caches.is_empty(), "unexpected local cache");
+                    }
+                    Ok(())
+                },
                 |lab| {
                     lab.reject(
                         &mut lab.mount_cmd(&[uri(full), uri(&layers[3 - n])], false),
@@ -516,7 +558,10 @@ pub(super) fn archives(lab: &mut Lab, remote: bool) -> Result<()> {
         minio::preflight(lab)?;
     }
     for format in [Plain, Tar, Gzip, Lz4, Zstd] {
-        case(lab, format, remote).with_context(|| format!("{format:?}, S3={remote}"))?;
+        case(lab, format, remote, false).with_context(|| format!("{format:?}, S3={remote}"))?;
+        if remote {
+            case(lab, format, true, true).with_context(|| format!("indexed {format:?}"))?;
+        }
     }
     Ok(())
 }

@@ -1,7 +1,7 @@
-//! Publish one index per verified immutable layer, after creating it locally.
+//! Read immutable layers directly, retaining v1 sidecar verification when present.
 //! Object hashes cover physical bytes, including compressed frame boundaries.
 use super::*;
-use crate::storage::s3::{Clients, Object as Remote};
+use crate::storage::s3::{Clients, Inventory as Listing, Object as Remote};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -284,6 +284,249 @@ impl Storage for Object {
         Ok(n)
     }
 }
+// Cache the original 512-byte headers, not trusted offsets or file contents.
+// Replay goes through the same tar parser and the same bound layer digest.
+#[derive(Debug)]
+pub(super) struct Headers {
+    name: String,
+    bytes: Vec<u8>,
+    cursor: Option<usize>,
+}
+impl Headers {
+    fn load(id: &str, diff: Option<&Path>) -> Result<Self> {
+        let mut h = Self {
+            name: format!(".pbkfs-tar-v1-{id}"),
+            bytes: Vec::new(),
+            cursor: None,
+        };
+        if let Some(dir) = diff {
+            let path = dir.join(&h.name);
+            match fs::symlink_metadata(&path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(h),
+                Err(e) => return Err(e.into()),
+                Ok(meta) => ensure!(
+                    meta.is_file() && meta.nlink() == 1,
+                    "invalid tar cache {path:?}"
+                ),
+            }
+            use std::io::Read;
+            let mut file = regular(&path)?;
+            let mut checksum = [0; 32];
+            file.read_exact(&mut checksum)?;
+            file.read_to_end(&mut h.bytes)?;
+            ensure!(
+                Sha256::digest(&h.bytes)[..] == checksum,
+                "invalid tar cache checksum: {path:?}"
+            );
+            h.cursor = Some(0);
+        }
+        Ok(h)
+    }
+    pub(super) fn replaying(&self) -> bool {
+        self.cursor.is_some()
+    }
+    pub(super) fn next(&mut self, buf: &mut [u8]) -> Result<()> {
+        let pos = self.cursor.context("not replaying headers")?;
+        let end = pos + buf.len();
+        buf.copy_from_slice(self.bytes.get(pos..end).context("truncated tar cache")?);
+        self.cursor = Some(end);
+        Ok(())
+    }
+    pub(super) fn record(&mut self, buf: &[u8]) {
+        self.bytes.extend_from_slice(buf);
+    }
+}
+
+impl Archive {
+    pub(in crate::backup::pg_basebackup) fn header_name(&self) -> Option<&str> {
+        self.headers.as_ref().map(|h| h.name.as_str())
+    }
+
+    pub(in crate::backup::pg_basebackup) fn publish_headers(&mut self, diff: &Path) -> Result<()> {
+        let Some(h) = self.headers.take() else {
+            return Ok(());
+        };
+        if h.replaying() {
+            return Ok(());
+        }
+        let dest = diff.join(&h.name);
+        let tmp = diff.join(format!(".pbkfs-tar-tmp-{}", uuid::Uuid::new_v4()));
+        let mut file = File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        let result = (|| -> Result<()> {
+            file.write_all(&Sha256::digest(&h.bytes))?;
+            file.write_all(&h.bytes)?;
+            file.sync_all()?;
+            match fs::symlink_metadata(&dest) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e.into()),
+                Ok(_) => anyhow::bail!("unexpected existing tar cache {dest:?}"),
+            }
+            fs::rename(&tmp, dest)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            fs::remove_file(tmp)?;
+        }
+        result
+    }
+
+    fn direct(
+        root: &Path,
+        files: &mut HashMap<PathBuf, u64>,
+        dirs: &mut HashSet<PathBuf>,
+        links: &mut Links,
+        cache: &Cache,
+        mut inventory: Listing,
+        bound_diff: Option<&Path>,
+    ) -> Result<Self> {
+        let mut archive = Self::default();
+        let hash = &mut archive.digest;
+        hash.update(b"pbkfs:s3:direct:v1\0");
+        hash.update(Sha256::digest(inventory.endpoint.as_bytes()));
+        hash.update(Sha256::digest(root.as_os_str().as_encoded_bytes()));
+        for (key, obj) in &inventory.objects {
+            path_name(Path::new(key))?;
+            hash.update(Sha256::digest(key.as_bytes()));
+            hash.update(obj.size()?.to_le_bytes());
+            hash.update(Sha256::digest(obj.etag().as_bytes()));
+        }
+        let manifest = inventory
+            .objects
+            .remove(MANIFEST)
+            .context("missing backup_manifest")?;
+        archive.insert_object(MANIFEST, manifest, files, links)?;
+        if FORMATS
+            .iter()
+            .any(|(ext, _)| inventory.objects.contains_key(&format!("base{ext}")))
+        {
+            let id = format!("{:x}", archive.digest.clone().finalize());
+            archive.headers = Some(Headers::load(&id, bound_diff)?);
+            let names = inventory.objects.keys().cloned().collect();
+            let open = |name: &str| -> Result<Arc<dyn Storage>> {
+                Ok(Arc::new(
+                    inventory
+                        .objects
+                        .remove(name)
+                        .context("missing S3 archive")?,
+                ))
+            };
+            archive.scan_tar(root, files, dirs, links, cache, (names, open))?;
+            if let Some(h) = &mut archive.headers {
+                if let Some(pos) = h.cursor {
+                    ensure!(pos == h.bytes.len(), "trailing tar cache data");
+                    h.bytes = Vec::new();
+                }
+            }
+        } else {
+            // Object stores have no POSIX directories. Recreate PostgreSQL's
+            // standard empty directories, and infer all other parents from keys.
+            for path in [
+                "pg_commit_ts",
+                "pg_dynshmem",
+                "pg_logical/mappings",
+                "pg_logical/snapshots",
+                "pg_notify",
+                "pg_replslot",
+                "pg_serial",
+                "pg_snapshots",
+                "pg_stat",
+                "pg_stat_tmp",
+                "pg_subtrans",
+                "pg_tblspc",
+                "pg_twophase",
+                "pg_wal/archive_status",
+                "pg_wal/summaries",
+                "pg_multixact/members",
+                "pg_multixact/offsets",
+            ] {
+                dirs.extend(Path::new(path).ancestors().map(Path::to_owned));
+            }
+            for key in inventory.objects.keys() {
+                let rel = Path::new(key);
+                ensure!(
+                    key != MAP && rel.parent() != Some(Path::new("pg_tblspc")),
+                    "invalid plain object {key}"
+                );
+                dirs.extend(rel.ancestors().skip(1).map(Path::to_owned));
+            }
+            let directory = ArchiveAttr {
+                kind: FileType::Directory,
+                mode: 0o700,
+                mtime: 0,
+            };
+            for dir in dirs
+                .iter()
+                .filter(|d| d.parent() == Some(Path::new("pg_tblspc")))
+            {
+                let id = dir
+                    .file_name()
+                    .and_then(|v| v.to_str())
+                    .context("missing tablespace oid")?;
+                let oid = id.parse::<u32>()?;
+                ensure!(oid != 0 && id == oid.to_string(), "invalid tablespace {id}");
+                links.archive_space(dir, &root.join(dir), id);
+                archive.attrs.insert(SPACES.into(), directory);
+                archive.attrs.insert(
+                    dir.clone(),
+                    ArchiveAttr {
+                        kind: FileType::Symlink,
+                        mode: 0o777,
+                        mtime: 0,
+                    },
+                );
+            }
+            for dir in dirs.iter() {
+                ensure!(
+                    !inventory
+                        .objects
+                        .contains_key(dir.to_str().context("non UTF-8 path")?)
+                        && dir != Path::new(MANIFEST),
+                    "file/directory conflict at {dir:?}"
+                );
+                archive.attrs.insert(links.project(dir.clone()), directory);
+            }
+            for (key, obj) in inventory.objects {
+                archive.insert_object(&key, obj, files, links)?;
+            }
+        }
+        Ok(archive)
+    }
+    fn insert_object(
+        &mut self,
+        key: &str,
+        obj: Remote,
+        files: &mut HashMap<PathBuf, u64>,
+        links: &Links,
+    ) -> Result<()> {
+        let size = obj.size()?;
+        files.insert(key.into(), size);
+        let name = links.project(key.into());
+        self.attrs.insert(
+            name.clone(),
+            ArchiveAttr {
+                kind: FileType::RegularFile,
+                mode: 0o600,
+                mtime: 0,
+            },
+        );
+        self.members.insert(
+            name,
+            Member {
+                key: key.into(),
+                archive: Arc::new(Backing::Direct(Arc::new(obj))),
+                prefix: Vec::new(),
+                offset: 0,
+                size,
+            },
+        );
+        Ok(())
+    }
+}
+
 impl Archive {
     pub(in crate::backup::pg_basebackup) fn remote(
         root: &Path,
@@ -292,12 +535,12 @@ impl Archive {
         links: &mut Links,
         cache: &Cache,
         clients: &mut Clients,
+        bound_diff: Option<&Path>,
     ) -> Result<Self> {
         let mut inventory = clients.inventory(root).context("list S3 layer")?;
-        let index = inventory
-            .objects
-            .remove(NAME)
-            .context("missing pbkfs-index.json")?;
+        let Some(index) = inventory.objects.remove(NAME) else {
+            return Self::direct(root, files, dirs, links, cache, inventory, bound_diff);
+        };
         let size = index.size()?;
         ensure!(
             size > 0 && size <= MAX_INDEX as u64,

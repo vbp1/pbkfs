@@ -11,6 +11,8 @@ pub(super) struct Server {
     endpoint: String,
     user: String,
     password: String,
+    reader: String,
+    secret: String,
     dir: tempfile::TempDir,
 }
 fn tool(key: &str, name: &str) -> Result<PathBuf> {
@@ -28,14 +30,16 @@ fn tool(key: &str, name: &str) -> Result<PathBuf> {
 }
 impl Server {
     pub(super) fn configure(&self, c: &mut Command) {
-        c.env("AWS_ACCESS_KEY_ID", &self.user)
-            .env("AWS_SECRET_ACCESS_KEY", &self.password)
+        c.env("AWS_ACCESS_KEY_ID", &self.reader)
+            .env("AWS_SECRET_ACCESS_KEY", &self.secret)
             .env("AWS_ENDPOINT_URL_S3", format!("http://{}", self.endpoint))
             .env("AWS_REGION", "us-east-1")
             .env("AWS_EC2_METADATA_DISABLED", "true");
     }
     fn redact(&self, text: &str) -> String {
-        text.replace(&self.user, "<redacted>")
+        text.replace(&self.reader, "<redacted>")
+            .replace(&self.secret, "<redacted>")
+            .replace(&self.user, "<redacted>")
             .replace(&self.password, "<redacted>")
     }
     fn mc(&self, lab: &Lab) -> Result<Command> {
@@ -49,6 +53,21 @@ impl Server {
     }
     fn admin(&self, cmd: &mut Command) -> Result<()> {
         run(cmd).map_err(|e| anyhow::anyhow!("{}", self.redact(&format!("{e:#}"))))
+    }
+    // Modify only a relation payload, keeping length, URI and manifest unchanged.
+    pub(super) fn reject_new_etag(&self, lab: &Lab, rel: &Path) -> Result<()> {
+        let original = lab.root.join("origin/FULL").join(rel);
+        let key = Path::new(DEST).join("FULL").join(rel);
+        let changed = self.dir.path().join("changed-relation");
+        let mut bytes = fs::read(&original)?;
+        *bytes.last_mut().context("empty test relation")? ^= 1;
+        fs::write(&changed, bytes)?;
+        self.admin(self.mc(lab)?.arg("cp").arg(&changed).arg(&key))?;
+        lab.reject(
+            &mut lab.mount_cmd(&[], false),
+            "identity differs from binding",
+        )?;
+        self.admin(self.mc(lab)?.arg("cp").arg(&original).arg(&key))
     }
     pub(super) fn check_binding(
         &self,
@@ -78,16 +97,22 @@ impl Server {
         Ok(())
     }
 }
-pub(super) fn prepare(lab: &Lab, layers: &[PathBuf; 3]) -> Result<()> {
+pub(super) fn prepare(lab: &Lab, layers: &[PathBuf; 3], indexed: bool) -> Result<()> {
     for key in ["origin", "swapped"] {
         fs::create_dir(lab.root.join(key))?;
     }
     for (n, path) in layers.iter().enumerate() {
-        let index = output(lab.cmd(PBKFS).arg("pg-index").arg(path), None)?;
-        serde_json::from_slice::<Value>(&index)?;
         let local = lab.root.join("origin").join(path.file_name().unwrap());
         copy_tree(path, &local)?;
-        fs::write(local.join(INDEX), index)?;
+        ensure!(
+            !local.join(INDEX).try_exists()?,
+            "unexpected index in original backup"
+        );
+        if indexed {
+            let index = output(lab.cmd(PBKFS).arg("pg-index").arg(path), None)?;
+            serde_json::from_slice::<Value>(&index)?;
+            fs::write(local.join(INDEX), index)?;
+        }
         let target = &layers[[0, 2, 1][n]];
         copy_tree(
             &local,
@@ -95,10 +120,17 @@ pub(super) fn prepare(lab: &Lab, layers: &[PathBuf; 3]) -> Result<()> {
         )?;
     }
     ensure!(
-        fs::read(lab.root.join("origin/fetch").join(INDEX))?
-            != fs::read(lab.root.join("origin/stream").join(INDEX))?,
-        "identical incremental indexes"
+        fs::read(lab.root.join("origin/fetch").join(MANIFEST))?
+            != fs::read(lab.root.join("origin/stream").join(MANIFEST))?,
+        "identical incremental manifests"
     );
+    if indexed {
+        ensure!(
+            fs::read(lab.root.join("origin/fetch").join(INDEX))?
+                != fs::read(lab.root.join("origin/stream").join(INDEX))?,
+            "identical incremental indexes"
+        );
+    }
     Ok(())
 }
 pub(super) fn serve(
@@ -127,6 +159,8 @@ pub(super) fn serve(
         child,
         user,
         password,
+        reader: Uuid::new_v4().simple().to_string()[..20].to_string(),
+        secret: Uuid::new_v4().simple().to_string(),
         dir,
         endpoint,
     };
@@ -140,6 +174,40 @@ pub(super) fn serve(
     })?;
     server.admin(server.mc(lab)?.args(["ready", "lab"]))?;
     server.admin(server.mc(lab)?.args(["mb", "lab/pbkfs-test"]))?;
+    server.admin(server.mc(lab)?.args([
+        "admin",
+        "user",
+        "add",
+        "lab",
+        &server.reader,
+        &server.secret,
+    ]))?;
+    let policy = server.dir.path().join("reader.json");
+    fs::write(
+        &policy,
+        serde_json::to_vec(&json!({
+            "Version": "2012-10-17",
+            "Statement": [
+                {"Effect":"Allow", "Action":["s3:ListBucket"], "Resource":["arn:aws:s3:::pbkfs-test"]},
+                {"Effect":"Allow", "Action":["s3:GetObject"], "Resource":["arn:aws:s3:::pbkfs-test/backups/*"]}
+            ]
+        }))?,
+    )?;
+    server.admin(
+        server
+            .mc(lab)?
+            .args(["admin", "policy", "create", "lab", "mount"])
+            .arg(policy),
+    )?;
+    server.admin(server.mc(lab)?.args([
+        "admin",
+        "policy",
+        "attach",
+        "lab",
+        "mount",
+        "--user",
+        &server.reader,
+    ]))?;
     // Keep endpoint, credentials and bucket fixed across the substitution.
     lab.server = Some(server);
     let server = lab.server.as_ref().unwrap();

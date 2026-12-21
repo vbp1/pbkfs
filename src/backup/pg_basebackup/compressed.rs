@@ -4,7 +4,6 @@ use super::{codecs::Codec, tar};
 use crate::storage::Storage;
 use anyhow::{ensure, Result};
 use parking_lot::Mutex;
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read};
 use std::sync::Arc;
@@ -67,12 +66,12 @@ impl Stream {
         }
     }
 
-    pub fn scan(&self, hash: &mut Sha256) -> Result<Vec<tar::Member>> {
+    pub fn scan(&self, mut header: impl FnMut(&[u8])) -> Result<Vec<tar::Member>> {
         let mut end = 0;
         let members = tar::scan(
             |offset, buf| {
                 self.read_exact_at(buf, offset)?;
-                hash.update(&*buf);
+                header(buf);
                 end = offset + buf.len() as u64;
                 Ok(())
             },

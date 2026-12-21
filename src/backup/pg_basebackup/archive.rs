@@ -108,6 +108,8 @@ pub(super) struct Archive {
     members: HashMap<PathBuf, Member>,
     attrs: HashMap<PathBuf, ArchiveAttr>,
     digest: Sha256,
+    #[cfg(feature = "s3")]
+    headers: Option<s3::Headers>,
 }
 
 fn regular(path: &Path) -> Result<File> {
@@ -186,12 +188,38 @@ impl Archive {
             names.insert(name);
         }
         ensure!(names.remove(MANIFEST), "expected backup_manifest");
+        let manifest = regular(&root.join(MANIFEST))?;
+        files.insert(MANIFEST.into(), manifest.metadata()?.len());
+        archive.scan_tar(
+            root,
+            files,
+            dirs,
+            links,
+            cache,
+            (names, |name: &str| -> Result<Arc<dyn Storage>> {
+                Ok(Arc::new(regular(&root.join(name))?))
+            }),
+        )?;
+        Ok(archive)
+    }
+
+    fn scan_tar(
+        &mut self,
+        root: &Path,
+        files: &mut HashMap<PathBuf, u64>,
+        dirs: &mut HashSet<PathBuf>,
+        links: &mut Links,
+        cache: &Cache,
+        (mut names, mut open): (
+            std::collections::BTreeSet<String>,
+            impl FnMut(&str) -> Result<Arc<dyn Storage>>,
+        ),
+    ) -> Result<()> {
+        let archive = self;
         let base = FORMATS
             .iter()
             .find_map(|(ext, _)| names.take(&format!("base{ext}")))
             .context("expected base.tar archive")?;
-        let manifest = regular(&root.join(MANIFEST))?;
-        files.insert(MANIFEST.into(), manifest.metadata()?.len());
         let dir_attr = ArchiveAttr {
             kind: FileType::Directory,
             mode: 0o700,
@@ -208,7 +236,7 @@ impl Archive {
                 "duplicate tar archive {stem}"
             );
             let path = root.join(&name);
-            let archive_file = Arc::new(regular(&path)?);
+            let archive_file = open(&name)?;
             let len = archive_file.size()?;
             let prefix = match stem {
                 "base" => PathBuf::new(),
@@ -251,18 +279,9 @@ impl Archive {
             });
             #[cfg(feature = "s3")]
             let key: Arc<str> = name.as_str().into();
-            let members = match &*archive_file {
-                Backing::Compressed(stream) => stream.scan(&mut archive.digest),
-                Backing::Direct(archive_file) => tar::scan(
-                    |offset, buf| {
-                        archive_file.read_exact_at(buf, offset)?;
-                        archive.digest.update(buf);
-                        Ok(())
-                    },
-                    Some(len),
-                ),
-            }
-            .with_context(|| format!("read tar index {path:?}"))?;
+            let members = archive
+                .scan_members(&archive_file, len)
+                .with_context(|| format!("read tar index {path:?}"))?;
             for m in members {
                 let rel = prefix.join(&m.path);
                 ensure!(
@@ -332,7 +351,41 @@ impl Archive {
         } else {
             ensure!(spaces.is_empty(), "missing tablespace_map");
         }
-        Ok(archive)
+        Ok(())
+    }
+
+    fn scan_members(&mut self, backing: &Backing, len: u64) -> Result<Vec<tar::Member>> {
+        #[cfg(feature = "s3")]
+        if let Some(headers) = &mut self.headers {
+            if headers.replaying() {
+                return tar::scan(
+                    |_, buf| {
+                        headers.next(buf)?;
+                        self.digest.update(buf);
+                        Ok(())
+                    },
+                    matches!(backing, Backing::Direct(_)).then_some(len),
+                );
+            }
+        }
+        let mut record = |buf: &[u8]| {
+            self.digest.update(buf);
+            #[cfg(feature = "s3")]
+            if let Some(headers) = &mut self.headers {
+                headers.record(buf);
+            }
+        };
+        match backing {
+            Backing::Compressed(stream) => stream.scan(record),
+            Backing::Direct(file) => tar::scan(
+                |offset, buf| {
+                    file.read_exact_at(buf, offset)?;
+                    record(buf);
+                    Ok(())
+                },
+                Some(len),
+            ),
+        }
     }
 
     pub fn open(&self, rel: &Path) -> io::Result<Input<'_>> {

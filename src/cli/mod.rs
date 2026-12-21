@@ -78,9 +78,9 @@ enum Subcommands {
     #[command(after_long_help = mount_examples())]
     Mount(mount::MountArgs),
     #[cfg(feature = "s3")]
-    /// Write the S3 index for one verified local pg_basebackup layer to stdout.
+    /// Write an optional S3 index for one verified local pg_basebackup layer to stdout.
     ///
-    /// Required once per FULL or incremental layer for S3 only. Reads all local
+    /// Not required to mount. Reads all local
     /// data to map file offsets and compute SHA-256 checksums per 1 MiB chunk.
     /// Does not verify the backup or upload anything. The index limit is 128 MiB.
     #[command(after_long_help = "Example: save the JSON outside the backup directory
@@ -115,7 +115,8 @@ fn mount_examples() -> String {
         "  Discover parents under an S3 prefix:
     pbkfs mount --wait --pg-basebackup s3://bucket/backups/I2 --backup-root s3://bucket/backups -D /mnt/pgdata -d /data/s3-diff
 
-S3 requires pbkfs-index.json in every layer. See 'pbkfs pg-index --help'.
+S3 needs only LIST and GET. No upload is required. pbkfs-index.json is optional.
+Without it, no per-range SHA-256 check is available. Compressed tar requires a full initial scan.
 Do not mix local and S3 layers or use --pg-external, --perf-unsafe or --force with S3."
     } else {
         "

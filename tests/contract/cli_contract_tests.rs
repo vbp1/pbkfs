@@ -389,7 +389,8 @@ fn help_matches_s3_build() {
     if cfg!(feature = "s3") {
         assert!(top.contains("pg-index"));
         assert!(mount.contains("--pg-basebackup s3://"));
-        assert!(mount.contains("pbkfs-index.json"));
+        assert!(mount.contains("pbkfs-index.json is optional"));
+        assert!(mount.contains("only LIST and GET"));
         let help = cli_help(&["pg-index"]);
         for text in [
             "stdout",

@@ -59,8 +59,8 @@ examples. Select one source for a new diff:
 
 - [Local pg_basebackup](#postgresql-1719-native-backups): specify the final
   backup and `--backup-root`, or list the chain from FULL to the final layer.
-- [S3 pg_basebackup](#s3-for-pg_basebackup): prepare each layer with
-  `pg-index` before mounting. Requires the `s3` feature.
+- [S3 pg_basebackup](#s3-for-pg_basebackup): use the original backup prefixes
+  with a read-only account and the `s3` feature. No extra objects required.
 - [pg_probackup](#pg_probackup-store): specify the store, instance and backup ID.
 
 See [how reads and writes are routed](ARCHITECTURE.md#request-routing).
@@ -169,7 +169,7 @@ uses tablespace OIDs, never the original locations in `tablespace_map`.
 Use a fresh diff if you change the packaging of a layer.
 
 For compressed tar files keep the original `.tar.gz`, `.tar.lz4` or `.tar.zst`
-suffix. The WAL archive can use different compression or none. Each mount
+suffix. The WAL archive can use different compression or none. Each local mount
 streams through every compressed archive to index it and validate its end.
 PBKFS does not unpack files on disk. It caches up to 64 MiB of decompressed
 blocks in memory across the chain, in addition to the index and decoder
@@ -310,38 +310,18 @@ at `https://s3.<region>.amazonaws.com` or `AWS_ENDPOINT_URL_S3` (HTTPS origin
 without a path; HTTP only on 127.0.0.1 for tests). Allow ListBucket for each
 prefix and GetObject for its objects. Only use a trusted, immutable bucket.
 
-**Why an index?** `backup_manifest` identifies files and WAL ranges. It does
-not map files to byte offsets inside tar archives or provide checksums for
-individual range reads. PBKFS uses one `pbkfs-index.json` per S3 layer,
-including plain backups. It is separate from the PostgreSQL manifest and
-from the local diff. Local mounts do not need this file. See the
-[publication diagram](ARCHITECTURE.md#s3-index-publication-and-reuse).
+**Mount existing backups directly.** PBKFS never writes to S3. No `pg-index`,
+local replica or upload is required. Each layer must contain the original
+`backup_manifest` and either the plain files or the complete set of PostgreSQL
+archives. Verify backups independently before use. Keep each prefix unchanged
+for the lifetime of the diff; a network error or changed object can interrupt
+PostgreSQL.
 
-1. Verify **each local layer** independently as described above. Run
-   `pbkfs pg-index --help` for details. The command reads the entire local
-   layer and writes JSON to stdout. It neither verifies nor uploads the
-   backup. Save each index outside the backup in an existing staging
-   directory. For example, for a FULL and one incremental:
-
-   ```bash
-   pbkfs pg-index /backups/FULL > /staging/FULL.json
-   pbkfs pg-index /backups/I1 > /staging/I1.json
-   ```
-
-   Check that each command succeeded before uploading anything.
-2. Upload the layer contents under a fresh prefix, preserving relative keys.
-   For plain backups upload the files behind `pg_tblspc/<oid>` and `pg_wal`
-   under those keys, not symlinks. Do not use custom links. For tar, upload
-   all original archives and the manifest. Publish the JSON last, at the
-   same level as `backup_manifest`, named `pbkfs-index.json`. For the example
-   below, publish `FULL.json` at `s3://my-backups/cluster/FULL/pbkfs-index.json`
-   and `I1.json` at `s3://my-backups/cluster/I1/pbkfs-index.json`.
-3. Supply the final layer and its search prefix, or list the complete chain
-   in order. Use ASCII letters, digits, `-._~` and single separators in
-   prefixes; omit the trailing slash. For automatic discovery, grant LIST
-   on the search prefix and GET on candidate manifests. The first mount of
-   an incremental lists the whole prefix and reads candidate manifests, not
-   unrelated archives or page data. Use a narrow prefix to limit this work.
+Specify the final layer and a narrow search prefix, or list the layers in
+order. Use ASCII letters, digits, `-._~` and single separators in prefixes;
+omit the trailing slash. Discovery lists the search prefix and reads candidate
+manifests, not unrelated archives. Allow LIST on that prefix and GET on those
+manifests as well as on the selected layers.
 
 ```bash
 pbkfs mount --wait --pg-basebackup s3://my-backups/cluster/I1 \
@@ -351,13 +331,49 @@ pbkfs mount --wait -D /mnt/pgdata -d /data/pbk_diff
 ```
 
 No mixed local/remote chains, `--pg-external`, `--force` or `--perf-unsafe`.
-The index is mandatory for every S3 layer, at most 128 MiB each. Mount lists
-objects, reads indexes and checks recovery metadata. Range reads validate
-ETags and SHA-256 in 1 MiB chunks. A miss on a compressed stream may require
-reading from its beginning, potentially the entire object. Use uncompressed
-archives for random access. Keep each prefix immutable for the life of the
-diff; an expired credential, changed object or network error can interrupt
-PostgreSQL. Do not replace an index to rebind an existing diff.
+
+| Source without a PBKFS index | Initial mount | Remount |
+| --- | --- | --- |
+| Plain | List keys and read metadata | Recheck inventory and metadata |
+| Tar | Read 512-byte headers via Range GET | Reuse cached headers |
+| Gzip, LZ4, Zstandard | Stream each archive to EOF | Reuse cached headers |
+
+Every mount checks inventory, recovery metadata and incremental maps.
+Uncompressed tar scans skip file contents. Compressed metadata and data
+reads may still replay the stream even when all headers are cached.
+
+For plain backups, store the actual contents of `pg_tblspc/<oid>` and `pg_wal`
+under those keys, not symlinks. Custom links are unsupported. Object keys
+cannot describe arbitrary empty directories or POSIX attributes. PBKFS creates
+standard PostgreSQL directories and object parents, with `0700` directories,
+`0600` files and epoch timestamps. **An empty tablespace with no objects
+under its OID is invisible in direct plain mode.** Use tar or an indexed
+plain backup for such tablespaces, custom empty directories or file modes.
+For large random reads prefer plain or uncompressed tar.
+
+Local `.pbkfs-tar-v1-*` files in the diff contain tar headers, not database
+pages. If a cache is damaged, unmount first and remove only the affected cache
+file. The next mount rebuilds it. Do not remove the binding or local changes.
+
+**Integrity.** PBKFS validates the manifest, checks critical metadata, pins
+object sizes and ETags and checks conditional Range GET responses. ETags are
+not content checksums. Without a precomputed index PBKFS cannot verify a
+SHA-256 digest for each data range; it does not hash every relation on mount.
+
+**Optional checksums.** A backup publisher can run `pbkfs pg-index` on a
+verified local layer to record its metadata and SHA-256 per physical MiB.
+It reads the entire layer, writes JSON to stdout and never uploads anything.
+For example, save the result outside the layer:
+
+```bash
+pbkfs pg-index /backups/FULL > /staging/FULL.json
+```
+
+After success the publisher can upload the original files to a fresh prefix
+and publish the JSON last as `pbkfs-index.json` beside `backup_manifest`.
+If present, the index must be valid and at most 128 MiB. Adding, removing or
+changing it invalidates an existing binding. See the
+[mount sequence](ARCHITECTURE.md#s3-index-publication-and-reuse).
 
 ## Diff format compatibility
 
@@ -400,7 +416,7 @@ validation and upgrade rules.
 
 ## CLI Notes (selected options)
 
-- `pg-index ROOT` (S3 builds only): generate the index for one verified
+- `pg-index ROOT` (S3 builds only): generate the optional index for one verified
   local plain or tar directory. See [publication steps](#s3-for-pg_basebackup).
 - `mount`:
   - Both sources require `-D/--mnt-path` and `-d/--diff-dir`.
