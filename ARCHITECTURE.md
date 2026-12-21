@@ -1,9 +1,9 @@
 # pbkfs architecture
 
-pbkfs is a Rust FUSE filesystem that exposes a selected `pg_probackup` backup chain as a PostgreSQL-ready data directory. The original backup store stays immutable; all modifications are redirected into a writable *diff* directory via a copy-on-write overlay.
+pbkfs is a Rust FUSE filesystem that exposes a `pg_probackup` or PostgreSQL 18 plain backup chain as a PostgreSQL-ready data directory. The original backup store stays immutable; all modifications are redirected into a writable *diff* directory via a copy-on-write overlay.
 
 ## Goals
-- Mount `pg_probackup` FULL + incremental chains as a readable PostgreSQL data directory.
+- Mount `pg_probackup` and plain `pg_basebackup` FULL + incremental chains as a readable PostgreSQL data directory.
 - Keep the backup store (`pbk_store`) immutable; write all changes into `pbk_diff`.
 - Provide deterministic ownership/binding so one `pbk_diff` is used by at most one live mount.
 - Support background daemon mode for “mount-and-return” workflows with stable control endpoints.
@@ -32,14 +32,14 @@ pbkfs is a Rust FUSE filesystem that exposes a selected `pg_probackup` backup ch
   - `cleanup`: safe/forced diff cleanup.
   - `stat`: signals the worker and prints a refreshed stat snapshot.
   - `pid`, `daemon`: PID record + launcher↔worker handshake primitives.
-- `src/backup/`: reads `pg_probackup` metadata, resolves FULL→incremental chains, validates integrity.
+- `src/backup/`: validates backup metadata and resolves FULL→incremental chains for both source types.
 - `src/fs/`: FUSE layer plus overlay/delta logic.
 - `src/binding/`: diff directory binding + single-owner semantics (`.pbkfs-binding.json`, `.pbkfs-lock`).
 - `src/logging/`: `tracing` configuration (console/file/journald, text/json).
 
 ## Data directories and on-disk metadata
-pbkfs operates with three paths:
-- `pbk_store` (read-only): `pg_probackup` backup store.
+pbkfs operates with three sets of paths:
+- Source (read-only): a `pg_probackup` store or ordered local `pg_basebackup` directories.
 - `pbk_target` (mountpoint): empty directory where the FUSE filesystem is mounted.
 - `pbk_diff` (read-write): writable directory that stores all changes and pbkfs metadata.
 
@@ -110,9 +110,9 @@ does not prove they can read every file. See the
 ### Console mode (`pbkfs mount --console`)
 1. CLI validates arguments and prepares `pbk_target` (must be empty) and `pbk_diff` (must be writable).
 2. Binding logic:
-   - If `pbk_diff` already has a binding, it is validated against the requested store and optional `(instance, backup_id)`.
-   - If there is no binding, `--instance` and `--backup-id` are required to create the initial binding.
-3. Backup chain is resolved and validated (FULL + incrementals; chain integrity checked).
+   - For pg_probackup, check the store and any supplied instance and backup ID. A fresh diff requires both.
+   - For native backups, validate the ordered chain before any worker writes. A remount can reuse the paths from binding v3.
+3. Resolve the pg_probackup chain if applicable. Publish the binding under the directory lock.
 4. Overlay layers are constructed from the chain and mounted via FUSE.
 5. The process stays in the foreground until unmounted or interrupted.
 
@@ -127,9 +127,42 @@ does not prove they can read every file. See the
 4. The launcher returns immediately by default; `--wait` / `--timeout <sec>` waits for phase 2.
 
 ## Overlay / copy-on-write design
-- Reads traverse a stack of immutable layers from `pbk_store` (FULL + incrementals), resolving compression per backup.
+- Reads use an immutable source: pg_probackup layers with per-backup compression or a native logical namespace and block maps.
 - Writes go to `pbk_diff` only.
 - The overlay exposes a PostgreSQL-shaped directory tree at the mountpoint.
+
+### Native PostgreSQL 18 source
+
+`src/backup/pg_basebackup/` is the native reader. Before creating worker files,
+`Chain::load` inventories each plain directory and checks the manifest v2
+checksum, `PG_VERSION`, `backup_label`, `global/pg_control` CRC and geometry,
+cluster identity, immediate parent start LSN and non-overlapping WAL ranges.
+The last layer must contain the required WAL segments. A segment or page header
+copied from an earlier timeline before the start record is allowed; the chain
+itself must stay on one timeline. The per-layer binding fingerprint covers the
+manifest, version, control file, label and any `postgresql.auto.conf`,
+`standby.signal` or `recovery.signal`. It does not hash every data page at mount.
+
+`Source::new` projects only the last layer. It checks the ancestry and block
+maps of incremental relations, removes the incremental parent fields from the
+label and omits the input manifest. A full replacement resets the ancestry.
+`Relation::span` searches sorted changed-block arrays from newest to oldest and
+reads contiguous runs. Only the newest truncation limit bounds inheritance.
+A structural hole reads as zero; a missing or short required read is an error.
+
+`BackupSource` in `src/fs/overlay/source.rs` supplies namespace, lengths and
+base pages to the shared overlay. Local slots, truncate barriers, whiteouts and
+open inode identity take precedence. A zero extension still needs persistent
+length metadata because it may produce no delta slot. Native WAL uses normal
+copy-on-write, never the virtual `--no-wal` path. The pg_probackup-specific
+stream, compression and page map handling below is not used for native files.
+
+Mount and cleanup compare physical path identities, including nested bind mounts.
+This requires metadata traversal and memory proportional to the number of entries.
+It is not a snapshot: the operator must prevent concurrent changes to sources,
+mounts and diff contents outside PBKFS. In the Rust API, `MountContext.binding`
+identifies the source type; `store` and `chain` are optional and present only for
+pg_probackup mounts.
 
 ## Read path (how reads work)
 pbkfs treats files differently depending on their role in a PostgreSQL data directory.

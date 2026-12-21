@@ -1,18 +1,18 @@
 # pbkfs
 
-pbkfs is a Rust FUSE filesystem that mounts pg_probackup backups as a PostgreSQL-ready data directory with copy-on-write diffs. Backups in `pbk_store` stay immutable; all writes flow to a writable `pbk_diff`, enabling fast analysis or recovery drills without restoring full copies.
+pbkfs is a Rust FUSE filesystem that mounts pg_probackup or plain PostgreSQL 18 pg_basebackup backups as a PostgreSQL-ready data directory with copy-on-write diffs. Source directories stay immutable; all writes flow to a writable `pbk_diff`, enabling fast analysis or recovery drills without restoring full copies.
 
 ## Current Status
 - CLI commands implemented: `mount`, `unmount`, `cleanup`, `stat`.
-- Supports FULL and incremental backup chains (including mixed compression) with binding metadata stored in `pbk_diff` to enforce single-use semantics.
+- Supports FULL and incremental chains from pg_probackup (including mixed compression) or PostgreSQL 18 plain backups. Each diff belongs to one source chain and one live mount at a time.
 - Target platform: Linux with libfuse3-compatible tooling.
 
 ## Prerequisites
 - Rust 1.100.1 for development and releases (pinned in `rust-toolchain.toml`).
   The minimum supported Rust version is 1.85.1.
 - libfuse3 / FUSE userspace tools installed.
-- pg_probackup ≥ 2.5 with a populated `pbk_store`.
-- PostgreSQL 14–17 available for validation.
+- For a pg_probackup store: pg_probackup ≥ 2.5 with a populated `pbk_store`; PostgreSQL 14–17 for validation.
+- For native backups: matching PostgreSQL 18 tools for verification and recovery. See [native acceptance tests](specs/013-pg-basebackup/acceptance.md).
 
 ## Build & Validate
 
@@ -53,6 +53,65 @@ from 1 to 65535. The threshold defaults to three quarters of the limit (rounded
 down, minimum 1) and cannot exceed it. For the previous 16/12 settings, set
 `PBKFS_FUSE_MAX_BACKGROUND=16` and leave the threshold unset. The kernel may
 cap the effective values. PBKFS does not change the kernel's readahead window.
+
+### PostgreSQL 18 plain backups
+
+Use local, immutable, trusted `pg_basebackup` directories on Linux x86-64:
+a FULL, then its direct incremental descendants in order. Use the same
+cluster, timeline, checksum setting, 8 KiB pages, 1 GiB relation segments and
+16 MiB WAL segments. Keep the manifest in each directory and all required WAL
+in the last one. External tablespaces, symlinks, archives, compressed backups,
+remote storage and timeline changes within the chain are outside this scope.
+PostgreSQL 17 and 19 have not been qualified. No `pg_probackup` is needed.
+
+Verify **each** backup with the matching PostgreSQL tools before use. Mount
+validates metadata and structure, not all page bytes or WAL records. A matching
+binding is not a substitute for verification. Use per-file checksums when
+creating backups. With `--manifest-checksums=NONE`, the manifest cannot detect
+same-size changes to relation contents. Keep inputs and mount topology unchanged
+for the lifetime of the diff. The first mount needs an empty target and a fresh,
+separate diff. Run PBKFS and PostgreSQL as the same non-root OS user.
+
+```bash
+pg_verifybackup /backups/FULL
+pg_verifybackup /backups/I1
+pg_verifybackup /backups/I2
+pbkfs mount --wait -D /mnt/pgdata -d /data/pbk_diff \
+  --pg-basebackup /backups/FULL \
+  --pg-basebackup /backups/I1 \
+  --pg-basebackup /backups/I2
+```
+
+For FULL alone supply only `--pg-basebackup /backups/FULL` with a fresh diff.
+For foreground operation replace `--wait` with `--console`. Do not combine
+these paths with `-B`, `-I`, `-i` or `--no-wal`. On first access the mount
+presents the logical files of the newest backup, without `backup_manifest` or
+incremental containers. PostgreSQL performs WAL recovery when it starts.
+
+**Example: recover a table or selected rows.** Use a disposable, isolated
+host without network access to production. Review the restored server and
+recovery settings before startup, especially `standby.signal`, `primary_conninfo`,
+`restore_command` and archiving. Use a private socket directory, an unused port,
+and output paths outside the backups, mount and diff. The example assumes
+`app.public.orders` exists and the connecting role can read it.
+
+```bash
+pg_ctl -D /mnt/pgdata -l /data/recovery.log \
+  -o "-k /data/private-socket -p 55487 -c listen_addresses=''" start
+psql -X -h /data/private-socket -p 55487 -d app -c \
+  'COPY public.orders TO STDOUT WITH (FORMAT csv, HEADER)' > /data/orders.csv
+psql -X -h /data/private-socket -p 55487 -d app -c \
+  'COPY (SELECT * FROM public.orders WHERE id IN (7, 42)) TO STDOUT WITH (FORMAT csv, HEADER)' > /data/rows.csv
+pg_ctl -D /mnt/pgdata -m fast stop
+pbkfs unmount -D /mnt/pgdata --wait
+```
+
+Check the export before importing it into a separate database. To resume with
+all changes, use `pbkfs mount --wait -D /mnt/pgdata -d /data/pbk_diff`.
+The binding supplies the same absolute backup paths. Do not run `cleanup`
+unless you intend to discard every local write.
+
+### pg_probackup store
 
 **Initial mount (requires instance and backup id when `pbk_diff` has no binding yet):**
 ```bash
@@ -152,10 +211,11 @@ validation and upgrade rules.
 
 ## CLI Notes (selected options)
 - `mount`:
-  - Required in all cases: `-B/--pbk-store`, `-D/--mnt-path`, `-d/--diff-dir`.
-  - Required for a fresh diff dir: `-I/--instance`, `-i/--backup-id`.
+  - Both sources require `-D/--mnt-path` and `-d/--diff-dir`.
+  - pg_probackup: `-B/--pbk-store`, plus `-I/--instance` and `-i/--backup-id` for a fresh diff.
+  - Native: repeat `--pg-basebackup PATH` in chain order; optional on reuse.
   - Mode: `--console` (foreground) vs default background; in background you can add `--wait` or `--timeout <sec>`.
-  - Durability/perf: `--perf-unsafe` (skips fsync; leaves `.pbkfs-dirty` until unmount), `--no-wal` (WAL writes are virtual; diff dir becomes non-reusable).
+  - Durability/perf: `--perf-unsafe` (skips fsync; leaves `.pbkfs-dirty` until unmount), `--no-wal` (pg_probackup only; WAL writes are virtual; diff dir becomes non-reusable).
   - Logging (background): `--log-file`, `--log-format text|json`, `--log-sink file|journald`, `--debug`.
   - Files created under the mount root (stored in diff layer and visible via FUSE): `.pbkfs/worker.pid`, `.pbkfs/stat` (and `.pbkfs/pbkfs.log` by default in background mode with `--log-sink file`).
 - `unmount`: `-D/--mnt-path` is required; `-d/--diff-dir` is a hint for broken mount endpoints; after SIGTERM the CLI waits up to 30 seconds for the worker to exit.

@@ -2,6 +2,8 @@
 
 Branch: `feat/pg-basebackup`, branched from `main` at `8ff4750c938f906efc07df83fe88e7705722ec5e` (0.2.5).
 
+See [acceptance results](acceptance.md) for test coverage, measured timings and release limitations. The implementation and documentation are complete for the scope below; publication is a separate decision.
+
 ## Goal and accepted scope
 
 Mount an existing local PostgreSQL 18 plain FULL, optionally followed by one or more incremental backups, as writable PGDATA without running pg_probackup, combining the chain on disk or modifying any input. Use one timeline, 8192-byte blocks, standard 1 GiB segments, consistent data checksums and the WAL supplied by the final backup. Do not infer the parent from directory names. Defer PG17/19 qualification, archive formats, object storage, nonstandard layouts, external tablespaces and symlinks.
@@ -23,7 +25,7 @@ The separate experiment in the primary checkout (`specs/research/pg-basebackup-e
 3. Route immutable range reads and page reads through the same source, including partial writes, patch dictionaries, copy-up, sparse holes, and `overlay/detached.rs`. Keep the mapped batch optimization for pg_probackup. The source owns page maps, decompression and lower-layer cache identity; Overlay owns modified pages, bitmaps, locking, truncate barriers and durability. Keep the fast path free of per-page dynamic dispatch and repeated metadata I/O.
 4. Audit all direct uses of layer roots and raw paths in FUSE, including handles and WAL. Preserve the old format's behavior. The native adapter must not open an incremental container as a regular file, materialize an entire relation for a range read or substitute a zero for an I/O error. Require fallible lookup and length handling through the FUSE reply before enabling the native CLI.
 
-## Remaining delivery gates
+## Delivery gates
 
 - Parse `PG_VERSION`, `global/pg_control` (including CRC), manifest v2 and `backup_label`. Check the system identifier, timeline and parent start LSN. Reject unsupported inputs before touching the diff, worker files, stale locks or dirty markers. No `--force` override of source validation.
 - Use the final namespace only. Translate `INCREMENTAL.` in eligible directories, strip the two incremental parent lines from the final label, omit the input manifest. Validate header length, alignment, strict block ordering, file size and full-file ancestry. Match upstream latest-limit reconstruction, not the minimum limit across the history. Separate missing, EOF, structural zero and failed read. Differential-test against pg_combinebackup, including truncation, re-growth, VM, empty maps and segment boundaries.
