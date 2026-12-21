@@ -1476,7 +1476,13 @@ impl Filesystem for OverlayFs {
             reply.error(Errno::ENOENT);
             return;
         };
-        let mut open_flags = FopenFlags::empty();
+        // All relation mutations go through this mount, including writes on
+        // O_RDWR handles. Preserve clean pages when another backend opens it.
+        let mut open_flags = if self.overlay.is_pg_datafile(&rel) {
+            FopenFlags::FOPEN_KEEP_CACHE
+        } else {
+            FopenFlags::empty()
+        };
         // Wait for pending writes to complete before opening the file
         debug!(path = %rel.display(), ino, flags, "OPEN wait_barrier start");
         let barrier = self.pending_ops.wait_barrier(ino);

@@ -374,6 +374,65 @@ fn rename_cannot_change_relation_storage_kind() -> pbkfs::Result<()> {
 }
 
 #[test]
+fn relation_cache_survives_reopen_and_follows_mutations() -> pbkfs::Result<()> {
+    if !fuse_available()? {
+        return Ok(());
+    }
+    let base = tempdir()?;
+    let diff = tempdir()?;
+    let target = tempdir()?;
+    fs::create_dir_all(base.path().join("base/1"))?;
+    let mount = || spawn_overlay(Overlay::new(base.path(), diff.path())?, target.path());
+    let mounted = mount()?;
+    let path = target.path().join("base/1/33159");
+    let next = target.path().join("base/1/33160");
+    let open = || OpenOptions::new().read(true).write(true).open(&path);
+    fs::write(&path, [1; 16384])?;
+    let warmed = fs::read(&path)?;
+    assert_eq!(warmed, [1; 16384]);
+    let reads = mounted.stats_snapshot().bypassed_by_design;
+    assert_eq!(fs::read(&path)?, warmed);
+    let writer = open()?;
+    let mut page = [0; 8192];
+    writer.read_exact_at(&mut page, 0)?;
+    assert_eq!(page, [1; 8192]);
+    assert_eq!(mounted.stats_snapshot().bypassed_by_design, reads);
+
+    let reader = File::open(&path)?;
+    thread::scope(|s| -> io::Result<()> {
+        let other = s.spawn(|| open()?.write_all_at(&[3; 8192], 8192));
+        writer.write_all_at(&[2; 8192], 0)?;
+        other.join().unwrap()
+    })?;
+    writer.sync_all()?;
+    reader.read_exact_at(&mut page, 8192)?;
+    assert_eq!(page, [3; 8192]);
+    assert_eq!(fs::read(&path)?, [[2; 8192], [3; 8192]].concat());
+    writer.set_len(4100)?;
+    assert_eq!(fs::read(&path)?, [2; 4100]);
+    writer.set_len(16384)?;
+    writer.sync_all()?;
+    let mut expected = vec![0; 16384];
+    expected[..4100].fill(2);
+    assert_eq!(fs::read(&path)?, expected);
+    fs::write(&next, [4; 16384])?;
+    fs::rename(&next, &path)?;
+    assert_eq!(fs::read(&path)?, [4; 16384]);
+    let mut detached = vec![0; 16384];
+    reader.read_exact_at(&mut detached, 0)?;
+    assert_eq!(detached, expected);
+    drop((reader, writer));
+    fs::remove_file(&path)?;
+    fs::write(&path, [5; 16384])?;
+    assert_eq!(fs::read(&path)?, [5; 16384]);
+    mounted.unmount();
+    let remounted = mount()?;
+    assert_eq!(fs::read(&path)?, [5; 16384]);
+    remounted.unmount();
+    Ok(())
+}
+
+#[test]
 fn xact_reopen_after_mutation() -> pbkfs::Result<()> {
     if !fuse_available()? {
         return Ok(());
