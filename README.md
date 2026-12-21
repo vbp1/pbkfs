@@ -18,9 +18,23 @@ pbkfs is a Rust FUSE filesystem that mounts pg_probackup or PostgreSQL 17–19 p
 
 ## Build & Validate
 
-The CLI uses mimalloc by default. To use the system allocator, build with
-`cargo build --release --no-default-features`. The `pbkfs` library does not
-set a global allocator.
+All builds support local `pg_probackup` and `pg_basebackup` sources. Enable
+`s3` for [remote native backups](#s3-for-pg_basebackup), `pg-index` and the
+optional local seek index. Each command writes `target/release/pbkfs`.
+
+| CLI allocator | Local only | Local and S3 |
+| --- | --- | --- |
+| mimalloc (default) | `cargo build --release --locked` | `cargo build --release --locked --features s3` |
+| System | `cargo build --release --locked --no-default-features` | `cargo build --release --locked --no-default-features --features s3` |
+
+The `pbkfs` library does not set a global allocator. The [release workflow](.github/workflows/release.yml)
+publishes two static Linux x86-64 binaries, both with mimalloc:
+
+- `pbkfs-<tag>-linux-x86_64` for local backups.
+- `pbkfs-<tag>-linux-x86_64-s3` for local backups and S3.
+
+Both files are listed in `checksums.txt`. The S3 build still requires an
+explicit disk budget to enable local seek indexes.
 
 ```bash
 cargo fmt

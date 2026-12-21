@@ -40,30 +40,48 @@ jobs:
             target
           key: ${{ runner.os }}-rust-1.100.1-cargo-linux-gnu-${{ hashFiles('**/Cargo.lock') }}
 
-      - name: Build release (static GNU)
+      - name: Build and verify both static GNU binaries
+        shell: bash
         env:
           RUSTFLAGS: -C target-feature=+crt-static
-        run: cargo build --locked --release --target x86_64-unknown-linux-gnu
-
-      - name: Prepare and verify release binary
-        shell: bash
         run: |
           set -euo pipefail
+          target=x86_64-unknown-linux-gnu
+          base="pbkfs-${RELEASE_TAG}-linux-x86_64"
           mkdir release
-          binary="pbkfs-${RELEASE_TAG}-linux-x86_64"
-          strip -o "release/$binary" target/x86_64-unknown-linux-gnu/release/pbkfs
+          for variant in local s3; do
+            binary=$base
+            features=mimalloc
+            if [[ $variant == s3 ]]; then
+              binary+=-s3
+              features+=,s3
+            fi
+            cargo build --locked --release --target "$target" --no-default-features --features "$features"
+            # Both builds use the same Cargo output path. Save each one immediately.
+            strip -o "release/$binary" "target/$target/release/pbkfs"
+            headers=$(readelf -l -d "release/$binary")
+            if [[ $headers == *INTERP* || $headers == *NEEDED* ]]; then
+              echo "Expected a static binary: $binary" >&2
+              exit 1
+            fi
+            version=$("release/$binary" --version)
+            if [[ $version != "pbkfs ${RELEASE_TAG#v}" ]]; then
+              echo "$binary reports '$version', expected tag $RELEASE_TAG" >&2
+              exit 1
+            fi
+            help=$("release/$binary" --help)
+            if [[ $help == *pg-index* ]]; then
+              actual=s3
+            else
+              actual=local
+            fi
+            if [[ $actual != "$variant" ]]; then
+              echo "$binary has the wrong S3 configuration" >&2
+              exit 1
+            fi
+          done
           cd release
-          headers=$(readelf -l -d "$binary")
-          if [[ $headers == *INTERP* || $headers == *NEEDED* ]]; then
-            echo "Expected a static binary: $binary" >&2
-            exit 1
-          fi
-          version=$("./$binary" --version)
-          if [[ $version != "pbkfs ${RELEASE_TAG#v}" ]]; then
-            echo "$binary reports '$version', expected tag $RELEASE_TAG" >&2
-            exit 1
-          fi
-          sha256sum "$binary" > checksums.txt
+          sha256sum "$base" "$base-s3" > checksums.txt
           sha256sum -c checksums.txt
 
       - name: Create GitHub Release
@@ -72,6 +90,7 @@ jobs:
           tag_name: ${{ env.RELEASE_TAG }}
           files: |
             release/pbkfs-${{ env.RELEASE_TAG }}-linux-x86_64
+            release/pbkfs-${{ env.RELEASE_TAG }}-linux-x86_64-s3
             release/checksums.txt
           generate_release_notes: true
         env:
