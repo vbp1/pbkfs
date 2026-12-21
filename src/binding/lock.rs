@@ -513,11 +513,13 @@ impl DiffDir {
             return Err(io::Error::last_os_error())
                 .with_context(|| format!("cannot lock diff directory {}", self.path.display()));
         }
-        self.ensure_writable()?;
-        Ok(LockedDiff {
+        let locked = LockedDiff {
             diff: self,
             directory,
-        })
+            owner_pid: std::process::id(),
+        };
+        self.ensure_writable()?;
+        Ok(locked)
     }
 
     pub fn write_lock(&self, mount_id: Uuid) -> Result<()> {
@@ -544,6 +546,20 @@ impl DiffDir {
 pub struct LockedDiff<'a> {
     diff: &'a DiffDir,
     directory: File,
+    owner_pid: u32,
+}
+
+impl Drop for LockedDiff<'_> {
+    fn drop(&mut self) {
+        // A concurrent fork can keep the open file description alive until exec.
+        // Unlock explicitly, but never let a child release its parent's lock.
+        if self.owner_pid != std::process::id() {
+            return;
+        }
+        if let Err(err) = self.directory.unlock() {
+            warn!(%err, diff_dir = %self.diff.path.display(), "failed to unlock diff directory");
+        }
+    }
 }
 
 impl LockedDiff<'_> {
@@ -878,3 +894,7 @@ fn canonicalize_or(path: &Path) -> PathBuf {
 pub fn paths_match(a: &Path, b: &Path) -> bool {
     canonicalize_or(a) == canonicalize_or(b)
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/diff_lock_tests.rs"]
+mod tests;
