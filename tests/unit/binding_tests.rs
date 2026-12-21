@@ -1,4 +1,8 @@
-use std::fs::File;
+use pbkfs::binding::{lock::cleanup_diff_dir, Binding, NativeBinding};
+use std::{
+    fs::{self, File},
+    path::Path,
+};
 
 use pbkfs::binding::lock::{BindingRecord, BindingState, DiffDir};
 use tempfile::tempdir;
@@ -82,6 +86,7 @@ fn diff_format_is_independent_of_the_writer_version() -> pbkfs::Result<()> {
     std::fs::write(diff.binding_path(), &legacy)?;
     let old = diff.load_binding()?.unwrap();
     assert_eq!(old.diff_format_version, 1);
+    assert!(!old.no_wal_used);
     assert_eq!(old.pbkfs_version, "99.1.2");
     assert_eq!(std::fs::read(diff.binding_path())?, legacy);
     for bad in [serde_json::Value::Null, "2".into(), (-1).into()] {
@@ -89,5 +94,227 @@ fn diff_format_is_independent_of_the_writer_version() -> pbkfs::Result<()> {
         std::fs::write(diff.binding_path(), serde_json::to_vec(&json)?)?;
         assert!(diff.load_binding().is_err());
     }
+    Ok(())
+}
+
+fn native() -> pbkfs::Result<NativeBinding> {
+    NativeBinding::new(
+        &["/full".into(), "/i1".into()],
+        &["a".repeat(64), "b".repeat(64)],
+        Path::new("/mnt"),
+        0,
+        "host",
+    )
+}
+
+#[test]
+fn native_remount_requires_exact_source_and_is_not_a_legacy_binding() -> pbkfs::Result<()> {
+    let root = tempdir()?;
+    let diff = DiffDir::new(root.path())?;
+    let first = native()?;
+    Binding::PgBasebackup(first.clone()).write_to_diff(&diff)?;
+    let bytes = fs::read(diff.binding_path())?;
+    let json: serde_json::Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(json["diff_format_version"], 3);
+    assert_eq!(json["source"]["type"], "pg_basebackup");
+    assert_eq!(json["source"]["roots"], serde_json::json!(["/full", "/i1"]));
+    for key in [
+        "instance_name",
+        "backup_id",
+        "pbk_store_path",
+        "no_wal_used",
+    ] {
+        assert!(json.get(key).is_none());
+    }
+    assert!(serde_json::from_slice::<BindingRecord>(&bytes).is_err());
+    assert!(BindingRecord::load_for_mount(root.path()).is_err());
+    let legacy = BindingRecord::new("main", "FULL1", "/store", "/mnt", 1, "host", "1");
+    assert!(legacy.write_to_diff(&diff).is_err());
+    for change in 0..3 {
+        let mut other = first.clone();
+        match change {
+            0 => other.source.roots.swap(0, 1),
+            1 => other.source.identity.swap(0, 1),
+            _ => other.source.identity[1] = "f".repeat(64),
+        }
+        assert!(Binding::PgBasebackup(other).write_to_diff(&diff).is_err());
+        assert_eq!(fs::read(diff.binding_path())?, bytes);
+    }
+    let Some(Binding::PgBasebackup(mut reused)) = Binding::load(root.path())? else {
+        panic!()
+    };
+    assert_eq!(reused, first);
+    reused.header.refresh_for_reuse("/new-target", 123, "host");
+    let updated = Binding::PgBasebackup(reused);
+    updated.write_to_diff(&diff)?;
+    assert_eq!(updated.binding_id, first.header.binding_id);
+    assert_eq!(updated.diff_format_version, 3);
+    assert_eq!(Binding::load(root.path())?, Some(updated));
+    Ok(())
+}
+
+#[test]
+fn damaged_or_unknown_binding_blocks_mutations_even_with_force() -> pbkfs::Result<()> {
+    let root = tempdir()?;
+    let diff = DiffDir::new(root.path())?;
+    let binding = Binding::PgBasebackup(native()?);
+    let witness = root.path().join(".pbkfs_write_test");
+    fs::write(&witness, "keep")?;
+    for (field, value) in [
+        ("/diff_format_version", 4.into()),
+        ("/diff_format_version", 2.into()),
+        ("/source/type", "unknown".into()),
+        ("/source/identity/0", "bad".into()),
+        ("/source/identity", serde_json::json!([])),
+        ("/source/roots/0", "relative".into()),
+        ("/source/roots/0", "/i1/nested".into()),
+    ] {
+        let mut json = serde_json::to_value(&binding)?;
+        *json.pointer_mut(field).unwrap() = value;
+        let bytes = serde_json::to_vec(&json)?;
+        fs::write(diff.binding_path(), &bytes)?;
+        fs::write(diff.lock_path(), "keep")?;
+        assert!(Binding::load(root.path()).is_err());
+        assert!(binding.write_to_diff(&diff).is_err());
+        assert!(diff.write_lock(uuid::Uuid::new_v4()).is_err());
+        assert!(cleanup_diff_dir(&DiffDir::new(root.path())?, true).is_err());
+        assert_eq!(fs::read(diff.binding_path())?, bytes);
+        assert_eq!(fs::read(diff.lock_path())?, b"keep");
+        assert_eq!(fs::read(&witness)?, b"keep");
+    }
+    Ok(())
+}
+
+#[test]
+fn directory_lock_serializes_recovery_and_publication() -> pbkfs::Result<()> {
+    let root = tempdir()?;
+    let diff = DiffDir::new(root.path())?;
+    let mut first = native()?;
+    let old = Binding::PgBasebackup(first.clone());
+    old.write_to_diff(&diff)?;
+    diff.write_lock(uuid::Uuid::new_v4())?;
+    let held = diff.lock()?;
+    held.check_available(Some(&old))?;
+    assert!(diff.lock().is_err());
+    first
+        .header
+        .refresh_for_reuse("/mnt", std::process::id() as i32, "host");
+    let active = Binding::PgBasebackup(first);
+    held.write_binding(&active)?;
+    let mount_id = uuid::Uuid::new_v4();
+    held.write_lock(mount_id)?;
+    drop(held);
+    assert!(diff.lock()?.check_available(Some(&old)).is_err());
+    let error = diff.lock()?.check_available(Some(&active)).unwrap_err();
+    assert!(matches!(
+        error.downcast_ref(),
+        Some(pbkfs::Error::BindingInUse(_))
+    ));
+    assert!(diff.write_lock(uuid::Uuid::new_v4()).is_err());
+    assert!(!diff.lock()?.remove_marker(uuid::Uuid::new_v4())?);
+    assert!(diff.lock_path().exists());
+    assert!(diff.lock()?.remove_marker(mount_id)?);
+    assert!(!diff.lock_path().exists());
+    Ok(())
+}
+
+#[test]
+fn interrupted_upgrade_ignores_partial_temp_and_replaces_inode() -> pbkfs::Result<()> {
+    let root = tempdir()?;
+    let diff = DiffDir::new(root.path())?;
+    let mut json = serde_json::to_value(BindingRecord::new(
+        "main", "FULL", "/store", "/mnt", 0, "host", "1",
+    ))?;
+    json.as_object_mut().unwrap().remove("diff_format_version");
+    json.as_object_mut().unwrap().remove("no_wal_used");
+    let legacy = serde_json::to_vec(&json)?;
+    fs::write(diff.binding_path(), &legacy)?;
+    let old_inode = root.path().join("old");
+    fs::hard_link(diff.binding_path(), &old_inode)?;
+    fs::write(root.path().join(".pbkfs-binding.json.aborted.tmp"), b"{")?;
+    let mut record = BindingRecord::load_from_diff(&diff)?;
+    assert_eq!(record.diff_format_version, 1);
+    assert!(!record.no_wal_used);
+    record.refresh_for_reuse("/mnt", 99, "new");
+    record.write_to_diff(&diff)?;
+    assert_eq!(fs::read(old_inode)?, legacy);
+    assert_eq!(BindingRecord::load_from_diff(&diff)?.diff_format_version, 2);
+    assert!(Binding::PgBasebackup(native()?)
+        .write_to_diff(&diff)
+        .is_err());
+    Ok(())
+}
+
+#[test]
+fn cleanup_checks_both_trees_before_removing_even_the_lock() -> pbkfs::Result<()> {
+    let root = tempdir()?;
+    let full = root.path().join("full");
+    let inc = root.path().join("inc");
+    let diff = DiffDir::new(root.path().join("diff"))?;
+    fs::create_dir(&full)?;
+    fs::create_dir_all(inc.join("base/5"))?;
+    fs::create_dir_all(diff.path.join("data/nested"))?;
+    let input = inc.join("base/5/123");
+    let output = diff.path.join("data/nested/alias");
+    fs::write(&input, "keep")?;
+    // Two different names and parents, one (device, inode). No mount privileges needed.
+    fs::hard_link(&input, &output)?;
+    fs::write(diff.lock_path(), "stale")?;
+    let native = NativeBinding::new(
+        &[full, inc.clone()],
+        &["a".repeat(64), "b".repeat(64)],
+        Path::new("/mnt"),
+        0,
+        "host",
+    )?;
+    let legacy = BindingRecord::new("main", "FULL", inc, "/mnt", 0, "host", "1");
+    for binding in [Binding::PgBasebackup(native), Binding::PgProbackup(legacy)] {
+        let bytes = serde_json::to_vec(&binding)?;
+        fs::write(diff.binding_path(), &bytes)?;
+        for force in [false, true] {
+            let err = cleanup_diff_dir(&diff, force).unwrap_err();
+            assert!(err.to_string().contains("overlap"), "{err:#}");
+            assert_eq!(fs::read(diff.binding_path())?, bytes);
+            assert_eq!(fs::read(diff.lock_path())?, b"stale");
+            assert_eq!(fs::read(&output)?, b"keep");
+            assert_eq!(fs::read(&input)?, b"keep");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn cleanup_rechecks_recorded_paths_and_propagates_resolution_errors() -> pbkfs::Result<()> {
+    use std::os::unix::fs::symlink;
+    let root = tempdir()?;
+    let source = root.path().join("source");
+    let diff = DiffDir::new(root.path().join("parent/diff"))?;
+    let nested = diff.path.join("data/base");
+    fs::create_dir_all(&nested)?;
+    let binding = NativeBinding::new(
+        std::slice::from_ref(&source),
+        &["a".repeat(64)],
+        Path::new("/mnt"),
+        0,
+        "host",
+    )?;
+    let bytes = serde_json::to_vec(&binding)?;
+    fs::write(diff.binding_path(), &bytes)?;
+    fs::write(diff.lock_path(), "stale")?;
+    for path in [diff.path.as_path(), &nested, diff.path.parent().unwrap()] {
+        symlink(path, &source)?;
+        let err = cleanup_diff_dir(&diff, true).unwrap_err();
+        assert!(err.to_string().contains("overlap"), "{err:#}");
+        fs::remove_file(&source)?;
+    }
+    symlink(&source, &source)?;
+    let err = cleanup_diff_dir(&diff, true).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<std::io::Error>().unwrap().raw_os_error(),
+        Some(libc::ELOOP)
+    );
+    assert_eq!(fs::read(diff.binding_path())?, bytes);
+    assert_eq!(fs::read(diff.lock_path())?, b"stale");
+    assert!(nested.is_dir());
     Ok(())
 }

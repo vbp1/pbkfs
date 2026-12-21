@@ -45,8 +45,8 @@ pbkfs operates with three paths:
 
 Key metadata files:
 
-- `pbk_diff/.pbkfs-binding.json`: binds the diff to the store, instance,
-  backup and mount path. It also records the owner PID and host.
+- `pbk_diff/.pbkfs-binding.json`: binds the diff to its backup source and
+  mount path. It also records the owner PID and host.
 - `pbk_diff/.pbkfs-lock`: lock marker used to prevent concurrent mounts and to recover stale mounts.
 - `pbk_diff/.pbkfs-dirty`: created when mounting with `--perf-unsafe`; indicates deferred fsync state.
 - `<pbk_target>/.pbkfs/worker.pid`: PID record of the background worker (stored in diff layer and visible through the mounted FS).
@@ -61,16 +61,39 @@ control compatibility. Each delta file has its own version in its header.
 
 | Object | Accepted versions | When the version changes |
 | --- | --- | --- |
-| Diff binding | 1 (also if absent), 2 | Mount writes 2 before FUSE starts. |
+| pg_probackup binding | 1 (also if absent), 2 | Mount writes 2 before FUSE starts. |
+| pg_basebackup binding | 3 only | Initial mount and reuse write 3 before FUSE starts. |
 | `.patch` | 2, 3 | The first `PATCH_LZ4` write upgrades that file to 3. |
 | `.full` | 1 | No change when a patch file upgrades. |
 
 **Mount validation.** A missing version field in an existing binding means
 format 1. A missing binding requires an initial mount. Both CLI modes reject
 unknown directory versions before creating worker files, recovering locks or
-removing a dirty marker, even with `--force`. A format 2 diff can contain
-both patch versions and both forms of the truncate marker. Mounting does not
-scan or rewrite all files: PBKFS validates each file header on open.
+removing a dirty marker, even with `--force`. Version 3 replaces the legacy
+store, instance, backup ID and `no_wal_used` fields with `source`: `type` is
+`pg_basebackup`, `roots` holds canonical absolute paths from FULL to newest,
+and `identity` holds one SHA256 hex string per root in the same order. Check
+both arrays on every remount. The required legacy fields are absent so that
+pg_probackup-only readers cannot mistake v3 for a legacy binding. There is no
+upgrade or downgrade between source types.
+
+**Binding update.** Serialize publication with an exclusive directory lock.
+Sync a unique temporary file in the diff, rename it over the binding, then
+sync the directory before publishing the mount marker and starting FUSE.
+An interrupted replacement leaves the old or new binding authoritative;
+ignore temporary files. A missing binding is not inferred from those files.
+Formats 2 and 3 accept both patch versions and both forms of the truncate
+marker. Mount checks path identities; PBKFS validates delta headers on open.
+
+**Native relation rename (directory version 3).** Under both relation locks,
+build a self-contained pair of delta files and a zero-base length marker in
+`pbk_diff/.pbkfs-rename-<uuid>`. This operation can temporarily require space
+for the whole relation segment. Sync the files and staging directory before
+replacing the names. Keep the old files for rollback until FUSE publishes the
+new name and retires any old destination inode. Sync the affected directories
+before removing the staging area. This group of renames is not crash-atomic.
+A surviving staging directory blocks native reuse before binding publication;
+there is no automatic replay of a partially published pair.
 
 **Per-file upgrade.** New patch files start at v2. Writers share a segment
 lock while updating and syncing the v3 header before the first compressed

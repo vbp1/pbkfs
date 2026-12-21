@@ -125,14 +125,25 @@ Before upgrading, stop PostgreSQL, unmount PBKFS and keep a copy of the entire
 `pbk_diff` directory if you may need to roll back. Use that copy with the old
 binary and the same backup chain. It will not include later writes.
 
-- **Mount:** PBKFS accepts `diff_format_version` 1 or 2 in
-  `.pbkfs-binding.json`. A missing field means 1. Mounting writes version 2
-  without converting existing delta files. `--force` cannot override an
-  unsupported format. `pbkfs_version` is the program version, not the format.
+- **Mount:** In `.pbkfs-binding.json`, `diff_format_version` 1 (also if
+  missing) and 2 identify pg_probackup diffs. Mount writes 2. Version 3 is
+  only for pg_basebackup: it records the ordered canonical paths and SHA256
+  identities of all backups. Reuse requires the same paths and identities.
+  Neither format converts to the other. `pbkfs_version` is the binary version.
+- **Recovery:** PBKFS syncs a temporary binding, replaces the binding atomically
+  and syncs its directory before mounting. After interruption only the published
+  binding counts. Never promote a leftover temporary file. `--force` cannot
+  override an incompatible format or a source mismatch.
+- **Interrupted native relation rename:** A `.pbkfs-rename-*` directory in
+  the root of a v3 diff blocks remount, including with `--force`. Keep the
+  entire diff for investigation. Restore a known consistent copy of the diff
+  or start with a fresh one; a fresh diff will not contain your local writes.
+  Do not remove the directory to force reuse.
 - **Write:** Each `.patch` starts at v2. Only the first `PATCH_LZ4` write to
   that file upgrades it to v3. Both versions can coexist in a single diff.
   The `.full` format stays at v1.
-- **Downgrade:** Older binaries may mount the diff but fail when they encounter
+- **Downgrade:** Do not open a v3 diff with a pg_probackup-only binary.
+  Older binaries may mount a pg_probackup diff but fail when they encounter
   a v3 patch or a two-field truncate marker. Do not edit version fields to
   bypass a compatibility error. Use a compatible binary or the saved copy.
 

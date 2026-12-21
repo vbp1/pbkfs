@@ -1,10 +1,9 @@
-//! Binding and lock management scaffolding.
-//!
-//! Handles on-disk binding metadata tying a diff directory to a specific
-//! instance + backup id as well as simple lock helpers.
+//! Versioned diff ownership and lock management.
 
 pub mod lock;
+pub(crate) mod paths;
 
 pub use lock::{
-    paths_match, BindingRecord, BindingState, DiffDir, LockMarker, BINDING_FILE, LOCK_FILE,
+    paths_match, Binding, BindingHeader, BindingRecord, BindingState, DiffDir, LockMarker,
+    LockedDiff, NativeBinding, NativeSource, BINDING_FILE, LOCK_FILE,
 };
