@@ -247,6 +247,266 @@ fn native_binding_rejects_changes_to_external_paths_version_or_type() -> pbkfs::
     Ok(())
 }
 
+fn s3_native() -> pbkfs::Result<NativeBinding> {
+    NativeBinding::new(
+        &["s3://bucket/full".into(), "s3://bucket/inc".into()],
+        &["a".repeat(64), "b".repeat(64)],
+        Path::new("/mnt"),
+        0,
+        "host",
+    )
+}
+
+#[test]
+fn s3_binding_survives_interrupted_publication_and_remount() -> pbkfs::Result<()> {
+    let root = tempdir()?;
+    let diff = DiffDir::new(root.path())?;
+    let first = s3_native()?;
+    let tmp = root.path().join(".pbkfs-binding.json.aborted.tmp");
+    fs::write(&tmp, serde_json::to_vec(&first)?)?;
+    assert!(Binding::load(root.path())?.is_none());
+    Binding::PgBasebackup(first.clone()).write_to_diff(&diff)?;
+    let bytes = fs::read(diff.binding_path())?;
+    let json: serde_json::Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(json["diff_format_version"], 5);
+    assert_eq!(
+        json["source"],
+        serde_json::json!({
+            "type": "pg_basebackup_s3",
+            "roots": ["s3://bucket/full", "s3://bucket/inc"],
+            "identity": ["a".repeat(64), "b".repeat(64)],
+        })
+    );
+    assert!(BindingRecord::load_for_mount(root.path()).is_err());
+    assert!(serde_json::from_slice::<BindingRecord>(&bytes).is_err());
+
+    fs::write(&tmp, b"{")?;
+    let old_inode = root.path().join("old");
+    fs::hard_link(diff.binding_path(), &old_inode)?;
+    let Some(Binding::PgBasebackup(mut reused)) = Binding::load(root.path())? else {
+        panic!()
+    };
+    assert_eq!(reused, first);
+    reused.validate_chain(&first.source.roots, &first.source.identity)?;
+    reused
+        .header
+        .refresh_for_reuse("/new-target", 0, "new-host");
+    let updated = Binding::PgBasebackup(reused);
+    updated.write_to_diff(&diff)?;
+    assert_eq!(updated.diff_format_version, 5);
+    assert_eq!(updated.binding_id, first.header.binding_id);
+    assert_eq!(Binding::load(root.path())?, Some(updated));
+    assert_eq!(fs::read(old_inode)?, bytes);
+    Ok(())
+}
+
+#[test]
+fn s3_reuse_requires_exact_uri_bytes_order_and_layer_identities() -> pbkfs::Result<()> {
+    let root = tempdir()?;
+    let diff = DiffDir::new(root.path())?;
+    let first = s3_native()?;
+    Binding::PgBasebackup(first.clone()).write_to_diff(&diff)?;
+    let bytes = fs::read(diff.binding_path())?;
+    for uri in ["s3:/bucket/full", "s3://bucket/full/", "s3://bucket/./full"] {
+        let mut changed = first.clone();
+        changed.source.roots[0] = uri.into();
+        assert_eq!(changed.source.roots, first.source.roots); // Path normalizes these.
+        assert_ne!(changed, first);
+        assert!(first
+            .validate_chain(&changed.source.roots, &first.source.identity)
+            .is_err());
+        assert!(diff
+            .lock()?
+            .check_available(Some(&Binding::PgBasebackup(changed)))
+            .is_err());
+    }
+    for change in 0..4 {
+        let mut other = first.clone();
+        match change {
+            0 => other.source.roots.swap(0, 1),
+            1 => other.source.roots[1] = "s3://bucket/other".into(),
+            2 => other.source.identity.swap(0, 1),
+            _ => other.source.identity[0] = "c".repeat(64),
+        }
+        assert!(first
+            .validate_chain(&other.source.roots, &other.source.identity)
+            .is_err());
+        assert!(Binding::PgBasebackup(other).write_to_diff(&diff).is_err());
+        assert_eq!(fs::read(diff.binding_path())?, bytes);
+    }
+    Ok(())
+}
+
+#[test]
+fn s3_binding_cannot_replace_or_be_replaced_by_a_local_source() -> pbkfs::Result<()> {
+    let s3 = Binding::PgBasebackup(s3_native()?);
+    let mut legacy = BindingRecord::new("main", "FULL", "/store", "/mnt", 0, "host", "1");
+    legacy.binding_id = s3.binding_id;
+    let mut plain = native()?;
+    plain.header.binding_id = s3.binding_id;
+    let mut external = external_native()?;
+    external.header.binding_id = s3.binding_id;
+    for local in [
+        Binding::PgProbackup(legacy),
+        Binding::PgBasebackup(plain),
+        Binding::PgBasebackup(external),
+    ] {
+        for (first, other) in [(&s3, &local), (&local, &s3)] {
+            let root = tempdir()?;
+            let diff = DiffDir::new(root.path())?;
+            first.write_to_diff(&diff)?;
+            assert!(other.write_to_diff(&diff).is_err());
+            assert_eq!(Binding::load(root.path())?.as_ref(), Some(first));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn new_s3_binding_rejects_mixed_chains_and_external_targets() -> pbkfs::Result<()> {
+    let s3 = s3_native()?;
+    for roots in [
+        ["/full".into(), "s3://bucket/inc".into()],
+        ["s3://bucket/full".into(), "/inc".into()],
+        ["s3://bucket/full".into(), "s3:/bucket/inc".into()],
+    ] {
+        assert!(
+            NativeBinding::new(&roots, &s3.source.identity, Path::new("/mnt"), 0, "host").is_err()
+        );
+    }
+    assert!(NativeBinding::new_with_external(
+        &s3.source.roots,
+        &s3.source.identity,
+        &["/wal".into()],
+        Path::new("/mnt"),
+        0,
+        "host",
+    )
+    .is_err());
+    Ok(())
+}
+
+#[test]
+fn malformed_s3_binding_blocks_load_and_cleanup() -> pbkfs::Result<()> {
+    use serde_json::json;
+    let root = tempdir()?;
+    let diff = DiffDir::new(root.path())?;
+    fs::write(diff.lock_path(), "keep")?;
+    let first = s3_native()?;
+    for (field, value) in [
+        ("diff_format_version", json!(2)),
+        ("diff_format_version", json!(3)),
+        ("diff_format_version", json!(4)),
+        ("diff_format_version", json!(6)),
+        ("pbk_store_path", json!("/store")),
+        ("source/type", json!("pg_basebackup")),
+        ("source/roots", json!(["/full", "/inc"])),
+        ("source/roots", json!(["/full", "s3://bucket/inc"])),
+        ("source/roots", json!(["s3://bucket/full", "/inc"])),
+        (
+            "source/roots",
+            json!(["s3://bucket/full", "s3://bucket/full"]),
+        ),
+        (
+            "source/roots",
+            json!(["s3://bucket/full", "s3://bucket/../inc"]),
+        ),
+        ("source/identity", json!(["a".repeat(64)])),
+        ("source/identity", json!(["a".repeat(64), "z".repeat(64)])),
+        ("source/external", json!(null)),
+        ("source/external", json!([])),
+        ("source/external", json!(["/wal"])),
+        ("source/endpoint", json!("not part of a binding")),
+    ] {
+        let mut record = serde_json::to_value(&first)?;
+        if let Some(key) = field.strip_prefix("source/") {
+            record["source"][key] = value;
+        } else {
+            record[field] = value;
+        }
+        let bytes = serde_json::to_vec(&record)?;
+        fs::write(diff.binding_path(), &bytes)?;
+        assert!(Binding::load(root.path()).is_err(), "{record}");
+        for force in [false, true] {
+            assert!(cleanup_diff_dir(&diff, force).is_err(), "{record}");
+            assert_eq!(fs::read(diff.binding_path())?, bytes);
+            assert_eq!(fs::read(diff.lock_path())?, b"keep");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn s3_cli_preserves_order_and_rejects_invalid_remounts_before_loading_layers() -> pbkfs::Result<()>
+{
+    use pbkfs::cli::{mount::mount, parse_args, Command};
+    let root = tempdir()?;
+    let target = tempdir()?;
+    let diff = DiffDir::new(root.path())?;
+    let first = s3_native()?;
+    Binding::PgBasebackup(first.clone()).write_to_diff(&diff)?;
+    let before = fs::read(diff.binding_path())?;
+    let dirty = root.path().join(pbkfs::fs::overlay::DIRTY_MARKER);
+    fs::write(&dirty, "keep")?;
+    for mode in ["--console", "--wait"] {
+        let cli = parse_args([
+            "pbkfs",
+            "mount",
+            mode,
+            "--pg-basebackup",
+            "s3://bucket/full",
+            "--pg-basebackup",
+            "s3://bucket/inc",
+        ])?;
+        let Command::Mount(mut args) = cli.command else {
+            panic!()
+        };
+        first.validate_chain(&args.pg_basebackup, &first.source.identity)?;
+        args.diff_dir = Some(root.path().into());
+        args.mnt_path = Some(target.path().into());
+        args.pg_basebackup.reverse();
+        let err = mount(args.clone()).unwrap_err();
+        assert!(err.to_string().contains("paths or order"), "{err:#}");
+        args.pg_basebackup = vec!["/full".into()];
+        let err = mount(args.clone()).unwrap_err();
+        assert!(err.to_string().contains("source type"), "{err:#}");
+        // With no source arguments the binding selects the S3 chain again.
+        args.pg_basebackup.clear();
+        args.force = true;
+        let err = mount(args.clone()).unwrap_err();
+        assert!(err.to_string().contains("--force"), "{err:#}");
+        args.force = false;
+        args.perf_unsafe = true;
+        let err = mount(args.clone()).unwrap_err();
+        assert!(err.to_string().contains("--perf-unsafe"), "{err:#}");
+        args.perf_unsafe = false;
+        args.pg_external.push("/wal".into());
+        let err = mount(args).unwrap_err();
+        assert!(err.to_string().contains("--pg-external"), "{err:#}");
+        assert_eq!(fs::read(diff.binding_path())?, before);
+        assert_eq!(fs::read(&dirty)?, b"keep");
+        assert_eq!(fs::read_dir(root.path())?.count(), 2);
+    }
+    Ok(())
+}
+
+#[test]
+fn s3_cleanup_is_offline_and_disallows_force() -> pbkfs::Result<()> {
+    let root = tempdir()?;
+    let diff = DiffDir::new(root.path())?;
+    Binding::PgBasebackup(s3_native()?).write_to_diff(&diff)?;
+    fs::write(diff.lock_path(), "stale")?;
+    fs::create_dir(root.path().join("data"))?;
+    let before = fs::read(diff.binding_path())?;
+    let err = cleanup_diff_dir(&diff, true).unwrap_err();
+    assert!(err.to_string().contains("--force"), "{err:#}");
+    assert_eq!(fs::read(diff.binding_path())?, before);
+    assert_eq!(fs::read(diff.lock_path())?, b"stale");
+    cleanup_diff_dir(&diff, false)?;
+    assert_eq!(fs::read_dir(root.path())?.count(), 0);
+    Ok(())
+}
+
 #[test]
 fn malformed_external_paths_block_load_and_forced_cleanup() -> pbkfs::Result<()> {
     use serde_json::json;

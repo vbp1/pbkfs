@@ -14,8 +14,12 @@ path = "src/main.rs"
 
 [features]
 default = ["mimalloc"]
+s3 = ["dep:object_store", "dep:tokio", "dep:futures-util"]
 
 [dependencies]
+object_store = { version = "=0.14.2", optional = true, default-features = false, features = ["aws"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync"], optional = true }
+futures-util = { version = "0.3", optional = true }
 mimalloc = { version = "0.1.52", optional = true }
 anyhow = "1.0.103"
 fuser = { version = "0.20.0", default-features = false }

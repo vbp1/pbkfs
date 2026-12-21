@@ -1,0 +1,465 @@
+//! Publish one index per verified immutable layer, after creating it locally.
+//! Object hashes cover physical bytes, including compressed frame boundaries.
+use super::*;
+use crate::storage::s3::{Clients, Object as Remote};
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
+
+const CHUNK: u64 = 1024 * 1024;
+const MAX_INDEX: usize = 128 * 1024 * 1024;
+const NAME: &str = "pbkfs-index.json";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Envelope {
+    version: u32,
+    checksum: String,
+    layer: LayerIndex,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LayerIndex {
+    tar: bool,
+    dirs: BTreeSet<String>,
+    files: BTreeMap<String, Entry>,
+    objects: BTreeMap<String, Descriptor>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Entry {
+    key: String,
+    offset: u64,
+    size: u64,
+    mode: u32,
+    mtime: u64,
+    // Recovery metadata or an incremental header, never relation data.
+    prefix: Vec<u8>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Descriptor {
+    len: u64,
+    hashes: Vec<String>,
+}
+
+fn digest(data: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(data))
+}
+
+impl Descriptor {
+    fn build(file: File) -> Result<Self> {
+        let len = file.metadata()?.len();
+        let mut hashes = Vec::new();
+        let mut buf = vec![0; len.min(CHUNK) as usize];
+        for offset in (0..len).step_by(CHUNK as usize) {
+            let block = &mut buf[..CHUNK.min(len - offset) as usize];
+            file.read_exact_at(block, offset)?;
+            hashes.push(digest(block));
+        }
+        ensure!(file.metadata()?.len() == len, "object size changed");
+        Ok(Self { len, hashes })
+    }
+}
+
+fn path_name(path: &Path) -> Result<&str> {
+    let name = path.to_str().context("index requires UTF-8 paths")?;
+    ensure!(
+        name != NAME
+            && !links::reserved(path)
+            && !name.contains('\0')
+            && name.split('/').all(|part| !matches!(part, "" | "." | "..")),
+        "invalid S3 index path {name:?}"
+    );
+    Ok(name)
+}
+
+fn metadata_len(name: &str, input: &Input<'_>, block: u64) -> Result<u64> {
+    let size = input.len()?;
+    if matches!(name, VERSION | CONTROL | LABEL | MAP)
+        || RECOVERY.contains(&name)
+        || name.ends_with(".history")
+    {
+        return Ok(size);
+    }
+    if name.starts_with("pg_wal/") {
+        return Ok(size.min(40));
+    }
+    if name
+        .rsplit('/')
+        .next()
+        .is_some_and(|n| n.starts_with("INCREMENTAL."))
+        && (name.starts_with("global/")
+            || name.starts_with("base/")
+            || name.starts_with("pg_tblspc/"))
+    {
+        let mut raw = [0; 4];
+        input.read_exact_at(&mut raw, 4)?;
+        let count = u32::from_le_bytes(raw) as u64;
+        return Ok(if count == 0 {
+            12
+        } else {
+            (12 + 4 * count).next_multiple_of(block)
+        });
+    }
+    Ok(0)
+}
+
+/// Generate before upload. The caller publishes the index last, under a fresh prefix.
+pub fn write_index(root: &Path, mut out: impl Write) -> Result<()> {
+    ensure!(!is_remote(root), "pg-index requires a local layer");
+    let root = canonical_root(root)?;
+    let mut files = HashMap::new();
+    let mut dirs = HashSet::new();
+    let mut links = Links::default();
+    let archive = if Archive::present(&root)? {
+        Some(Archive::scan(
+            &root,
+            &mut files,
+            &mut dirs,
+            &mut links,
+            &Cache::default(),
+        )?)
+    } else {
+        links = Links::scan(&root, &HashSet::new(), &mut files, &mut dirs)?;
+        ensure!(
+            links
+                .names()
+                .all(|rel| rel.parent() == Some(Path::new("pg_tblspc"))
+                    || rel == Path::new("pg_wal")),
+            "use tar for nonstandard symbolic links on S3"
+        );
+        None
+    };
+    let mut layer = LayerIndex {
+        tar: archive.is_some(),
+        dirs: BTreeSet::new(),
+        files: BTreeMap::new(),
+        objects: BTreeMap::new(),
+    };
+    for rel in dirs {
+        if !rel.as_os_str().is_empty() {
+            layer.dirs.insert(path_name(&rel)?.to_owned());
+        }
+    }
+    ensure!(
+        files.contains_key(Path::new(MANIFEST)),
+        "missing backup_manifest"
+    );
+    let open = |rel: &Path| -> Result<Input<'_>> {
+        match &archive {
+            Some(a) if rel != Path::new(MANIFEST) => Ok(a.open(&links.project(rel.to_owned()))?),
+            _ => Ok(Input::Plain(regular(&root.join(rel))?)),
+        }
+    };
+    let version = open(Path::new(VERSION))?;
+    ensure!(version.len()? <= 3, "invalid PG_VERSION");
+    let _cluster = Cluster::parse(
+        &version.read_all(version.len()?)?,
+        &open(Path::new(CONTROL))?.read_all(8192)?,
+    )?;
+    let block = u64::from(postgres::BLOCK);
+    // Visit a compressed archive in decoded order rather than hash-map order.
+    let mut ordered = Vec::new();
+    for (rel, size) in files {
+        let name = path_name(&rel)?;
+        let (key, offset) = match open(&rel)? {
+            Input::Member(m) => (m.key.to_string(), m.offset),
+            Input::Plain(_) => (name.to_owned(), 0),
+        };
+        ordered.push((key, offset, rel, size));
+    }
+    ordered.sort_unstable();
+    let mut budget = MAX_INDEX;
+    for (key, offset, rel, size) in ordered {
+        if !layer.objects.contains_key(&key) {
+            let desc = Descriptor::build(regular(&root.join(&key))?)?;
+            layer.objects.insert(key.clone(), desc);
+        }
+        let name = path_name(&rel)?;
+        let mut prefix = Vec::new();
+        if layer.tar && name != MANIFEST && format(&key)?.1.is_some() {
+            let input = open(&rel)?;
+            let len = metadata_len(name, &input, block)?;
+            ensure!(
+                len <= size && len <= budget as u64,
+                "invalid or excessive metadata in {name}"
+            );
+            budget -= len as usize;
+            prefix.resize(len as usize, 0);
+            input.read_exact_at(&mut prefix, 0)?;
+        }
+        let (mode, mtime) = match &archive {
+            Some(a) if name != MANIFEST => {
+                let attr = a
+                    .attr(&links.project(rel.clone()))
+                    .context("missing archive metadata")?;
+                (attr.mode, attr.mtime)
+            }
+            _ => {
+                let attr = regular(&root.join(&rel))?.metadata()?;
+                (
+                    attr.mode(),
+                    attr.mtime().try_into().context("invalid file timestamp")?,
+                )
+            }
+        };
+        layer.files.insert(
+            name.to_owned(),
+            Entry {
+                mode: mode & 0o777,
+                mtime,
+                key,
+                offset,
+                size,
+                prefix,
+            },
+        );
+    }
+    let checksum = digest(&serde_json::to_vec(&layer)?);
+    let bytes = serde_json::to_vec(&Envelope {
+        version: 1,
+        checksum,
+        layer,
+    })?;
+    ensure!(bytes.len() <= MAX_INDEX, "S3 index exceeds 128 MiB");
+    out.write_all(&bytes)?;
+    out.flush()?;
+    Ok(())
+}
+
+// Keep only the most recent physical chunk per layer. Pin data by its content,
+// not by a presumed equivalence between an S3 ETag and a checksum.
+struct Chunk {
+    key: String,
+    start: u64,
+    data: Vec<u8>,
+}
+struct Object {
+    last: Arc<Mutex<Option<Chunk>>>,
+    key: String,
+    remote: Remote,
+    desc: Descriptor,
+}
+impl std::fmt::Debug for Object {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("S3").field(&self.key).finish()
+    }
+}
+impl Storage for Object {
+    fn size(&self) -> io::Result<u64> {
+        Ok(self.desc.len)
+    }
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        if offset >= self.desc.len || buf.is_empty() {
+            return Ok(0);
+        }
+        let start = offset / CHUNK * CHUNK;
+        let mut cached = self.last.lock();
+        if cached
+            .as_ref()
+            .is_none_or(|c| c.key != self.key || c.start != start)
+        {
+            let len = (self.desc.len - start).min(CHUNK) as usize;
+            let data = self.remote.range(start, len).map_err(io::Error::other)?;
+            if data.len() != len || digest(&data) != self.desc.hashes[(start / CHUNK) as usize] {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("S3 SHA256 mismatch for {} at {start}", self.key),
+                ));
+            }
+            *cached = Some(Chunk {
+                key: self.key.clone(),
+                start,
+                data,
+            });
+        }
+        let chunk = &cached.as_ref().unwrap().data[(offset - start) as usize..];
+        let n = buf.len().min(chunk.len());
+        buf[..n].copy_from_slice(&chunk[..n]);
+        Ok(n)
+    }
+}
+impl Archive {
+    pub(in crate::backup::pg_basebackup) fn remote(
+        root: &Path,
+        files: &mut HashMap<PathBuf, u64>,
+        dirs: &mut HashSet<PathBuf>,
+        links: &mut Links,
+        cache: &Cache,
+        clients: &mut Clients,
+    ) -> Result<Self> {
+        let mut inventory = clients.inventory(root).context("list S3 layer")?;
+        let index = inventory
+            .objects
+            .remove(NAME)
+            .context("missing pbkfs-index.json")?;
+        let size = index.size()?;
+        ensure!(
+            size > 0 && size <= MAX_INDEX as u64,
+            "invalid S3 index size {size}"
+        );
+        let bytes = index
+            .range(0, size as usize)
+            .context("read pbkfs-index.json")?;
+        let etag = index.etag();
+        let Envelope {
+            version,
+            checksum,
+            layer,
+        } = serde_json::from_slice(&bytes).context("parse pbkfs-index.json")?;
+        ensure!(version == 1, "unsupported S3 index version {version}");
+        ensure!(
+            digest(&serde_json::to_vec(&layer)?) == checksum,
+            "S3 index checksum mismatch"
+        );
+        let mut archive = Self::default();
+        ensure!(
+            layer.files.contains_key(MANIFEST),
+            "missing backup_manifest"
+        );
+        archive.digest.update(b"pbkfs:s3:v1\0");
+        for data in [
+            inventory.endpoint.as_bytes(),
+            etag.as_bytes(),
+            bytes.as_slice(),
+        ] {
+            archive.digest.update(Sha256::digest(data));
+        }
+        let last = Arc::new(Mutex::new(None));
+        let mut backing = HashMap::new();
+        for (key, desc) in layer.objects {
+            path_name(Path::new(&key))?;
+            ensure!(
+                desc.len.div_ceil(CHUNK) == desc.hashes.len() as u64
+                    && desc
+                        .hashes
+                        .iter()
+                        .all(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())),
+                "invalid chunk map {key}"
+            );
+            let codec = if layer.tar && key != MANIFEST {
+                format(&key)?.1
+            } else {
+                None
+            };
+            let len = desc.len;
+            let remote = inventory
+                .objects
+                .remove(&key)
+                .with_context(|| format!("missing S3 object {key}"))?;
+            ensure!(remote.size()? == len, "S3 object size changed: {key}");
+            for value in [key.as_bytes(), remote.etag().as_bytes()] {
+                archive.digest.update(Sha256::digest(value));
+            }
+            let obj = Arc::new(Object {
+                last: last.clone(),
+                key: key.clone(),
+                remote,
+                desc,
+            });
+            let data = match codec {
+                Some(codec) => Backing::Compressed(Stream::new(obj, codec, cache)),
+                None => Backing::Direct(obj),
+            };
+            backing.insert(key, (len, Arc::new(data)));
+        }
+        let directory = ArchiveAttr {
+            kind: FileType::Directory,
+            mode: 0o700,
+            mtime: 0,
+        };
+        dirs.insert(PathBuf::new());
+        archive.attrs.insert(PathBuf::new(), directory);
+        let mut spaces = HashSet::new();
+        for dir in layer.dirs {
+            let rel = PathBuf::from(dir);
+            path_name(&rel)?;
+            if rel.parent() == Some(Path::new("pg_tblspc")) {
+                let oid = rel.file_name().unwrap().to_str().unwrap();
+                let id = oid.parse::<u32>()?;
+                ensure!(id != 0 && oid == id.to_string(), "invalid tablespace {oid}");
+                spaces.insert(id);
+                links.archive_space(&rel, &root.join(&rel), oid);
+                archive.attrs.insert(SPACES.into(), directory);
+                archive.attrs.insert(
+                    rel.clone(),
+                    ArchiveAttr {
+                        kind: FileType::Symlink,
+                        mode: 0o777,
+                        mtime: 0,
+                    },
+                );
+            }
+            archive.attrs.insert(links.project(rel.clone()), directory);
+            dirs.insert(rel);
+        }
+        for (name, entry) in layer.files {
+            let rel = PathBuf::from(&name);
+            path_name(&rel)?;
+            ensure!(
+                !dirs.contains(&rel) && rel.parent() != Some(Path::new("pg_tblspc")),
+                "ambiguous index entry {name}"
+            );
+            let (len, data) = backing.get(&entry.key).context("unknown S3 object")?;
+            let end = entry
+                .offset
+                .checked_add(entry.size)
+                .context("S3 offset overflow")?;
+            if !layer.tar || name == MANIFEST {
+                ensure!(
+                    name == entry.key && entry.offset == 0 && entry.size == *len,
+                    "invalid plain object {name}"
+                );
+            }
+            ensure!(
+                entry.prefix.len() as u64 <= entry.size
+                    && (matches!(&**data, Backing::Compressed(_))
+                        || (end <= *len && entry.prefix.is_empty())),
+                "invalid S3 bounds {name}"
+            );
+            ensure!(entry.mode <= 0o777, "invalid S3 mode for {name}");
+            let projected = links.project(rel.clone());
+            files.insert(rel, entry.size);
+            archive.attrs.insert(
+                projected.clone(),
+                ArchiveAttr {
+                    kind: FileType::RegularFile,
+                    mode: entry.mode,
+                    mtime: entry.mtime,
+                },
+            );
+            archive.members.insert(
+                projected,
+                Member {
+                    key: entry.key.into(),
+                    archive: data.clone(),
+                    size: entry.size,
+                    offset: entry.offset,
+                    prefix: entry.prefix,
+                },
+            );
+        }
+        for rel in files.keys().chain(dirs.iter()) {
+            if let Some(parent) = rel.parent() {
+                ensure!(dirs.contains(parent), "missing S3 parent {parent:?}");
+            }
+        }
+        if let Some(&size) = files.get(Path::new(MAP)) {
+            ensure!(
+                layer.tar && map_oids(&archive.open(Path::new(MAP))?.read_all(size)?)? == spaces,
+                "invalid remote tablespace_map"
+            );
+        } else {
+            ensure!(
+                !layer.tar || spaces.is_empty(),
+                "missing remote tablespace_map"
+            );
+        }
+        Ok(archive)
+    }
+}

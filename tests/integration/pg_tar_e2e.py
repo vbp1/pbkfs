@@ -1,6 +1,7 @@
-"""Standalone Linux E2E: PostgreSQL 17–19 tar backups vs. a writable pbkfs mount."""
+"""Standalone Linux E2E: PostgreSQL 17–19 tar or S3 plain backups vs. a writable pbkfs mount."""
 
 import argparse
+from contextlib import contextmanager, nullcontext
 import ctypes
 from ctypes import POINTER, byref, c_char_p, c_size_t, c_uint, c_void_p
 import gzip
@@ -9,8 +10,10 @@ import io
 import json
 import os
 from pathlib import Path
+import secrets
 import shutil
 import signal
+import socket
 import subprocess as sp
 import sys
 import tarfile
@@ -20,6 +23,10 @@ from time import monotonic, sleep
 
 MANIFEST = 'backup_manifest'
 MAP = 'tablespace_map'
+BUCKET = 'pbkfs-test'
+S3_SOCKET = ('127.0.0.1', 19845)
+S3_ADDR = '%s:%d' % S3_SOCKET
+INDEX = 'pbkfs-index.json'
 
 
 def require(ok, message):
@@ -86,11 +93,18 @@ def dispose():
     shutil.rmtree(root)
 
 
-def snapshot():
-    entries = {}
-    for layer in inputs.iterdir():
+def snapshot(directory):
+    entries = {directory: directory.stat().st_ctime_ns}
+    for layer in directory.iterdir():
         require(not layer.is_symlink() and layer.is_dir(), layer)
         entries[layer] = layer.stat().st_ctime_ns
+        if args.plain:
+            for base, dirs, files in os.walk(layer, followlinks=True):
+                for name in dirs + files:
+                    path = Path(base) / name
+                    entries[path] = (path.lstat().st_ctime_ns, path.stat().st_ctime_ns,
+                                     hashlib.sha256(path.read_bytes()).digest() if path.is_file() else None)
+            continue
         for path in layer.iterdir():
             require(not path.is_symlink() and path.is_file(), path)
             entries[path] = (path.stat().st_ctime_ns, hashlib.sha256(path.read_bytes()).digest())
@@ -202,6 +216,9 @@ def extract(archive, dest):
 
 
 def unpack(layer, oid, major, stream):
+    if args.plain:
+        run('pg_verifybackup', layer)
+        return layer
     data, space = root / f'plain-{layer.name}', root / f'space-{layer.name}'
     if major >= 18:
         # PG18's pg_waldump cannot read tar. Verify WAL on the unpacked copy below.
@@ -242,8 +259,92 @@ def compare(gold, rel=Path()):
                     source.read_bytes() == mounted.read_bytes(), f'file differs: {path}')
 
 
-def mount_cmd(inc=None):
-    chain = ['--pg-basebackup', full, '--pg-basebackup', inc] if inc else []
+def prepare_s3(fetch, stream):
+    origin, swapped = root / 'origin' / BUCKET, root / 'swapped' / BUCKET
+    for layer in (full, fetch, stream):
+        index = run(pbkfs, 'pg-index', layer, stdout=sp.PIPE).stdout
+        json.loads(index)
+        dest = origin / layer.name
+        shutil.copytree(layer, dest)
+        (dest / INDEX).write_bytes(index)
+    require((origin / fetch.name / INDEX).read_bytes() != (origin / stream.name / INDEX).read_bytes(),
+            'expected distinct incremental indexes')
+    # A second immutable origin lets us change the URI and index independently.
+    # Link only between the two S3 fixtures, never to the local reference.
+    for src, dst in ((full, full), (fetch, stream), (stream, fetch)):
+        shutil.copytree(origin / src.name, swapped / dst.name, copy_function=os.link)
+    return origin, swapped
+
+
+def s3_snapshot(bucket):
+    require(set(bucket.parent.iterdir()) == {bucket}, f'unexpected buckets in {bucket.parent}')
+    return bucket.parent.stat().st_ctime_ns, snapshot(bucket)
+
+
+def redact(text):
+    if args.s3:
+        for key in ('AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY'):
+            text = text.replace(s3_env[key], '<redacted>')
+    return text
+
+
+@contextmanager
+def serve_s3(bucket):
+    user, password = s3_env['AWS_ACCESS_KEY_ID'], s3_env['AWS_SECRET_ACCESS_KEY']
+    data = Path(tempfile.mkdtemp(dir=root))
+    admin = dict(os.environ, MC_HOST_lab=f'http://{user}:{password}@{S3_ADDR}',
+                 MC_CONFIG_DIR=str(data / 'mc'))
+
+    def mc(*cmd):
+        result = sp.run(['/mc', *cmd], env=admin, stdout=sp.PIPE, stderr=sp.STDOUT,
+                        timeout=120, text=True)
+        require(result.returncode == 0, redact(result.stdout))
+
+    def hashes(base):
+        return {p.relative_to(base): hashlib.sha256(p.read_bytes()).digest()
+                for p in base.rglob('*') if p.is_file()}
+
+    with (root / 'minio.log').open('wb') as out:
+        server = sp.Popen(['/minio', 'server', '--address', S3_ADDR, data / 'store'],
+                          env=dict(os.environ, MINIO_BROWSER='off', MINIO_ROOT_USER=user,
+                                   MINIO_ROOT_PASSWORD=password), stdout=out, stderr=sp.STDOUT)
+    try:
+        deadline = monotonic() + 10
+        while True:
+            require(server.poll() is None, f'minio exited: {server.returncode}')
+            with socket.socket() as sock:
+                sock.settimeout(1)
+                try:
+                    sock.connect(S3_SOCKET)
+                    break
+                except ConnectionRefusedError:
+                    if monotonic() >= deadline:
+                        raise
+            sleep(0.05)
+        dest = f'lab/{BUCKET}'
+        mc('ready', 'lab')
+        mc('mb', dest)
+        mc('mirror', bucket, dest)
+        yield
+        mc('mirror', dest, data / 'after')
+        require(hashes(data / 'after') == hashes(bucket), 'S3 objects changed')
+        require(server.poll() is None, f'minio exited: {server.returncode}')
+    finally:
+        server.terminate()
+        try:
+            server.wait(timeout=10)
+        except sp.TimeoutExpired:
+            server.kill()
+            server.wait()
+            raise
+
+
+def s3_uri(layer):
+    return f's3://{BUCKET}/{layer.name}'
+
+
+def mount_cmd(*layers):
+    chain = [arg for layer in layers for arg in ('--pg-basebackup', layer)]
     return [pbkfs, 'mount', *chain, '-d', diff, '-D', mnt, '--wait']
 
 
@@ -259,21 +360,58 @@ def reject_bad_archive(inc):
             archive.write(b'0000000\0')
             expected = 'tar checksum'
     before = diff.stat().st_ctime_ns
-    result = sp.run(mount_cmd(bad), stderr=sp.PIPE, text=True, timeout=45)
+    result = sp.run(mount_cmd(full, bad), stderr=sp.PIPE, text=True, timeout=45)
     print(result.stderr, end='')
     require(result.returncode == 1 and 'pbkfs error:' in result.stderr and expected in result.stderr,
             f'expected {expected} rejection, exit {result.returncode}')
-    deadline = monotonic() + 5
-    for pid in children():
-        while not os.waitpid(pid, os.WNOHANG)[0]:
-            require(monotonic() < deadline, f'rejected mount left worker {pid}')
-            sleep(0.02)
+    reap_rejected(set())
     require(not mounts() and not any(diff.iterdir()) and diff.stat().st_ctime_ns == before,
             'rejected mount touched diff or left a mount')
 
 
-def mount(oid, inc=None):
-    run(*mount_cmd(inc))
+def reap_rejected(existing):
+    deadline = monotonic() + 5
+    for pid in children() - existing:
+        while not os.waitpid(pid, os.WNOHANG)[0]:
+            require(monotonic() < deadline, f'rejected mount left worker {pid}')
+            sleep(0.02)
+
+
+def s3_mount(*layers, reject=None, flags=()):
+    binding = diff / '.pbkfs-binding.json'
+    existing = children()  # minio belongs to serve_s3, not the failed launcher.
+    before = binding.read_bytes() if reject or not layers else None
+    result = sp.run([*mount_cmd(*layers), *flags], env=s3_env, stdout=sp.PIPE, stderr=sp.STDOUT,
+                    text=True, timeout=45 if reject else 180)
+    output = redact(result.stdout)
+    print(output, end='')
+    if reject:
+        require(result.returncode == 1 and 'pbkfs error:' in output and reject in output,
+                f'expected {reject!r}, exit {result.returncode}')
+        reap_rejected(existing)
+        require(not mounts() and binding.read_bytes() == before and not (diff / '.pbkfs-lock').exists(),
+                'rejected S3 mount left a mount, lock or changed binding')
+        return
+    result.check_returncode()
+    record = binding.read_text()
+    require(record == redact(record), 'S3 credentials persisted in binding')
+    bound = json.loads(record)
+    source = bound['source']
+    require(bound['diff_format_version'] == 5 and source['type'] == 'pg_basebackup_s3',
+            'expected S3 binding v5')
+    if layers:
+        require(source['roots'] == list(layers), 'wrong bound S3 chain')
+    else:
+        previous = json.loads(before)
+        require(bound['binding_id'] == previous['binding_id'] and source == previous['source'],
+                'S3 binding changed on remount')
+
+
+def mount(oid, *layers):
+    if args.s3:
+        s3_mount(*(s3_uri(layer) for layer in layers))
+    else:
+        run(*mount_cmd(*layers))
     require(mounts() == {mnt}, f'expected one mount, got {mounts()}')
     link = mnt / 'pg_tblspc' / oid
     require(not os.path.isabs(os.readlink(link)) and mnt in link.resolve(strict=True).parents,
@@ -301,6 +439,14 @@ def check_sql(expected):
     require(result == expected, f'expected {expected}, got {result}')
 
 
+def compare_ranges(gold, path, offsets):
+    with (gold / path).open('rb') as ref, (mnt / path).open('rb') as actual:
+        for offset in offsets:
+            expected = os.pread(ref.fileno(), 64, offset)
+            require(len(expected) == 64 and os.pread(actual.fileno(), 64, offset) == expected,
+                    f'range differs: {path} at {offset}')
+
+
 def exercise(inc, plain_full, relation, major, stream):
     oid = relation.parts[1]
     plain = unpack(inc, oid, major, stream)
@@ -312,10 +458,21 @@ def exercise(inc, plain_full, relation, major, stream):
     run('pg_combinebackup', '-T', f'{space}={target}', '-o', gold, plain_full, plain)
     require((gold / 'pg_tblspc' / oid).samefile(target), f'wrong tablespace in {gold}')
     run('pg_verifybackup', gold)
-    mount(oid, inc)
+    mode = (plain / 'restore.sh').stat().st_mode & 0o777 if args.plain else 0o700
+    mount(oid, full, inc)
+    require((mnt / 'restore.sh').stat().st_mode & 0o777 == mode, 'restore.sh mode changed')
+    if args.s3:
+        # Nonsequential, unaligned reads across page boundaries before the full scan.
+        compare_ranges(gold, relation, (8 * 8192 - 17, 8192 - 17))
+        if stream:
+            # Seek between distinct 1 MiB chunks in uncompressed pg_wal.tar.
+            segments = sorted((gold / 'pg_wal').glob('[0-9A-F]' * 24))
+            require(segments, 'no streamed WAL segments')
+            compare_ranges(gold, segments[0].relative_to(gold), ((2 << 20) - 17, 0))
     compare(gold)
     # Only the reference needs editing. The mount must already hide the original map.
-    (gold / MAP).unlink()
+    if not args.plain:
+        (gold / MAP).unlink()
     for data in (gold, mnt):
         pg = start(data)
         recovery = log.read_text()
@@ -327,13 +484,15 @@ def exercise(inc, plain_full, relation, major, stream):
         stop(pg)
     for remount in (False, True):
         if remount:
+            if args.s3:
+                s3_mount(flags=('--perf-unsafe',), reject='--perf-unsafe is not supported')
+                require(not (diff / '.pbkfs-dirty').exists(), 'unexpected dirty marker')
             mount(oid)
+            require((mnt / 'restore.sh').stat().st_mode & 0o777 == mode, 'restore.sh mode changed on remount')
         pg = start(mnt)
         check_sql('f|5001|12512499')
         stop(pg)
         unmount()
-    run(pbkfs, 'cleanup', '-d', diff)
-    require(not any(diff.iterdir()), 'cleanup left files in diff')
 
 
 def main():
@@ -356,22 +515,45 @@ def main():
     """))
     require(relation.parts[0] == 'pg_tblspc' and relation.parts[1].isdigit(), relation)
     compression = ['-Z', codec] if codec else []
-    base = ['pg_basebackup', '-Ft', *compression, '-c', 'fast', '-D']
-    run(*base, full, '-Xs')
+    def backup(layer, mode, *extra):
+        layout = ['-Fp', '-T', f'{space}={root}/space-{layer.name}'] if args.plain else ['-Ft']
+        run('pg_basebackup', *layout, *compression, '-c', 'fast', '-D', layer, mode, *extra)
+
+    script = primary / 'restore.sh'
+    script.write_text('#!/bin/sh\nexit 1\n')
+    script.chmod(0o700)
+    backup(full, '-Xs')
     sql('UPDATE sample SET i=0 WHERE i=3; CHECKPOINT;')
     # Both I1 backups depend directly on FULL. Only the last layer supplies recovery WAL.
     fetch = inputs / 'I1-fetch'
-    cases = [(fetch, '-Xfetch'), (inputs / 'I1-stream', '-Xs')]
+    stream = inputs / 'I1-stream'
+    cases = [(fetch, '-Xfetch'), (stream, '-Xs')]
     for inc, mode in cases:
-        run(*base, inc, mode, '-i', full / MANIFEST)
+        backup(inc, mode, '-i', full / MANIFEST)
     stop(pg)
-    before = snapshot()
+    before = snapshot(inputs)
     plain_full = unpack(full, relation.parts[1], major, stream=True)
-    reject_bad_archive(fetch)
+    if not args.plain:
+        reject_bad_archive(fetch)
+    if args.s3:
+        origin, swapped = prepare_s3(fetch, stream)
+        snapshots = {bucket: s3_snapshot(bucket) for bucket in (origin, swapped)}
     for inc, mode in cases:
         print(f'PostgreSQL {major}: FULL + I1 {mode}', *compression, flush=True)
-        exercise(inc, plain_full, relation, major, stream=mode == '-Xs')
-        require(snapshot() == before, f'input files or SHA-256 changed after {mode}')
+        with serve_s3(origin) if args.s3 else nullcontext():
+            exercise(inc, plain_full, relation, major, stream=mode == '-Xs')
+        if args.s3:
+            with serve_s3(swapped):
+                # Same index at a different URI, then a different valid index at the bound URI.
+                other = stream if inc == fetch else fetch
+                s3_mount(s3_uri(full), s3_uri(other), reject='paths or order differ from binding')
+                s3_mount(reject='identity differs from binding')
+        run(pbkfs, 'cleanup', '-d', diff)
+        require(not any(diff.iterdir()), 'cleanup left files in diff')
+        require(snapshot(inputs) == before, f'input files or SHA-256 changed after {mode}')
+        if args.s3:
+            for bucket, saved in snapshots.items():
+                require(s3_snapshot(bucket) == saved, f'S3 origin changed after {mode}: {bucket}')
 
 
 def interrupted(sig, frame):
@@ -381,7 +563,12 @@ def interrupted(sig, frame):
 suffixes = {'gzip': '.gz', 'lz4': '.lz4', 'zstd': '.zst'}
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('codec', nargs='?', choices=suffixes, help='pg_basebackup -Z compression')
-codec = parser.parse_args().codec
+parser.add_argument('--s3', action='store_true', help='serve indexed tar copies via /minio and /mc on loopback')
+parser.add_argument('--plain', action='store_true', help='use -Fp instead of tar with --s3')
+args = parser.parse_args()
+if args.plain and (not args.s3 or args.codec):
+    parser.error('--plain requires --s3 and no compression')
+codec = args.codec
 suffix = suffixes[codec] if codec else ''
 if codec in ('lz4', 'zstd'):
     lib = ctypes.CDLL(f'lib{codec}.so.1')
@@ -391,8 +578,13 @@ require(os.geteuid() and fusermount and os.access('/dev/fuse', os.R_OK | os.W_OK
         'requires a non-root user with FUSE access')
 require(pbkfs.is_absolute() and pbkfs.is_file() and os.access(pbkfs, os.X_OK), pbkfs)
 require(not children() and ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0, 'need child subreaper')
+if args.s3:
+    for tool in ('/minio', '/mc'):
+        require(Path(tool).is_file() and os.access(tool, os.X_OK), f'--s3 requires {tool}')
 for key in list(os.environ):
-    if key.startswith(('PG', 'PBKFS_')):
+    if args.s3 and (key.startswith(('AWS_', 'MC_', 'MINIO_')) or key.lower().endswith('_proxy')):
+        del os.environ[key]
+    elif key.startswith(('PG', 'PBKFS_')):
         del os.environ[key]
 os.umask(0o077)
 root = Path(tempfile.mkdtemp(prefix='pbkfs-pg-', dir='/tmp'))
@@ -405,12 +597,16 @@ try:
     os.chdir(root)
     os.environ.update(LC_ALL='C', HOME=str(root), TMPDIR=str(root), PGHOST=str(root),
                       PGPORT='55487', PGUSER='postgres', PGDATABASE='postgres')
+    if args.s3:
+        s3_env = dict(os.environ, AWS_REGION='us-east-1', AWS_ENDPOINT_URL_S3=f'http://{S3_ADDR}',
+                      AWS_ACCESS_KEY_ID=secrets.token_hex(10), AWS_SECRET_ACCESS_KEY=secrets.token_hex(20),
+                      AWS_EC2_METADATA_DISABLED='true')
     main()
     require(not children() and not mounts(), 'leaked worker or mount')
 except BaseException:
-    for path in (log, diff / 'data/.pbkfs/pbkfs.log'):
+    for path in (log, diff / 'data/.pbkfs/pbkfs.log', root / 'minio.log'):
         if path.is_file():
-            print(path.read_text()[-4000:], file=sys.stderr)
+            print(redact(path.read_text())[-4000:], file=sys.stderr)
     raise
 finally:
     for sig in signals:

@@ -4,6 +4,9 @@
 
 use crate::fs::crc32c;
 mod archive;
+pub use crate::storage::validate_s3_root;
+#[cfg(feature = "s3")]
+pub use archive::write_index;
 mod codecs;
 mod compressed;
 mod tar;
@@ -54,6 +57,15 @@ impl Chain {
     }
 
     pub fn load_with_external(roots: &[PathBuf], allowed: &[PathBuf]) -> Result<Self> {
+        let remote = roots.iter().any(|path| is_remote(path));
+        if remote {
+            ensure!(allowed.is_empty(), "S3 does not accept --pg-external");
+            for path in roots {
+                validate_s3_root(path)?;
+            }
+        }
+        #[cfg(feature = "s3")]
+        let mut clients = crate::storage::s3::Clients::default();
         let mut targets = HashSet::new();
         for path in allowed {
             ensure!(
@@ -85,9 +97,16 @@ impl Chain {
                 "duplicate backup root {}",
                 root.display()
             );
-            let (inventory, layer, links, archive) =
-                Inventory::load(&root, previous, i + 1 == roots.len(), &targets, &cache)
-                    .with_context(|| format!("invalid pg_basebackup layer {}", root.display()))?;
+            let (inventory, layer, links, archive) = Inventory::load(
+                &root,
+                previous,
+                i + 1 == roots.len(),
+                &targets,
+                &cache,
+                #[cfg(feature = "s3")]
+                &mut clients,
+            )
+            .with_context(|| format!("invalid pg_basebackup layer {}", root.display()))?;
             previous = Some((layer.cluster, layer.wal));
             chain.roots.push(root);
             chain.external.extend(links.external().cloned());
@@ -140,7 +159,15 @@ impl Chain {
     }
 }
 
+pub(crate) fn is_remote(path: &Path) -> bool {
+    path.as_os_str().as_encoded_bytes().starts_with(b"s3:")
+}
+
 fn canonical_root(path: &Path) -> Result<PathBuf> {
+    if is_remote(path) {
+        validate_s3_root(path)?;
+        return Ok(path.to_owned());
+    }
     ensure!(!path.as_os_str().is_empty(), "empty backup path");
     let mut prefix = PathBuf::new();
     for part in path.components() {
@@ -239,11 +266,21 @@ impl Inventory {
         last: bool,
         allowed: &HashSet<PathBuf>,
         cache: &compressed::Cache,
+        #[cfg(feature = "s3")] clients: &mut crate::storage::s3::Clients,
     ) -> Result<(Self, Layer, Links, Option<Archive>)> {
         let mut files = HashMap::new();
         let mut dirs = HashSet::new();
         let mut links = Links::default();
-        let archive = if Archive::present(root)? {
+        let archive = if is_remote(root) {
+            #[cfg(not(feature = "s3"))]
+            anyhow::bail!("S3 support requires a PBKFS build with --features s3");
+            #[cfg(feature = "s3")]
+            {
+                Some(Archive::remote(
+                    root, &mut files, &mut dirs, &mut links, cache, clients,
+                )?)
+            }
+        } else if Archive::present(root)? {
             Some(Archive::scan(
                 root, &mut files, &mut dirs, &mut links, cache,
             )?)
@@ -252,7 +289,7 @@ impl Inventory {
             None
         };
         let open = |rel: &Path| match &archive {
-            Some(archive) if rel != Path::new(MANIFEST) => archive.open(rel),
+            Some(archive) if is_remote(root) || rel != Path::new(MANIFEST) => archive.open(rel),
             _ => open_input(&links.input(root, rel)).map(Input::Plain),
         };
         for name in ["base", "global", "pg_tblspc", "pg_wal"] {

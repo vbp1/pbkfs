@@ -15,6 +15,8 @@ pub mod unmount;
 #[derive(Debug, Clone)]
 pub enum Command {
     Mount(mount::MountArgs),
+    #[cfg(feature = "s3")]
+    PgIndex(std::path::PathBuf),
     Unmount(unmount::UnmountArgs),
     Cleanup(cleanup::CleanupArgs),
     Stat(stat::StatArgs),
@@ -37,6 +39,10 @@ impl Default for CliArgs {
 pub fn dispatch(args: CliArgs) -> Result<()> {
     match args.command {
         Command::Mount(m) => mount::execute(m),
+        #[cfg(feature = "s3")]
+        Command::PgIndex(root) => {
+            crate::backup::pg_basebackup::write_index(&root, std::io::stdout().lock())
+        }
         Command::Unmount(u) => unmount::execute(u),
         Command::Cleanup(c) => cleanup::execute(c),
         Command::Stat(s) => stat::execute(s),
@@ -56,6 +62,9 @@ enum Subcommands {
     /// Mount a pg_probackup or pg_basebackup (plain or tar) chain with copy-on-write diff storage.
     /// Runs in background by default; use `--console` to stay in the foreground.
     Mount(mount::MountArgs),
+    #[cfg(feature = "s3")]
+    /// Write the S3 index for one verified local pg_basebackup layer to stdout.
+    PgIndex { root: std::path::PathBuf },
     /// Unmount a previously mounted pbkfs target.
     Unmount(unmount::UnmountArgs),
     /// Cleanup a diff directory for reuse.
@@ -73,6 +82,8 @@ where
     let argv: Vec<String> = args.into_iter().map(Into::into).collect();
     let cli = Cli::parse_from(argv);
     let command = match cli.command {
+        #[cfg(feature = "s3")]
+        Some(Subcommands::PgIndex { root }) => Command::PgIndex(root),
         Some(Subcommands::Mount(args)) => Command::Mount(args),
         Some(Subcommands::Unmount(args)) => Command::Unmount(args),
         Some(Subcommands::Cleanup(args)) => Command::Cleanup(args),

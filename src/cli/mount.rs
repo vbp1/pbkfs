@@ -85,8 +85,9 @@ pub struct MountArgs {
     #[arg(short = 'B', long = "pbk-store")]
     pub pbk_store: Option<PathBuf>,
 
-    /// PostgreSQL 17–19 plain or tar directory. Repeat in order: FULL, then each incremental.
-    /// Reuse a bound native diff by omitting all source options.
+    /// PostgreSQL 17–19 plain or tar directory, or s3://bucket/prefix (requires the s3 feature). Repeat in order:
+    /// FULL, then each incremental. Do not mix local and S3 layers. Omit all source
+    /// options to reuse a bound native diff. S3 does not support --pg-external, --perf-unsafe or --force.
     #[arg(long = "pg-basebackup", value_name = "PATH")]
     pub pg_basebackup: Vec<PathBuf>,
 
@@ -258,10 +259,25 @@ fn resolve_under_mount(
 }
 
 pub fn execute(args: MountArgs) -> Result<()> {
-    let prepared = prepare(args)?;
-    match prepared.args.mode() {
-        MountMode::Console => run_mount_worker(prepared, None),
-        MountMode::Background => run_launcher(prepared),
+    let (diff, previous) = load_binding(&args)?;
+    let wait = args.wait_mode();
+    let background = args.mode() == MountMode::Background;
+    // Never fork after starting Tokio. Determine the source from the very
+    // same binding snapshot that the worker will validate under the diff lock.
+    let remote = args
+        .pg_basebackup
+        .iter()
+        .any(|root| crate::backup::pg_basebackup::is_remote(root))
+        || matches!(&previous, Some(Binding::PgBasebackup(b)) if b.source.roots.iter().any(|p| crate::backup::pg_basebackup::is_remote(p)));
+    let preflight = move || prepare(args, diff, previous);
+    if !background {
+        return run_mount_worker(preflight()?, None);
+    }
+    if remote {
+        run_launcher(wait, None, preflight)
+    } else {
+        let ready = preflight()?;
+        run_launcher(wait, Some(Duration::from_secs(10)), move || Ok(ready))
     }
 }
 
@@ -278,7 +294,7 @@ fn is_mounted(path: &Path) -> bool {
 }
 
 /// Both CLI modes and in-process mounts use the same read-only preflight.
-/// The launcher hands the validated native source to its child via fork.
+/// Network-backed sources perform this preflight inside the final worker.
 struct Prepared {
     args: MountArgs,
     previous: Option<Binding>,
@@ -295,14 +311,18 @@ enum Selection {
     PgBasebackup(NativeBinding, Box<Source>),
 }
 
-fn prepare(mut args: MountArgs) -> Result<Prepared> {
-    let limits = fuse::BackgroundLimits::from_env()?;
+fn load_binding(args: &MountArgs) -> Result<(PathBuf, Option<Binding>)> {
     let diff = paths::destination(
         args.diff_dir
             .as_deref()
             .ok_or_else(|| Error::Cli("diff_dir is required".into()))?,
     )?;
     let previous = Binding::load(&diff)?;
+    Ok((diff, previous))
+}
+
+fn prepare(mut args: MountArgs, diff: PathBuf, previous: Option<Binding>) -> Result<Prepared> {
+    let limits = fuse::BackgroundLimits::from_env()?;
     let target = args
         .mnt_path
         .as_deref()
@@ -340,6 +360,14 @@ fn prepare(mut args: MountArgs) -> Result<Prepared> {
             Some(b) if args.pg_external.is_empty() => &b.source.external,
             _ => &args.pg_external,
         };
+        NativeBinding::validate_mount_args(existing, roots, allowed, args.force)?;
+        ensure!(
+            !args.perf_unsafe
+                || !roots
+                    .iter()
+                    .any(|p| crate::backup::pg_basebackup::is_remote(p)),
+            "--perf-unsafe is not supported for pg_basebackup_s3"
+        );
         let source = Source::new(Chain::load_with_external(roots, allowed)?)?;
         let chain = source.chain();
         let binding = if let Some(b) = existing {
@@ -459,7 +487,8 @@ fn probackup_layers(
 /// Perform mount orchestration used by both the CLI and tests.
 #[instrument(skip(args), fields(mnt = ?args.mnt_path, diff = ?args.diff_dir))]
 pub fn mount(args: MountArgs) -> Result<MountContext> {
-    start(prepare(args)?, false, None)
+    let (diff, previous) = load_binding(&args)?;
+    start(prepare(args, diff, previous)?, false, None)
 }
 
 fn start(
@@ -617,9 +646,11 @@ fn notify_started(hs: HandshakeWriter) -> Result<()> {
     Ok(())
 }
 
-fn run_launcher(prepared: Prepared) -> Result<()> {
-    let wait = prepared.args.wait_mode();
-
+fn run_launcher(
+    wait: WaitMode,
+    start_timeout: Option<Duration>,
+    preflight: impl FnOnce() -> Result<Prepared>,
+) -> Result<()> {
     let pipe = crate::cli::daemon::Pipe::new()
         .map_err(|e| Error::Cli(format!("failed to create handshake pipe: {e}")))?;
 
@@ -643,7 +674,7 @@ fn run_launcher(prepared: Prepared) -> Result<()> {
             unsafe { libc::_exit(1) };
         }
 
-        if let Err(err) = run_mount_worker(prepared, Some(hs)) {
+        if let Err(err) = preflight().and_then(|prepared| run_mount_worker(prepared, Some(hs))) {
             // Best-effort: if run_mount_worker failed before sending a status,
             // attempt to notify launcher.
             let _ = hs.mount_error(&format!("{err:#}"));
@@ -664,9 +695,8 @@ fn run_launcher(prepared: Prepared) -> Result<()> {
 
     let mut reader = unsafe { std::fs::File::from_raw_fd(pipe.read_fd) };
 
-    // Phase 1: wait for "started" (bounded).
-    let (code1, msg1) = match read_handshake(&mut reader, Some(Duration::from_secs(10)), &cancelled)
-    {
+    // Remote preflight can take multiple independently timed requests before STARTED.
+    let (code1, msg1) = match read_handshake(&mut reader, start_timeout, &cancelled) {
         Ok(v) => v,
         Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {
             eprintln!("pbkfs: cancelled waiting for worker start; worker may still be running");

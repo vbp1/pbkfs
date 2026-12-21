@@ -14,13 +14,14 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use super::paths::ProtectedTrees;
-use crate::{fs::overlay, Error, Result};
+use crate::{backup::pg_basebackup::validate_s3_root, fs::overlay, Error, Result};
 
 pub const BINDING_FILE: &str = ".pbkfs-binding.json";
 pub const LOCK_FILE: &str = ".pbkfs-lock";
 const PROBACKUP_VERSION: u32 = 2;
 const BASEBACKUP_VERSION: u32 = 3;
 const BASEBACKUP_EXTERNAL_VERSION: u32 = 4;
+const BASEBACKUP_S3_VERSION: u32 = 5;
 
 fn legacy_diff_format() -> u32 {
     1
@@ -72,16 +73,40 @@ pub struct NativeBinding {
 enum NativeType {
     #[serde(rename = "pg_basebackup")]
     PgBasebackup,
+    #[serde(rename = "pg_basebackup_s3")]
+    PgBasebackupS3,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+impl NativeType {
+    fn for_roots(roots: &[PathBuf]) -> Self {
+        // As in Chain, reserve the scheme even for malformed URIs.
+        if roots
+            .iter()
+            .any(|p| p.as_os_str().as_bytes().starts_with(b"s3:"))
+        {
+            Self::PgBasebackupS3
+        } else {
+            Self::PgBasebackup
+        }
+    }
+
+    fn validate_force(&self, force: bool) -> Result<()> {
+        ensure!(
+            !force || *self != Self::PgBasebackupS3,
+            "--force is not supported for pg_basebackup_s3"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct NativeSource {
     #[serde(rename = "type")]
     kind: NativeType,
     pub roots: Vec<PathBuf>,
     pub identity: Vec<String>,
-    /// All external targets across the chain. Only v3 omits this field.
+    /// All external targets across the chain. Only v4 permits this field.
     #[serde(
         default,
         skip_serializing_if = "Vec::is_empty",
@@ -90,7 +115,7 @@ pub struct NativeSource {
     pub external: Vec<PathBuf>,
 }
 
-// Missing means v3; an explicitly empty list is invalid in either version.
+// An explicitly empty list is invalid in every version.
 fn nonempty_external<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Vec<PathBuf>, D::Error> {
@@ -103,17 +128,64 @@ fn nonempty_external<'de, D: serde::Deserializer<'de>>(
     Ok(paths)
 }
 
+// Path equality normalizes separators and dot components, including the // in s3://.
+fn same_spelling(a: &[PathBuf], b: &[PathBuf]) -> bool {
+    a.iter()
+        .map(|p| p.as_os_str())
+        .eq(b.iter().map(|p| p.as_os_str()))
+}
+
+fn validate_s3_roots(roots: &[PathBuf], external: &[PathBuf]) -> Result<()> {
+    ensure!(
+        external.is_empty(),
+        "pg_basebackup_s3 does not support --pg-external or source.external"
+    );
+    let mut seen = std::collections::HashSet::new();
+    for root in roots {
+        validate_s3_root(root)?;
+        ensure!(
+            seen.insert(root.as_os_str()),
+            "duplicate pg_basebackup_s3 root: {}",
+            root.display()
+        );
+    }
+    Ok(())
+}
+
+impl PartialEq for NativeSource {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && self.matches_roots(&other.roots)
+            && self.identity == other.identity
+            && self.external == other.external
+    }
+}
+
 impl NativeSource {
+    fn matches_roots(&self, roots: &[PathBuf]) -> bool {
+        match self.kind {
+            NativeType::PgBasebackup => self.roots == roots,
+            NativeType::PgBasebackupS3 => same_spelling(&self.roots, roots),
+        }
+    }
+
     fn format_version(&self) -> u32 {
-        if self.external.is_empty() {
+        if self.kind == NativeType::PgBasebackupS3 {
+            BASEBACKUP_S3_VERSION
+        } else if self.external.is_empty() {
             BASEBACKUP_VERSION
         } else {
             BASEBACKUP_EXTERNAL_VERSION
         }
     }
 
+    /// Only local inputs participate in physical overlap checks during mount and cleanup.
     pub(crate) fn inputs(&self) -> impl Iterator<Item = &PathBuf> {
-        self.roots.iter().chain(&self.external)
+        let roots: &[PathBuf] = match self.kind {
+            NativeType::PgBasebackup => &self.roots,
+            NativeType::PgBasebackupS3 => &[],
+        };
+        roots.iter().chain(&self.external)
     }
 
     fn validate(&self) -> Result<()> {
@@ -121,6 +193,21 @@ impl NativeSource {
             !self.roots.is_empty() && self.roots.len() == self.identity.len(),
             "pg_basebackup binding requires a nonempty chain and one identity per root"
         );
+        match self.kind {
+            NativeType::PgBasebackup => self.validate_local_roots()?,
+            NativeType::PgBasebackupS3 => validate_s3_roots(&self.roots, &self.external)?,
+        }
+        for (root, hash) in self.roots.iter().zip(&self.identity) {
+            ensure!(
+                hash.len() == 64 && hash.bytes().all(|c| c.is_ascii_hexdigit()),
+                "invalid pg_basebackup SHA256 identity for {}",
+                root.display()
+            );
+        }
+        Ok(())
+    }
+
+    fn validate_local_roots(&self) -> Result<()> {
         ensure!(
             self.external.windows(2).all(|pair| pair[0] < pair[1]),
             "pg_basebackup source.external must be sorted and unique"
@@ -141,13 +228,6 @@ impl NativeSource {
                     .take(i)
                     .any(|p| p.starts_with(root) || root.starts_with(p)),
                 "overlapping pg_basebackup roots at {}",
-                root.display()
-            );
-        }
-        for (root, hash) in self.roots.iter().zip(&self.identity) {
-            ensure!(
-                hash.len() == 64 && hash.bytes().all(|c| c.is_ascii_hexdigit()),
-                "invalid pg_basebackup SHA256 identity for {}",
                 root.display()
             );
         }
@@ -175,7 +255,7 @@ impl NativeBinding {
         host: &str,
     ) -> Result<Self> {
         let source = NativeSource {
-            kind: NativeType::PgBasebackup,
+            kind: NativeType::for_roots(roots),
             roots: roots.to_vec(),
             identity: identity.to_vec(),
             external: external.to_vec(),
@@ -196,9 +276,39 @@ impl NativeBinding {
     fn validate(&self) -> Result<()> {
         ensure!(
             self.header.diff_format_version == self.source.format_version(),
-            "pg_basebackup requires diff format version 3 without source.external or 4 with a nonempty source.external"
+            "pg_basebackup requires diff format version 3 without source.external or 4 with a nonempty source.external; pg_basebackup_s3 requires version 5"
         );
         self.source.validate()
+    }
+
+    /// Reject a different source before opening any layer. Local paths are
+    /// compared after canonicalization by Chain; S3 URIs must already be exact.
+    pub(crate) fn validate_mount_args(
+        previous: Option<&Self>,
+        roots: &[PathBuf],
+        external: &[PathBuf],
+        force: bool,
+    ) -> Result<()> {
+        let kind = NativeType::for_roots(roots);
+        if let Some(b) = previous {
+            ensure!(
+                kind == b.source.kind,
+                "cannot change source type of an existing diff"
+            );
+        }
+        kind.validate_force(force)?;
+        if kind == NativeType::PgBasebackupS3 {
+            validate_s3_roots(roots, external)?;
+            if let Some(b) = previous {
+                b.validate_roots(roots)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_roots(&self, roots: &[PathBuf]) -> Result<()> {
+        ensure!(self.source.matches_roots(roots), "pg_basebackup paths or order differ from binding; use the original chain or a fresh diff");
+        Ok(())
     }
 
     pub fn validate_chain(&self, roots: &[PathBuf], identity: &[String]) -> Result<()> {
@@ -211,10 +321,9 @@ impl NativeBinding {
         identity: &[String],
         external: &[PathBuf],
     ) -> Result<()> {
-        ensure!(self.source.roots == roots, "pg_basebackup paths or order differ from binding; use the original chain or a fresh diff");
-        // Path equality ignores trailing separators, even on a file target.
+        self.validate_roots(roots)?;
         ensure!(
-            self.source.external.iter().map(|p| p.as_os_str()).eq(external.iter().map(|p| p.as_os_str())),
+            same_spelling(&self.source.external, external),
             "pg_basebackup external paths differ from binding; restore the original targets or use a fresh diff"
         );
         ensure!(self.source.identity == identity, "pg_basebackup identity differs from binding; restore the original backups or use a fresh diff");
@@ -280,7 +389,7 @@ impl Binding {
             1..=PROBACKUP_VERSION if !fields.contains_key("source") => {
                 Self::PgProbackup(serde_json::from_slice(&bytes)?)
             }
-            BASEBACKUP_VERSION | BASEBACKUP_EXTERNAL_VERSION if !["instance_name", "backup_id", "pbk_store_path", "no_wal_used"]
+            BASEBACKUP_VERSION | BASEBACKUP_EXTERNAL_VERSION | BASEBACKUP_S3_VERSION if !["instance_name", "backup_id", "pbk_store_path", "no_wal_used"]
                 .iter().any(|key| fields.contains_key(*key)) => {
                 let native: NativeBinding = serde_json::from_slice(&bytes)
                     .with_context(|| format!("invalid pg_basebackup binding {}", path.display()))?;
@@ -288,7 +397,7 @@ impl Binding {
                 Self::PgBasebackup(native)
             }
             v => return Err(Error::Cli(format!(
-                "unsupported diff format version {v} in {} for this source (pg_probackup: 1/2, pg_basebackup: 3/4); use a compatible PBKFS binary",
+                "unsupported diff format version {v} in {} for this source (pg_probackup: 1/2, pg_basebackup: 3/4, pg_basebackup_s3: 5); use a compatible PBKFS binary",
                 dir.display()
             )).into()),
         };
@@ -317,11 +426,17 @@ impl Binding {
                         "cannot clear --no-wal history"
                     );
                 }
-                (Self::PgBasebackup(a), Self::PgBasebackup(b)) => a.validate_chain_with_external(
-                    &b.source.roots,
-                    &b.source.identity,
-                    &b.source.external,
-                )?,
+                (Self::PgBasebackup(a), Self::PgBasebackup(b)) => {
+                    ensure!(
+                        a.source.kind == b.source.kind,
+                        "cannot change source type of an existing diff"
+                    );
+                    a.validate_chain_with_external(
+                        &b.source.roots,
+                        &b.source.identity,
+                        &b.source.external,
+                    )?;
+                }
                 _ => anyhow::bail!("cannot change source type of an existing diff"),
             }
         }
@@ -514,6 +629,9 @@ pub fn cleanup_diff_dir(diff_dir: &DiffDir, force: bool) -> Result<()> {
 
     let lock_exists = diff_dir.lock_path().try_exists()?;
     let binding = Binding::load(&diff_dir.path)?;
+    if let Some(Binding::PgBasebackup(b)) = &binding {
+        b.source.kind.validate_force(force)?;
+    }
     let active_pid = binding.as_ref().and_then(|b| {
         if b.is_owner_alive() {
             Some(b.owner_pid)

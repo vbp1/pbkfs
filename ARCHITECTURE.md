@@ -39,7 +39,7 @@ pbkfs is a Rust FUSE filesystem that exposes a `pg_probackup` or PostgreSQL 17â€
 
 ## Data directories and on-disk metadata
 pbkfs operates with three sets of paths:
-- Source (read-only): a `pg_probackup` store or ordered local `pg_basebackup` directories.
+- Source (read-only): a `pg_probackup` store or ordered local `pg_basebackup` directories or S3 prefixes.
 - `pbk_target` (mountpoint): empty directory where the FUSE filesystem is mounted.
 - `pbk_diff` (read-write): writable directory that stores all changes and pbkfs metadata.
 
@@ -62,7 +62,9 @@ control compatibility. Each delta file has its own version in its header.
 | Object | Accepted versions | When the version changes |
 | --- | --- | --- |
 | pg_probackup binding | 1 (also if absent), 2 | Mount writes 2 before FUSE starts. |
-| pg_basebackup binding | 3, 4 | Write 4 for external targets, otherwise 3. Reuse keeps the version. |
+| Local pg_basebackup binding | 3, 4 | Write 4 for external targets, otherwise 3. Reuse keeps the version. |
+| S3 pg_basebackup binding | 5 | Write 5 on first mount only; no transition to or from local storage. |
+| S3 layer index | 1 | Generate locally. Publish last at a new immutable prefix. |
 | `.patch` | 2, 3 | The first `PATCH_LZ4` write upgrades that file to 3. |
 | `.full` | 1 | No change when a patch file upgrades. |
 
@@ -76,6 +78,25 @@ and `identity` holds one SHA256 hex string per root in the same order. Check
 both arrays on every remount. The required legacy fields are absent so that
 pg_probackup-only readers cannot mistake v3 for a legacy binding. There is no
 upgrade or downgrade between source types.
+
+**S3.** Binding v5 stores `source.type = pg_basebackup_s3`, byte-exact
+ordered URIs and per-layer fingerprints. The latter cover the endpoint,
+index ETag and bytes, indexed keys and ETags, and native chain metadata.
+The index includes physical lengths, SHA-256 per 1 MiB chunk, logical paths,
+member offsets, sizes, permissions, modification times and compressed-stream
+metadata prefixes. It is trusted input, not a signature. The checksum covers
+the deterministic JSON serialization of the layer. Never accept unsupported
+versions or publish a binding before validating the chain. Interrupted index
+uploads require a new prefix; old readers reject v5. Binding publication uses
+the same atomic protocol as v3/v4. Cleanup never uses URIs as local paths.
+
+`src/storage` exposes positional reads and strict exact reads independently
+of FUSE. The optional S3 client creates a Tokio runtime **after** fork, pools
+HTTP/1 connections per bucket, limits concurrent GETs to eight and disables
+retries. Require a quoted LIST ETag, If-Match, 206, matching ETag, range,
+object size and body length. Each layer retains one checked physical chunk
+independently of the shared decoded cache. Format adapters own metadata,
+logical file reconstruction and checksum policy, not the transport.
 
 **Native tar inputs.** A layer containing `base.tar` (optionally suffixed by `.gz`, `.lz4` or `.zst`) is a PostgreSQL tar
 set. The reader indexes header offsets, checksums and lengths, validates
@@ -148,7 +169,7 @@ does not prove they can read every file. See the
 1. CLI validates arguments and prepares `pbk_target` (must be empty) and `pbk_diff` (must be writable).
 2. Binding logic:
    - For pg_probackup, check the store and any supplied instance and backup ID. A fresh diff requires both.
-   - For native backups, validate the ordered chain before any worker writes. A remount can reuse the paths from binding v3 or v4.
+   - For native backups, validate the ordered chain before any worker writes. A remount can reuse the paths or URIs from binding v3, v4 or v5.
 3. Resolve the pg_probackup chain if applicable. Publish the binding under the directory lock.
 4. Overlay layers are constructed from the chain and mounted via FUSE.
 5. The process stays in the foreground until unmounted or interrupted.

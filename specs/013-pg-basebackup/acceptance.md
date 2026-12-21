@@ -62,6 +62,23 @@ startup through FUSE outweighed that saving. `FICLONE` returned `EOPNOTSUPP`;
 there is no clone measurement. The legacy 8-thread, 64-block smoke check took
 8 ms both before and after extraction. This is not a throughput guarantee.
 
+## Optional S3 transport
+
+On isolated loopback MinIO RELEASE.2025-09-07T16-13-09Z, run
+`tests/integration/pg_tar_e2e.py` with `--s3` and either `--plain`, no
+additional arguments (tar), `gzip`, `lz4` or `zstd`. Use a release binary
+built with `--features s3`, `/minio`, `/mc`, matching PostgreSQL tools and
+FUSE. The client does not use either test executable.
+
+PostgreSQL 18.6 passed all five variants with both fetched and streamed WAL,
+including byte comparison, existing tablespace, SQL, writes, file modes,
+remount, rejection of a changed URI or index and unchanged S3 contents.
+Before the file-mode fix, 17.11 passed tar and Zstandard and 19.0 passed tar
+and LZ4. A concurrent run hit the process limit on PostgreSQL startup; the
+isolated repeat passed. The HTTP tests check connection reuse and reject
+malformed responses. This does not qualify AWS, credential rotation, TLS
+deployment or performance relative to the Enterprise research prototype.
+
 ## Limits
 
 The final external filesystem review confirmed the fix for a failed length

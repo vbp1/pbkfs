@@ -1,13 +1,12 @@
 //! One bounded decompressed page cache and one forward decoder per chain.
 //! Never seek a shared descriptor: File::try_clone would share its cursor.
 use super::{codecs::Codec, tar};
+use crate::storage::Storage;
 use anyhow::{ensure, Result};
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
-use std::fs::File;
 use std::io::{self, Read};
-use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
 const PAGE: u64 = 256 * 1024;
@@ -32,7 +31,7 @@ struct State {
 pub(super) struct Cache(Arc<Mutex<State>>);
 
 pub(super) struct Stream {
-    file: Arc<File>,
+    file: Arc<dyn Storage>,
     codec: Codec,
     cache: Cache,
     id: usize,
@@ -47,7 +46,7 @@ impl std::fmt::Debug for Stream {
     }
 }
 
-struct Reader(Arc<File>, u64);
+struct Reader(Arc<dyn Storage>, u64);
 impl Read for Reader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.0.read_at(buf, self.1)?;
@@ -57,7 +56,7 @@ impl Read for Reader {
 }
 
 impl Stream {
-    pub fn new(file: Arc<File>, codec: Codec, cache: &Cache) -> Self {
+    pub fn new(file: Arc<dyn Storage>, codec: Codec, cache: &Cache) -> Self {
         let mut state = cache.0.lock();
         state.streams += 1;
         Self {

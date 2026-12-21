@@ -5,9 +5,15 @@ use super::{
     codecs::Codec,
     compressed::{Cache, Stream},
 };
+use crate::storage::Storage;
 use fuser::FileType;
-use std::os::unix::fs::FileExt;
 use std::sync::Arc;
+
+#[cfg(feature = "s3")]
+#[path = "s3.rs"]
+mod s3;
+#[cfg(feature = "s3")]
+pub use s3::write_index;
 
 const MAP: &str = "tablespace_map";
 
@@ -20,7 +26,7 @@ pub(crate) struct ArchiveAttr {
 
 #[derive(Debug)]
 enum Backing {
-    Direct(Arc<File>),
+    Direct(Arc<dyn Storage>),
     Compressed(Stream),
 }
 
@@ -41,6 +47,9 @@ fn format(name: &str) -> Result<(&str, Option<Codec>)> {
 #[derive(Debug)]
 pub(super) struct Member {
     archive: Arc<Backing>,
+    #[cfg(feature = "s3")]
+    key: Arc<str>,
+    prefix: Vec<u8>,
     offset: u64,
     size: u64,
 }
@@ -64,6 +73,14 @@ impl Input<'_> {
             Self::Member(member) => {
                 if offset > member.size || data.len() as u64 > member.size - offset {
                     return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                if offset <= member.prefix.len() as u64
+                    && data.len() <= member.prefix.len() - offset as usize
+                {
+                    data.copy_from_slice(
+                        &member.prefix[offset as usize..offset as usize + data.len()],
+                    );
+                    return Ok(());
                 }
                 match &*member.archive {
                     Backing::Direct(file) => file.read_exact_at(data, member.offset + offset),
@@ -192,7 +209,7 @@ impl Archive {
             );
             let path = root.join(&name);
             let archive_file = Arc::new(regular(&path)?);
-            let len = archive_file.metadata()?.len();
+            let len = archive_file.size()?;
             let prefix = match stem {
                 "base" => PathBuf::new(),
                 "pg_wal" => {
@@ -232,6 +249,8 @@ impl Archive {
                 Some(codec) => Backing::Compressed(Stream::new(archive_file, codec, cache)),
                 None => Backing::Direct(archive_file),
             });
+            #[cfg(feature = "s3")]
+            let key: Arc<str> = name.as_str().into();
             let members = match &*archive_file {
                 Backing::Compressed(stream) => stream.scan(&mut archive.digest),
                 Backing::Direct(archive_file) => tar::scan(
@@ -270,6 +289,9 @@ impl Archive {
                         projected.clone(),
                         Member {
                             archive: archive_file.clone(),
+                            #[cfg(feature = "s3")]
+                            key: key.clone(),
+                            prefix: Vec::new(),
                             offset: m.offset,
                             size: m.size,
                         },

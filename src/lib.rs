@@ -8,6 +8,7 @@ pub mod binding;
 pub mod cli;
 pub mod fs;
 pub mod logging;
+mod storage;
 
 pub type Result<T> = anyhow::Result<T>;
 

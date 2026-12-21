@@ -56,7 +56,7 @@ cap the effective values. PBKFS does not change the kernel's readahead window.
 
 ### PostgreSQL 17–19 native backups
 
-Use local, immutable, trusted `pg_basebackup` directories on Linux x86-64:
+Use local or [S3](#s3-for-pg_basebackup), immutable, trusted `pg_basebackup` directories on Linux x86-64:
 a FULL, then its direct incremental descendants in order. Use the same
 cluster, checksum setting, 8 KiB pages, 1 GiB relation segments and
 16 MiB WAL segments. Keep the manifest in each directory and all required WAL
@@ -237,6 +237,44 @@ Renaming a relation to an ordinary file name or an ordinary file to a relation
 name fails with `EINVAL`. This prevents overwriting unrelated files or reusing
 stale deltas. Renames within the same storage kind are unaffected.
 
+### S3 for pg_basebackup
+
+Build with `cargo build --release --locked --features s3`. The optional Rust
+client reads objects directly, without a separate mount, CLI or local replica.
+It requires `AWS_REGION`, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` in
+the worker environment. Set `AWS_SESSION_TOKEN` for temporary credentials;
+they must remain valid throughout the mount. Requests use path-style URLs
+at `https://s3.<region>.amazonaws.com` or `AWS_ENDPOINT_URL_S3` (HTTPS origin
+without a path; HTTP only on 127.0.0.1 for tests). Allow ListBucket for each
+prefix and GetObject for its objects. Only use a trusted, immutable bucket.
+
+1. Verify **each local layer** independently as described above. Generate the
+   index outside the layer, e.g. `pbkfs pg-index /backups/FULL > /tmp/FULL.json`.
+   Indexing reads all physical data and does not replace verification.
+2. Upload the layer contents under a fresh prefix, preserving relative keys.
+   For plain backups upload the files behind `pg_tblspc/<oid>` and `pg_wal`
+   under those keys, not symlinks. Do not use custom links. For tar, upload
+   all original archives and the manifest. Publish the JSON last, at the
+   same level as `backup_manifest`, named `pbkfs-index.json`. Repeat for I1.
+3. Mount the complete ordered chain. Use ASCII letters, digits, `-._~` and
+   single separators in prefixes; omit the trailing slash.
+
+```bash
+pbkfs mount --wait --pg-basebackup s3://my-backups/FULL \
+  --pg-basebackup s3://my-backups/I1 -D /mnt/pgdata -d /data/pbk_diff
+# After unmounting, reuse with the same endpoint and credentials available:
+pbkfs mount --wait -D /mnt/pgdata -d /data/pbk_diff
+```
+
+No mixed local/remote chains, `--pg-external`, `--force` or `--perf-unsafe`.
+The index is mandatory for every S3 layer, at most 128 MiB each. Mount lists
+objects, reads indexes and checks recovery metadata. Range reads validate
+ETags and SHA-256 in 1 MiB chunks. A miss on a compressed stream may require
+reading from its beginning, potentially the entire object. Use uncompressed
+archives for random access. Keep each prefix immutable for the life of the
+diff; an expired credential, changed object or network error can interrupt
+PostgreSQL. Do not replace an index to rebind an existing diff.
+
 ## Diff format compatibility
 
 Before upgrading, stop PostgreSQL, unmount PBKFS and keep a copy of the entire
@@ -250,14 +288,16 @@ binary and the same backup chain. It will not include later writes.
   Version 4 is required for a chain with external targets. It additionally
   records their canonical paths and checks them on reuse and cleanup. You
   can omit all source flags on remount. There is no conversion between v3
-  and v4. Use a fresh diff when changing the layout. `pbkfs_version` identifies
+  and v4. Version 5 is only for `pg_basebackup_s3`: it records ordered URIs
+  and layer identities, not credentials. Older readers cannot mount or clean
+  up v5. There is no upgrade or downgrade to a local format. Use a fresh diff when changing the layout. `pbkfs_version` identifies
   the binary, not the storage format.
 - **Recovery:** PBKFS syncs a temporary binding, replaces the binding atomically
   and syncs its directory before mounting. After interruption only the published
   binding counts. Never promote a leftover temporary file. `--force` cannot
   override an incompatible format or a source mismatch.
 - **Interrupted native relation rename:** A `.pbkfs-rename-*` directory in
-  the root of a v3 or v4 diff blocks remount, including with `--force`. Keep the
+  the root of a v3, v4 or v5 diff blocks remount, including with `--force`. Keep the
   entire diff for investigation. Restore a known consistent copy of the diff
   or start with a fresh one; a fresh diff will not contain your local writes.
   Do not remove the directory to force reuse.
