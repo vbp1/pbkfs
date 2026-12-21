@@ -1,6 +1,6 @@
 //! Adapt immutable PostgreSQL files to the existing diff and delta storage.
 use super::*;
-use crate::backup::pg_basebackup::Source;
+use crate::backup::{logical::Logical, pg_basebackup::Source};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
 const COPY_CHUNK: u64 = 1024 * 1024;
@@ -77,7 +77,7 @@ impl Overlay {
             diff.to_path_buf(),
             vec![],
             DEFAULT_BLCKSZ,
-            Some(source),
+            Some(Box::new(source)),
         )
     }
 
@@ -131,10 +131,18 @@ impl Overlay {
         Ok(Some(page))
     }
 
-    pub(in crate::fs) fn native(&self) -> Option<&Source> {
-        self.inner.native.as_ref()
+    pub(in crate::fs) fn native(&self) -> Option<&dyn Logical> {
+        self.inner.native.as_deref()
     }
 
+    pub(crate) fn storage_stats(&self) -> Option<serde_json::Value> {
+        self.native()?.storage_stats()
+    }
+    pub(crate) fn reset_storage_stats(&self) {
+        if let Some(s) = self.native() {
+            s.reset_storage_stats();
+        }
+    }
     pub(in crate::fs) fn archive_mtime(seconds: u64) -> io::Result<std::time::SystemTime> {
         std::time::SystemTime::UNIX_EPOCH
             .checked_add(Duration::from_secs(seconds))
@@ -143,7 +151,7 @@ impl Overlay {
 
     // Only ordinary files are copied up. Publish the complete file at once;
     // never let a failed source read leave a short file shadowing the backup.
-    pub(super) fn copy_native(&self, source: &Source, rel: &Path, dst: &Path) -> Result<()> {
+    pub(super) fn copy_native(&self, source: &dyn Logical, rel: &Path, dst: &Path) -> Result<()> {
         use fuser::FileType;
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;

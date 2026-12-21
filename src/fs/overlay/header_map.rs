@@ -1,5 +1,6 @@
 //! pg_probackup BackupPageHeader2 arrays on little-endian, 64-bit hosts.
-use std::{fs::File, os::unix::fs::FileExt, path::Path};
+use crate::storage::Storage;
+use std::{fs::File, path::Path};
 
 use anyhow::{ensure, Context};
 use flate2::{Decompress, FlushDecompress, Status};
@@ -50,6 +51,20 @@ impl HeaderMap {
         block_size: usize,
         blocks: Option<u64>,
     ) -> Result<BlockIndex> {
+        let file = File::open(
+            root.parent()
+                .context("missing backup directory")?
+                .join("page_header_map"),
+        )?;
+        self.read_from(&file, src.metadata()?.len(), block_size, blocks)
+    }
+    pub(super) fn read_from(
+        self,
+        file: &dyn Storage,
+        src_len: u64,
+        block_size: usize,
+        blocks: Option<u64>,
+    ) -> Result<BlockIndex> {
         // Bound allocations before trusting counts or decompressing catalog data.
         ensure!(
             (1..=1_048_576).contains(&self.count),
@@ -62,12 +77,7 @@ impl HeaderMap {
             "invalid hdr_size: {}",
             self.size
         );
-        let file = File::open(
-            root.parent()
-                .context("missing backup directory")?
-                .join("page_header_map"),
-        )?;
-        let map_len = file.metadata()?.len();
+        let map_len = file.size()?;
         ensure!(
             self.offset
                 .checked_add(self.size as u64)
@@ -99,7 +109,7 @@ impl HeaderMap {
         };
         let pos = |i| field(i, 12) as usize;
         ensure!(
-            pos(0) == 0 && pos(self.count) as u64 == src.metadata()?.len(),
+            pos(0) == 0 && pos(self.count) as u64 == src_len,
             "wrong stream boundaries"
         );
         let mut dense = true;

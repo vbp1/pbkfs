@@ -12,7 +12,8 @@ pbkfs is a Rust FUSE filesystem that mounts pg_probackup or PostgreSQL 17–19 p
 ## Prerequisites
 - Rust 1.100.1 or later. Development and release builds use the version pinned in `rust-toolchain.toml`.
 - libfuse3 / FUSE userspace tools installed.
-- For a pg_probackup store: pg_probackup ≥ 2.5 with a populated `pbk_store`; PostgreSQL 14–17 for validation.
+- For local pg_probackup: pg_probackup ≥ 2.5 with a populated `pbk_store`;
+  PostgreSQL 14–17 for validation.
 - For native backups: matching PostgreSQL 17–19 tools for verification and recovery. See [native acceptance tests](specs/013-pg-basebackup/acceptance.md).
 
 ## Build & Validate
@@ -65,6 +66,24 @@ executable paths. No external bucket or AWS credentials are needed. Use
 `--release` for faster hashing and compression. See [test settings and
 coverage](specs/013-pg-basebackup/acceptance.md).
 
+### Real pg_probackup Enterprise test
+
+Run this opt-in test as a non-root user on an isolated Linux host with
+FUSE, Postgres Pro Enterprise 16, pg_probackup Enterprise 2.8.5, MinIO and
+`mc`. It creates a private PostgreSQL cluster, MinIO bucket, FULL → PAGE →
+DELTA chain and reference restores. No existing repository or credentials
+are needed. The default profile tests all three targets and deliberately
+kills **only the test mount** after an immediate PostgreSQL stop.
+
+```bash
+PBKFS_E2E_ENTERPRISE=1 cargo test --locked --release --features s3 \
+    --test integration_enterprise_s3_e2e_tests -- --nocapture
+```
+
+See [prerequisites and load profiles](specs/014-enterprise-s3/acceptance.md#automated-suite)
+for disk requirements, tool paths, random payloads and the 16 GiB test.
+CI builds and tests both feature configurations without starting Enterprise.
+
 ## Usage
 
 Run `pbkfs --help` for the command list and `pbkfs mount --help` for
@@ -74,7 +93,9 @@ examples. Select one source for a new diff:
   backup and `--backup-root`, or list the chain from FULL to the final layer.
 - [S3 pg_basebackup](#s3-for-pg_basebackup): use the original backup prefixes
   with a read-only account and the `s3` feature. No extra objects required.
-- [pg_probackup](#pg_probackup-store): specify the store, instance and backup ID.
+- [S3 pg_probackup Enterprise](#s3-for-pg_probackup-enterprise): use the
+  repository URI, instance and backup ID directly. No extra index is needed.
+- [Local pg_probackup](#pg_probackup-store): store, instance and backup ID.
 
 See [how reads and writes are routed](ARCHITECTURE.md#request-routing).
 
@@ -312,6 +333,120 @@ Renaming a relation to an ordinary file name or an ordinary file to a relation
 name fails with `EINVAL`. This prevents overwriting unrelated files or reusing
 stale deltas. Renames within the same storage kind are unaffected.
 
+## S3 for pg_probackup Enterprise
+
+Build with `cargo build --release --locked --features s3`. Configure the
+[same S3 client and environment](#s3-for-pg_basebackup) as for native backups.
+Use a read-only account with ListBucket and GetObject access to the selected
+backup prefixes and any required archived WAL. PBKFS reads the original
+catalog and page maps. Do not run `pg-index` or upload extra objects.
+
+Validate the chain with pg_probackup first. Protect it and its required WAL
+against overwrite, merge, deletion and expiration for the entire lifetime of
+`pbk_diff`. PBKFS does not create remote locks. Conditional reads detect
+changes on a GET, not while reading previously cached data.
+
+```bash
+pbkfs mount --wait -B s3://bucket/repo -I main -i SBOL94 -D /mnt/main -d /data/diff-main
+pbkfs stat -D /mnt/main --format json
+```
+
+Use the repository prefix above `backups/` and `wal/`. For a remount, supply
+just `-D` and `-d` with the same S3 environment. Supply any nondefault cache
+options again. Never use `--force`, `--no-wal` or `--perf-unsafe` here.
+
+**Scope:** pg_probackup Enterprise 2.8.5, Postgres Pro Enterprise 16 on
+little-endian x86-64, 8 KiB pages, 1 GiB relation segments. Use an `OK`
+FULL on the primary, optionally followed by PAGE or DELTA layers on the
+same timeline. The reader accepts LZ4 and uncompressed pages. Use complete
+uncompressed WAL segments, streamed or archived. Only the segments needed
+for the selected backup are exposed. This is not archive replay to the latest
+time or a PITR interface. Replica backups, external directories, user
+tablespaces and CFS are unsupported. See the
+[acceptance record](specs/014-enterprise-s3/acceptance.md) for tested inputs.
+
+| Option | Default | Allowed values |
+| --- | --- | --- |
+| `--s3-cache-memory` | `256MiB` | `1MiB` to `16GiB` |
+| `--s3-cache-disk` | `0` | Up to `1TiB` |
+| `--s3-cache-dir` | unset | Required exactly when disk caching is enabled |
+| `--s3-read-window` | `1MiB` | `256KiB`, `1MiB`, `4MiB` |
+| `--s3-prefetch-depth` | `4` | `1`, `2`, `4`, `8` |
+
+Use whole windows for each budget. Allocate at least twice the prefetch depth
+in RAM windows. The RAM limit covers cached physical
+ranges, not metadata, decoded pages, I/O buffers or total process memory.
+Choose a separate existing directory on a filesystem supporting `O_TMPFILE`.
+The anonymous cache file lasts only for this mount. Cache I/O errors fail
+reads. Check `s3.transport` and `s3.cache` in JSON statistics for request
+attempts, traffic by category, cache hits and useful prefetches.
+
+### MinIO example with local disk cache
+
+Supply the read-only account's `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`
+through the mount worker's environment. Supply `AWS_SESSION_TOKEN` for
+session credentials. Do not put credentials in the URI. Example for a
+MinIO API listening on the same host, with an existing repository under
+`backups/repo/` (bucket `backups`, prefix `repo`):
+
+```bash
+export AWS_REGION=us-east-1
+export AWS_ENDPOINT_URL_S3=http://127.0.0.1:9000
+pbkfs mount --wait -B s3://backups/repo -I main -i SBOL94 \
+    -D /mnt/main -d /data/diff-main \
+    --s3-cache-memory 1GiB --s3-cache-disk 20GiB \
+    --s3-cache-dir /mnt/nvme/pbkfs-cache
+pbkfs stat -D /mnt/main --format json
+```
+
+Use the API port, not the web console. Remote endpoints require HTTPS;
+HTTP is allowed only on `127.0.0.1`. The endpoint must be an origin with
+no path. Replace the instance and backup ID, start with an empty mount
+point and use separate writable directories for diff and cache. Stop
+PostgreSQL before `pbkfs unmount --wait -D /mnt/main`.
+
+### Reading Enterprise S3 statistics
+
+`pbkfs stat -D /mnt/main --format json --counters-reset` reports the
+current counters, then resets them without dropping cached ranges. For
+comparisons, take snapshots around a workload with no outstanding reads.
+These are per-mount observations, not an atomic snapshot across threads.
+
+| `s3.transport` | Meaning |
+| --- | --- |
+| `list`, `head`, `get` | HTTP attempts, including LIST pages, HEAD operations and ranged GETs respectively. |
+| `get_retries`, `get_errors` | Extra GET attempts over logical reads; logical range reads that ended in error. |
+| `bytes` | GET response body bytes read, excluding LIST responses and HTTP overhead. |
+| `data_bytes`, `metadata_bytes`, `wal_bytes` | Breakdown of `bytes` by object role. |
+| `get_us`, `active` | Cumulative microseconds spent on logical reads including waiting for a slot; transport slots in use now. Concurrent times overlap. |
+
+| `s3.cache` | Meaning |
+| --- | --- |
+| `window_bytes`, `slots` | Maximum range size and total RAM slots. Even a short range takes one slot. |
+| `occupied`, `pending` | Ready RAM entries and fills queued or running. Neither is a byte count. |
+| `reserved`, `predictions`, `depth` | Slots reserved for prefetch, outstanding or unused predictions, current adaptive depth. |
+| `disk_slots`, `disk_occupied` | Configured and populated disk slots. Both are zero when disabled. |
+| `disk_hits`, `disk_writes` | Successful reads from the disk cache and ranges stored on eviction from RAM. |
+| `counters.hits`, `counters.misses` | RAM hits (including first use of prefetched data) and demand fills from the source after both levels missed. |
+| `counters.joined` | Waits for an in-flight range. A waiter may wake more than once. These are not new GETs. |
+| `counters.scheduled`, `counters.used`, `counters.wasted` | Predictions queued, first used, or evicted unused. Pending and resident predictions need not have an outcome yet. |
+| `counters.errors` | Failed cache fills, including background fills. Check the mount log for the underlying error. |
+
+### Troubleshooting Enterprise mounts
+
+- **Missing S3 flags:** verify that `pbkfs mount --help` lists the cache
+  options. Build with `--features s3`.
+- **Access denied or missing objects:** check the endpoint, region, account,
+  repository prefix and permissions for every parent and required WAL.
+- **`pg_probackup_s3 identity changed` or an ETag mismatch:** stop using the
+  mount. Check for replacement, expiration or merge. Restore the original
+  protected source before reusing the diff. For a different source use a
+  new diff. Do not edit the binding or use `--force`.
+- **`opening anonymous disk cache`, disk I/O or CRC errors:** check free
+  space, permissions and `O_TMPFILE` support. Stop PostgreSQL and remount
+  with a working cache directory, or omit both disk options to disable it.
+  A broken cache is not silently bypassed.
+
 ## S3 for pg_basebackup
 
 Build with `cargo build --release --locked --features s3`. The optional Rust
@@ -438,7 +573,7 @@ Before upgrading, stop PostgreSQL, unmount PBKFS and keep a copy of the entire
 binary and the same backup chain. It will not include later writes.
 
 - **Mount:** In `.pbkfs-binding.json`, `diff_format_version` 1 (also if
-  missing) and 2 identify pg_probackup diffs. Mount writes 2. Version 3 is
+  missing) and 2 identify local pg_probackup diffs. Mount writes 2. Version 3 is
   only for pg_basebackup: it records the ordered canonical paths and SHA256
   identities of all backups. Reuse requires the same paths and identities.
   Version 4 is required for a chain with external targets. It additionally
@@ -446,15 +581,18 @@ binary and the same backup chain. It will not include later writes.
   can omit all source flags on remount. There is no conversion between v3
   and v4. Version 5 is only for `pg_basebackup_s3`: it records ordered URIs
   and layer identities, not credentials. Older readers cannot mount or clean
-  up v5. There is no upgrade or downgrade to a local format. Use a fresh diff when changing the layout. `pbkfs_version` identifies
-  the binary, not the storage format.
+  up v5. Version 6 is only for `pg_probackup_s3`. It binds the repository,
+  instance, selected chain and object inventory, including necessary WAL.
+  A changed identity blocks reuse. Older binaries cannot use v6. There is no
+  conversion between S3 and local formats or between v5 and v6. Use a fresh
+  diff when changing the layout. `pbkfs_version` identifies the binary only.
 - **Recovery:** PBKFS syncs a temporary binding, replaces the binding atomically
   and syncs its directory before mounting. After interruption only the published
   binding counts. Never promote a leftover temporary file. `--force` cannot
   override an incompatible format or a source mismatch.
 - **Interrupted native relation rename, replacement or partial-block truncate:**
   A `.pbkfs-rename-*` directory in
-  the root of a v3, v4 or v5 diff blocks remount, including with `--force`. Keep the
+  the root of a v3–v6 diff blocks remount even with `--force`. Keep the
   entire diff for investigation. Restore a known consistent copy of the diff
   or start with a fresh one; a fresh diff will not contain your local writes.
   Do not remove the directory to force reuse.

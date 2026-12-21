@@ -1,5 +1,7 @@
 //! Versioned diff ownership and lock management.
 
+pub(crate) mod enterprise;
+pub use enterprise::{EnterpriseBinding, EnterpriseIdentity};
 pub mod lock;
 pub(crate) mod paths;
 

@@ -9,6 +9,14 @@ use std::{
 const GOOD:&str="HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-3/5\r\nContent-Length: 2\r\nETag: \"abc\"\r\nLast-Modified: Sun, 06 Nov 1994 08:49:37 GMT\r\n\r\nxy";
 
 fn exchange(response: String, requests: usize) -> Result<Vec<u8>> {
+    exchange_attempts(response, requests, 0, false)
+}
+fn exchange_attempts(
+    response: String,
+    requests: usize,
+    retries: usize,
+    retry: bool,
+) -> Result<Vec<u8>> {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let pool = Arc::new(Pool {
@@ -18,6 +26,11 @@ fn exchange(response: String, requests: usize) -> Result<Vec<u8>> {
             .build()?,
         slots: Semaphore::new(2),
         bytes: AtomicU64::new(0),
+        attempts: Default::default(),
+        retries,
+        categories: Default::default(),
+        elapsed_us: AtomicU64::new(0),
+        errors: AtomicU64::new(0),
         requests: AtomicU64::new(0),
     });
     let client = Arc::new(Client::configured("pbs3", pool, |key| match key {
@@ -29,6 +42,7 @@ fn exchange(response: String, requests: usize) -> Result<Vec<u8>> {
     let object = Object {
         client,
         key: Key::parse("repo/a")?,
+        category: Category::Data,
         len: 5,
         etag: "\"abc\"".into(),
     };
@@ -39,7 +53,7 @@ fn exchange(response: String, requests: usize) -> Result<Vec<u8>> {
             .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();
         let mut reader = BufReader::new(socket);
-        for _ in 0..requests {
+        for i in 0..requests + usize::from(retry) {
             let mut headers = String::new();
             while !headers.ends_with("\r\n\r\n") {
                 assert_ne!(reader.read_line(&mut headers).unwrap(), 0);
@@ -48,7 +62,14 @@ fn exchange(response: String, requests: usize) -> Result<Vec<u8>> {
             assert!(headers.starts_with("get /pbs3/repo/a http/1.1\r\n"));
             assert!(headers.contains("\r\nrange: bytes=2-3\r\n"));
             assert!(headers.contains("\r\nif-match: \"abc\"\r\n"));
-            reader.get_mut().write_all(response.as_bytes()).unwrap();
+            if retry && i == 0 {
+                reader
+                    .get_mut()
+                    .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+                    .unwrap();
+            } else {
+                reader.get_mut().write_all(response.as_bytes()).unwrap();
+            }
         }
     });
     let result = (0..requests).try_fold(Vec::new(), |mut out, _| -> Result<_> {
@@ -56,7 +77,17 @@ fn exchange(response: String, requests: usize) -> Result<Vec<u8>> {
         Ok(out)
     });
     server.join().unwrap();
+    assert_eq!(
+        object.client.pool.attempts.get.load(Ordering::Relaxed),
+        requests as u64 + u64::from(retry)
+    );
     result
+}
+#[test]
+fn retry_preserves_conditional_range() {
+    assert_eq!(exchange_attempts(GOOD.into(), 1, 1, true).unwrap(), b"xy");
+    assert!(exchange_attempts(GOOD.replace("206", "412"), 1, 1, false).is_err());
+    assert!(exchange_attempts(GOOD.replace("xy", "x"), 1, 1, true).is_err());
 }
 #[test]
 fn reuse_one_connection() {

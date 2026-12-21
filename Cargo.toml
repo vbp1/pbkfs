@@ -100,5 +100,9 @@ name = "integration_pg_basebackup_s3_e2e_tests"
 path = "tests/integration/pg_basebackup_s3_e2e_tests.rs"
 
 [[test]]
+name = "integration_enterprise_s3_e2e_tests"
+path = "tests/integration/enterprise_s3_e2e_tests.rs"
+
+[[test]]
 name = "integration_open_identity_tests"
 path = "tests/integration/open_identity_tests.rs"
