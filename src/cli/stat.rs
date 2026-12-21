@@ -61,6 +61,7 @@ pub fn execute(args: StatArgs) -> Result<()> {
         }
     };
 
+    crate::cli::pid::validate_binding(&record, &mnt_path)?;
     if !crate::cli::pid::pid_matches_record(&record) {
         return Err(Error::Cli("mount process not running (stale PID file)".into()).into());
     }

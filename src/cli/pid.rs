@@ -2,12 +2,16 @@
 
 use std::{
     fs,
+    io::Write,
     path::{Path, PathBuf},
 };
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, Result};
+use crate::{
+    binding::{paths_match, Binding},
+    Error, Result,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PidRecord {
@@ -38,6 +42,22 @@ pub fn pid_matches_record(record: &PidRecord) -> bool {
     }
 }
 
+/// Do not probe writability, create a diff, or signal a worker on a format error.
+pub(super) fn validate_binding(record: &PidRecord, target: &Path) -> Result<()> {
+    if let Some(binding) = Binding::load(&record.diff_dir)? {
+        anyhow::ensure!(
+            binding.owner_pid == record.pid,
+            "refusing to signal pid {}: PID file does not match binding owner",
+            record.pid
+        );
+        anyhow::ensure!(
+            paths_match(target, &binding.pbk_target_path),
+            "mount path does not match binding"
+        );
+    }
+    Ok(())
+}
+
 pub fn read_pid_record(path: &Path) -> Result<PidRecord> {
     let bytes = fs::read(path)?;
     let record: PidRecord = serde_json::from_slice(&bytes)?;
@@ -49,12 +69,19 @@ pub fn write_pid_record(path: &Path, record: &PidRecord) -> Result<()> {
         fs::create_dir_all(parent)?;
     }
     let bytes = serde_json::to_vec_pretty(record)?;
-    fs::write(path, bytes)?;
+    // A crash during publication must not strand a truncated PID record that
+    // cannot be distinguished from a live owner's file on the next mount.
+    let tmp = path.with_file_name(format!(".pbkfs-pid-{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = fs::File::create_new(&tmp)?;
+    if let Err(err) = file.write_all(&bytes).and_then(|()| fs::rename(&tmp, path)) {
+        let _ = fs::remove_file(tmp);
+        return Err(err.into());
+    }
     Ok(())
 }
 
-pub fn prepare_pid_record(path: &Path, diff_dir: &Path, pid: i32) -> Result<()> {
-    if path.exists() {
+pub(super) fn check_available(path: &Path) -> Result<()> {
+    if path.try_exists()? {
         let existing = read_pid_record(path)?;
         if pid_matches_record(&existing)
             || (existing.start_time_ticks.is_none() && pid_alive(existing.pid))
@@ -67,6 +94,11 @@ pub fn prepare_pid_record(path: &Path, diff_dir: &Path, pid: i32) -> Result<()> 
         }
     }
 
+    Ok(())
+}
+
+pub fn prepare_pid_record(path: &Path, diff_dir: &Path, pid: i32) -> Result<()> {
+    check_available(path)?;
     write_pid_record(
         path,
         &PidRecord {

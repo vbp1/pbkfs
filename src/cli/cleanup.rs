@@ -28,7 +28,7 @@ pub fn execute(args: CleanupArgs) -> Result<()> {
         .diff_dir
         .ok_or_else(|| Error::Cli("diff_dir is required".into()))?;
 
-    let diff_dir = DiffDir::new(diff_dir)?;
+    let diff_dir = DiffDir::open(&super::paths::destination(&diff_dir)?)?;
     match cleanup_diff_dir(&diff_dir, args.force) {
         Err(e) if matches!(e.downcast_ref::<Error>(), Some(Error::BindingInUse(_))) => {
             let pid = match e.downcast_ref::<Error>() {

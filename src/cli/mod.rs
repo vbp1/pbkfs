@@ -7,6 +7,7 @@ use crate::Result;
 pub mod cleanup;
 pub mod daemon;
 pub mod mount;
+mod paths;
 pub mod pid;
 pub mod stat;
 pub mod unmount;
@@ -44,7 +45,7 @@ pub fn dispatch(args: CliArgs) -> Result<()> {
 }
 
 #[derive(Parser, Debug)]
-#[command(name = "pbkfs", version, about = "pg_probackup FUSE mount helper")]
+#[command(name = "pbkfs", version, about = "PostgreSQL backup FUSE mount helper")]
 struct Cli {
     #[command(subcommand)]
     command: Option<Subcommands>,
@@ -52,7 +53,7 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Subcommands {
-    /// Mount a pg_probackup backup into a target directory with copy-on-write diff storage.
+    /// Mount a pg_probackup or plain pg_basebackup chain with copy-on-write diff storage.
     /// Runs in background by default; use `--console` to stay in the foreground.
     Mount(mount::MountArgs),
     /// Unmount a previously mounted pbkfs target.

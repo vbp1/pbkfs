@@ -11,6 +11,7 @@ use std::{
     time::Duration,
 };
 
+use anyhow::{ensure, Context};
 use clap::{Args, ValueEnum};
 use serde_json;
 use tracing::{debug, info, instrument, warn};
@@ -19,9 +20,11 @@ use crate::{
     backup::{
         chain::{BackupChain, ChainIntegrity},
         metadata::BackupStore,
+        pg_basebackup::{Chain, Source},
         BackupType,
     },
-    binding::{paths_match, BindingRecord, DiffDir, LockMarker, LOCK_FILE},
+    binding::{paths_match, Binding, BindingRecord, DiffDir, NativeBinding},
+    cli::{daemon::HandshakeWriter, paths, pid},
     env_lock,
     fs::{
         fuse,
@@ -82,6 +85,11 @@ pub struct MountArgs {
     #[arg(short = 'B', long = "pbk-store")]
     pub pbk_store: Option<PathBuf>,
 
+    /// Plain PostgreSQL 18 backup. Repeat in order: FULL, then each incremental.
+    /// Reuse a bound native diff by omitting all source options.
+    #[arg(long = "pg-basebackup", value_name = "PATH")]
+    pub pg_basebackup: Vec<PathBuf>,
+
     /// Path to empty mount target directory (pbk_target)
     #[arg(short = 'D', long = "mnt-path")]
     pub mnt_path: Option<PathBuf>,
@@ -98,7 +106,7 @@ pub struct MountArgs {
     #[arg(short = 'i', long = "backup-id")]
     pub backup_id: Option<String>,
 
-    /// Allow mounting corrupt backup chains (dangerous)
+    /// Accept a dirty diff or corrupt pg_probackup chain. Never bypass native validation.
     #[arg(long, default_value = "false")]
     pub force: bool,
 
@@ -145,10 +153,11 @@ pub struct MountArgs {
 
 #[derive(Debug)]
 pub struct MountContext {
-    pub store: BackupStore,
-    pub chain: BackupChain,
+    /// Present only for a pg_probackup mount.
+    pub store: Option<BackupStore>,
+    pub chain: Option<BackupChain>,
     pub diff_dir: DiffDir,
-    pub binding: BindingRecord,
+    pub binding: Binding,
     pub overlay: Overlay,
     pub session: MountSession,
     pub fuse_handle: Option<fuse::MountHandle>,
@@ -226,39 +235,28 @@ fn resolve_under_mount(
 ) -> Result<(PathBuf, PathBuf)> {
     let rel = match override_path {
         None => PathBuf::from(default_rel),
-        Some(path) if path.is_absolute() => {
-            if !path.starts_with(mnt_path) {
-                return Err(
-                    Error::Cli(format!("path must be under mnt_path: {}", path.display())).into(),
-                );
-            }
-            path.strip_prefix(mnt_path)
-                .unwrap_or(Path::new(""))
-                .strip_prefix("/")
-                .unwrap_or(path.strip_prefix(mnt_path).unwrap_or(Path::new("")))
-                .to_path_buf()
-        }
+        Some(path) if path.is_absolute() => path
+            .strip_prefix(mnt_path)
+            .map_err(|_| Error::Cli(format!("path must be under mnt_path: {}", path.display())))?
+            .to_path_buf(),
         Some(path) => path.to_path_buf(),
     };
+    ensure!(
+        rel.file_name().is_some()
+            && !rel
+                .components()
+                .any(|c| c == std::path::Component::ParentDir),
+        "--pid-file must name a file under mnt_path without '..': {}",
+        rel.display()
+    );
     Ok((mnt_path.join(&rel), rel))
 }
 
 pub fn execute(args: MountArgs) -> Result<()> {
-    fuse::BackgroundLimits::from_env()?;
-    match args.mode() {
-        MountMode::Console => {
-            // Foreground: console logging only.
-            crate::logging::init_logging(crate::logging::LoggingConfig {
-                format: match args.log_format {
-                    LogFormatArg::Text => crate::logging::LogFormat::Human,
-                    LogFormatArg::Json => crate::logging::LogFormat::Json,
-                },
-                sink: crate::logging::LogSink::Console,
-                debug: args.debug,
-            })?;
-            run_mount_worker(args, None, false)
-        }
-        MountMode::Background => run_launcher(args),
+    let prepared = prepare(args)?;
+    match prepared.args.mode() {
+        MountMode::Console => run_mount_worker(prepared, None),
+        MountMode::Background => run_launcher(prepared),
     }
 }
 
@@ -274,147 +272,135 @@ fn is_mounted(path: &Path) -> bool {
     false
 }
 
-/// Perform mount orchestration used by both the CLI and tests.
-#[instrument(skip(args), fields(mnt = ?args.mnt_path, diff = ?args.diff_dir, store = ?args.pbk_store))]
-pub fn mount(args: MountArgs) -> Result<MountContext> {
-    let background = fuse::BackgroundLimits::from_env()?;
-    let pbk_store = args
-        .pbk_store
-        .ok_or_else(|| Error::Cli("pbk_store is required".into()))
-        .map(canonicalize_path)?;
+/// Both CLI modes and in-process mounts use the same read-only preflight.
+/// The launcher hands the validated native source to its child via fork.
+struct Prepared {
+    args: MountArgs,
+    previous: Option<Binding>,
+    selection: Selection,
+    target: PathBuf,
+    diff: PathBuf,
+    files: DaemonDefaults,
+    log: Option<PathBuf>,
+    limits: fuse::BackgroundLimits,
+}
 
-    let mnt_path = args
+enum Selection {
+    PgProbackup(BindingRecord),
+    PgBasebackup(NativeBinding, Box<Source>),
+}
+
+fn prepare(mut args: MountArgs) -> Result<Prepared> {
+    let limits = fuse::BackgroundLimits::from_env()?;
+    let diff = paths::destination(
+        args.diff_dir
+            .as_deref()
+            .ok_or_else(|| Error::Cli("diff_dir is required".into()))?,
+    )?;
+    let previous = Binding::load(&diff)?;
+    let target = args
         .mnt_path
-        .ok_or_else(|| Error::Cli("mnt_path is required".into()))
-        .map(canonicalize_path)?;
-
-    let diff_dir_path = args
-        .diff_dir
-        .ok_or_else(|| Error::Cli("diff_dir is required".into()))
-        .map(canonicalize_path)?;
-
-    let existing_binding = BindingRecord::load_for_mount(&diff_dir_path)?;
-    let dirty_marker = diff_dir_path.join(crate::fs::overlay::DIRTY_MARKER);
-    if dirty_marker.exists() {
-        if !args.force {
-            return Err(Error::PerfUnsafeDirtyMarker {
-                path: dirty_marker.display().to_string(),
-            }
-            .into());
-        }
-        warn!(
-            path = %dirty_marker.display(),
-            "forcing mount despite existing perf-unsafe marker"
+        .as_deref()
+        .ok_or_else(|| Error::Cli("mnt_path is required".into()))?;
+    validate_empty(target)?;
+    let target = target.canonicalize()?;
+    args.diff_dir = Some(diff.clone());
+    let files = args.daemon_defaults()?;
+    let host = std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown".into());
+    let pid = process::id() as i32;
+    let native =
+        !args.pg_basebackup.is_empty() || matches!(&previous, Some(Binding::PgBasebackup(_)));
+    let selection = if native {
+        ensure!(
+            args.pbk_store.is_none() && args.instance.is_none() && args.backup_id.is_none(),
+            "pg_basebackup cannot be combined with --pbk-store, --instance or --backup-id"
         );
-        let _ = fs::remove_file(&dirty_marker);
-    }
-
-    validate_empty(&mnt_path)?;
-    info!("validated target directory");
-
-    fs::create_dir_all(&diff_dir_path)?;
-    let diff_dir = DiffDir::new(&diff_dir_path)?;
-    diff_dir.ensure_writable()?;
-    info!(diff = %diff_dir.path.display(), "diff directory prepared");
-
-    {
-        let _guard = env_lock().lock();
-        if args.perf_unsafe {
-            std::env::set_var("PBKFS_PERF_UNSAFE", "1");
+        ensure!(!args.no_wal, "--no-wal is not supported for pg_basebackup");
+        let existing = match &previous {
+            Some(Binding::PgBasebackup(b)) => Some(b),
+            Some(Binding::PgProbackup(_)) => {
+                anyhow::bail!("cannot use --pg-basebackup with a pg_probackup diff")
+            }
+            None => None,
+        };
+        let roots = match existing {
+            Some(b) if args.pg_basebackup.is_empty() => &b.source.roots,
+            _ => &args.pg_basebackup,
+        };
+        let source = Source::new(Chain::load(roots)?)?;
+        let chain = source.chain();
+        let binding = if let Some(b) = existing {
+            b.validate_chain(chain.roots(), chain.identity())?;
+            b.clone()
         } else {
-            std::env::set_var("PBKFS_PERF_UNSAFE", "0");
-        }
-        if args.no_wal {
-            std::env::set_var("PBKFS_NO_WAL", "1");
-        } else {
-            std::env::set_var("PBKFS_NO_WAL", "0");
-        }
-    }
-
-    let mut recovered_stale = false;
-    let binding = if let Some(mut binding) = existing_binding {
-        if binding.no_wal_used {
-            return Err(Error::Cli(
-                "diff directory was previously mounted with --no-wal and cannot be reused; choose a fresh pbk_diff"
+            NativeBinding::new(chain.roots(), chain.identity(), &target, pid, &host)?
+        };
+        Selection::PgBasebackup(binding, Box::new(source))
+    } else {
+        let store = args.pbk_store.as_ref().ok_or_else(|| {
+            Error::Cli(
+                "specify --pbk-store for pg_probackup or --pg-basebackup for a new native diff"
                     .into(),
             )
-            .into());
-        }
-        info!(binding_id=%binding.binding_id, "reusing existing binding from diff");
-        binding.validate_store_path(&pbk_store)?;
-        binding.validate_binding_args(args.instance.as_deref(), args.backup_id.as_deref())?;
-
-        if !paths_match(&binding.pbk_target_path, &mnt_path) {
-            warn!(
-                expected=%binding.pbk_target_path.display(),
-                actual=%mnt_path.display(),
-                "mount path differs from binding; proceeding with reuse"
-            );
-        }
-
-        let lock_path = diff_dir.lock_path();
-        if lock_path.exists() {
-            if binding.is_owner_alive() {
-                return Err(Error::BindingInUse(binding.owner_pid).into());
+        })?;
+        let store = store
+            .canonicalize()
+            .with_context(|| Error::InvalidStorePath(store.display().to_string()))?;
+        let binding = if let Some(Binding::PgProbackup(b)) = &previous {
+            if b.no_wal_used {
+                return Err(Error::Cli("diff directory was previously mounted with --no-wal and cannot be reused; choose a fresh pbk_diff".into()).into());
             }
-            warn!(
-                owner_pid = binding.owner_pid,
-                "stale lock detected; recovering"
-            );
-            let _ = fs::remove_file(&lock_path);
-            binding.mark_stale();
-            recovered_stale = true;
-        }
-
-        binding.refresh_for_reuse(
-            &mnt_path,
-            std::process::id() as i32,
-            std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown".into()),
-        );
-        // If the user opts into --no-wal on reuse, mark the binding as non-resumable
-        // so subsequent mounts are rejected.
-        binding.no_wal_used |= args.no_wal;
-        binding
-    } else {
-        let instance = args
-            .instance
-            .ok_or_else(|| Error::Cli("instance is required".into()))?;
-        let backup_id = args
-            .backup_id
-            .ok_or_else(|| Error::Cli("backup_id is required".into()))?;
-
-        if args.no_wal {
-            warn!(
-                diff_dir = %diff_dir.path.display(),
-                "mounting with --no-wal: WAL changes will not persist; this diff directory cannot be reused later"
-            );
-        }
-
-        let mut binding = BindingRecord::new(
-            instance,
-            backup_id,
-            &pbk_store,
-            &mnt_path,
-            std::process::id() as i32,
-            std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown".into()),
-            env!("CARGO_PKG_VERSION"),
-        );
-        binding.no_wal_used = args.no_wal;
-        binding
+            b.validate_store_path(&store)?;
+            b.validate_binding_args(args.instance.as_deref(), args.backup_id.as_deref())?;
+            let mut binding = b.clone();
+            binding.pbk_store_path = store;
+            binding
+        } else {
+            let instance = args
+                .instance
+                .as_ref()
+                .ok_or_else(|| Error::Cli("instance is required".into()))?;
+            let backup = args
+                .backup_id
+                .as_ref()
+                .ok_or_else(|| Error::Cli("backup_id is required".into()))?;
+            BindingRecord::new(
+                instance,
+                backup,
+                &store,
+                &target,
+                pid,
+                &host,
+                env!("CARGO_PKG_VERSION"),
+            )
+        };
+        Selection::PgProbackup(binding)
     };
+    let inputs = match &selection {
+        Selection::PgProbackup(b) => std::slice::from_ref(&b.pbk_store_path),
+        Selection::PgBasebackup(_, source) => source.chain().roots(),
+    };
+    let log = paths::validate(&args, &target, &diff, inputs, &files)?;
+    Ok(Prepared {
+        args,
+        previous,
+        selection,
+        target,
+        diff,
+        files,
+        log,
+        limits,
+    })
+}
 
-    let instance = binding.instance_name.clone();
-    let backup_id = binding.backup_id.clone();
-
-    let store = BackupStore::load_from_pg_probackup(&pbk_store, &instance)?;
-    let chain = BackupChain::from_binding(&store, &binding)?;
-    info!(
-        backup = ?backup_id,
-        instance = ?instance,
-        store_layout = %store.layout,
-        "backup chain resolved"
-    );
-
+fn probackup_layers(
+    binding: &BindingRecord,
+    force: bool,
+) -> Result<(BackupStore, BackupChain, Vec<OverlayLayer>)> {
+    let store =
+        BackupStore::load_from_pg_probackup(&binding.pbk_store_path, &binding.instance_name)?;
+    let chain = BackupChain::from_binding(&store, binding)?;
+    info!(backup = %binding.backup_id, instance = %binding.instance_name, store_layout = %store.layout, "backup chain resolved");
     // Validate chain integrity
     match chain.integrity_state {
         ChainIntegrity::Incomplete => {
@@ -423,7 +409,7 @@ pub fn mount(args: MountArgs) -> Result<MountContext> {
             )
             .into());
         }
-        ChainIntegrity::Corrupt if !args.force => {
+        ChainIntegrity::Corrupt if !force => {
             return Err(Error::Cli(
                 "Backup chain contains corrupted backups. Use --force to override (dangerous)."
                     .into(),
@@ -436,12 +422,6 @@ pub fn mount(args: MountArgs) -> Result<MountContext> {
         ChainIntegrity::Valid => {}
     }
 
-    binding.write_to_diff(&diff_dir)?;
-    if recovered_stale {
-        warn!(binding_id=%binding.binding_id, "binding recovered from stale state");
-    }
-    info!(binding_id=%binding.binding_id, "binding persisted to diff");
-
     let mut layers = Vec::new();
     for backup in chain.elements.iter().rev() {
         let root = store.backup_data_root(backup)?;
@@ -453,57 +433,172 @@ pub fn mount(args: MountArgs) -> Result<MountContext> {
         });
     }
 
-    let overlay = Overlay::new_with_layers(&store.path, &diff_dir.path, layers)?;
-    let layer_roots = overlay.layer_roots();
-    debug!(?layer_roots, "overlay_layers_order");
+    Ok((store, chain, layers))
+}
 
-    // Persist lock markers before mounting so writes hit the real FS, not the FUSE layer.
-    let session = MountSession::new(&mnt_path);
-    if overlay.perf_unsafe() {
-        fs::write(
-            &dirty_marker,
-            format!("perf-unsafe mount {}", session.mount_id),
-        )?;
-        warn!(
-            path = %dirty_marker.display(),
-            "perf-unsafe mode enabled: fsyncs are deferred until unmount"
-        );
+/// Perform mount orchestration used by both the CLI and tests.
+#[instrument(skip(args), fields(mnt = ?args.mnt_path, diff = ?args.diff_dir))]
+pub fn mount(args: MountArgs) -> Result<MountContext> {
+    start(prepare(args)?, false, None)
+}
+
+fn start(
+    prepared: Prepared,
+    worker: bool,
+    handshake: Option<HandshakeWriter>,
+) -> Result<MountContext> {
+    let diff_dir = DiffDir::new(&prepared.diff)?;
+    let locked = diff_dir.lock()?;
+    if matches!(&prepared.selection, Selection::PgBasebackup(..)) {
+        Overlay::check_native_diff(&prepared.diff)?;
     }
-
-    let marker = LockMarker {
-        mount_id: session.mount_id,
-        diff_dir: diff_dir.path.clone(),
+    locked.check_available(prepared.previous.as_ref())?;
+    validate_empty(&prepared.target)?;
+    let dirty = prepared.diff.join(crate::fs::overlay::DIRTY_MARKER);
+    let was_dirty = dirty.try_exists()?;
+    if was_dirty && !prepared.args.force {
+        return Err(Error::PerfUnsafeDirtyMarker {
+            path: dirty.display().to_string(),
+        }
+        .into());
+    }
+    if worker {
+        pid::check_available(&prepared.files.pid_diff)?;
+    }
+    let Prepared {
+        args,
+        previous,
+        selection,
+        target,
+        files,
+        log,
+        limits,
+        ..
+    } = prepared;
+    let pid = process::id() as i32;
+    let host = std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown".into());
+    let session = MountSession::new(&target);
+    let mut wrote_pid = false;
+    let start_worker = || -> Result<()> {
+        if worker {
+            init_worker_logging(&args, log)?;
+            pid::prepare_pid_record(&files.pid_diff, &diff_dir.path, pid)?;
+            wrote_pid = true;
+            if let Some(hs) = handshake {
+                notify_started(hs)?;
+            }
+        }
+        Ok(())
     };
-    let marker_bytes = serde_json::to_vec_pretty(&marker)?;
-    fs::write(diff_dir.path.join(LOCK_FILE), &marker_bytes)?;
-    // Do not write into the mount target; it will be shadowed by the FUSE mount.
-
-    // Start FUSE session; surface errors to caller so tests reveal mount issues.
-    let fuse_handle = Some(fuse::spawn_with_limits(
-        overlay.clone(),
-        &mnt_path,
-        background,
-    )?);
-
-    info!(mount_id=%session.mount_id, "mount ready");
-
-    Ok(MountContext {
-        store,
-        chain,
-        diff_dir,
-        binding,
-        overlay,
-        session,
-        fuse_handle,
-    })
+    let mounted = (|| -> Result<MountContext> {
+        let (binding, overlay, store, chain) = match selection {
+            Selection::PgProbackup(mut b) => {
+                // Preserve the existing phase-one handshake before pg_probackup show.
+                start_worker()?;
+                let (store, chain, layers) = probackup_layers(&b, args.force)?;
+                b.refresh_for_reuse(&target, pid, host);
+                if args.no_wal {
+                    warn!(diff_dir = %diff_dir.path.display(), "mounting with --no-wal: this diff directory cannot be reused later");
+                    b.no_wal_used = true;
+                }
+                let binding = Binding::PgProbackup(b);
+                locked.write_binding(&binding)?;
+                let overlay = with_overlay_options(&args, || {
+                    Overlay::new_with_layers(&store.path, &diff_dir.path, layers)
+                })?;
+                (binding, overlay, Some(store), Some(chain))
+            }
+            Selection::PgBasebackup(mut b, source) => {
+                // Do not adopt old data without an identity. Publish v3 before even
+                // the first worker file, so a crash cannot leave unbound native data.
+                ensure!(
+                    previous.is_some() || !diff_dir.path.join("data").try_exists()?,
+                    "unbound diff contains data; use a fresh diff for pg_basebackup"
+                );
+                b.header.refresh_for_reuse(&target, pid, host);
+                let binding = Binding::PgBasebackup(b);
+                locked.write_binding(&binding)?;
+                start_worker()?;
+                info!(roots = ?source.chain().roots(), "pg_basebackup chain validated");
+                let overlay = with_overlay_options(&args, || {
+                    Overlay::new_with_pg_basebackup(*source, &diff_dir.path)
+                })?;
+                (binding, overlay, None, None)
+            }
+        };
+        if let Some(old) = previous {
+            if !paths_match(&old.pbk_target_path, &target) {
+                warn!(expected=%old.pbk_target_path.display(), actual=%target.display(), "mount path differs from binding; proceeding with reuse");
+            }
+        }
+        locked.write_lock(session.mount_id)?;
+        if overlay.perf_unsafe() {
+            fs::write(&dirty, format!("perf-unsafe mount {}", session.mount_id))?;
+            warn!(path = %dirty.display(), "perf-unsafe mode enabled: fsyncs are deferred until unmount");
+        }
+        let handle = fuse::spawn_with_limits(overlay.clone(), &target, limits)?;
+        if was_dirty && !overlay.perf_unsafe() {
+            warn!(path = %dirty.display(), "forcing mount despite existing perf-unsafe marker");
+            if let Err(err) = fs::remove_file(&dirty) {
+                handle.unmount();
+                return Err(err.into());
+            }
+        }
+        info!(mount_id=%session.mount_id, binding_id=%binding.binding_id, "mount ready");
+        Ok(MountContext {
+            store,
+            chain,
+            diff_dir: diff_dir.clone(),
+            binding,
+            overlay,
+            session: session.clone(),
+            fuse_handle: Some(handle),
+        })
+    })();
+    if mounted.is_err() {
+        if wrote_pid {
+            let _ = fs::remove_file(&files.pid_diff);
+        }
+        if let Err(err) = locked.remove_marker(session.mount_id) {
+            warn!(%err, "failed to remove mount marker");
+        }
+    }
+    mounted
 }
 
-fn canonicalize_path(path: PathBuf) -> PathBuf {
-    path.canonicalize().unwrap_or(path)
+fn with_overlay_options(
+    args: &MountArgs,
+    build: impl FnOnce() -> Result<Overlay>,
+) -> Result<Overlay> {
+    let _guard = env_lock().lock();
+    std::env::set_var(
+        "PBKFS_PERF_UNSAFE",
+        if args.perf_unsafe { "1" } else { "0" },
+    );
+    std::env::set_var("PBKFS_NO_WAL", if args.no_wal { "1" } else { "0" });
+    build()
 }
 
-fn run_launcher(args: MountArgs) -> Result<()> {
-    validate_launcher(&args)?;
+fn notify_started(hs: HandshakeWriter) -> Result<()> {
+    hs.started().context("failed to write handshake")?;
+    if let Some(delay_ms) = std::env::var("PBKFS_TEST_DAEMON_DELAY_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        std::thread::sleep(Duration::from_millis(delay_ms));
+    }
+    if matches!(
+        std::env::var("PBKFS_TEST_DAEMON_CRASH_AFTER_STARTED").as_deref(),
+        Ok("1")
+    ) {
+        // Intentionally exit without writing the phase-2 status.
+        unsafe { libc::_exit(2) };
+    }
+    Ok(())
+}
+
+fn run_launcher(prepared: Prepared) -> Result<()> {
+    let wait = prepared.args.wait_mode();
 
     let pipe = crate::cli::daemon::Pipe::new()
         .map_err(|e| Error::Cli(format!("failed to create handshake pipe: {e}")))?;
@@ -528,10 +623,10 @@ fn run_launcher(args: MountArgs) -> Result<()> {
             unsafe { libc::_exit(1) };
         }
 
-        if let Err(err) = run_mount_worker(args, Some(hs), true) {
+        if let Err(err) = run_mount_worker(prepared, Some(hs)) {
             // Best-effort: if run_mount_worker failed before sending a status,
             // attempt to notify launcher.
-            let _ = hs.mount_error(&format!("{err}"));
+            let _ = hs.mount_error(&format!("{err:#}"));
             unsafe { libc::_exit(1) };
         }
         unsafe { libc::_exit(0) };
@@ -578,7 +673,7 @@ fn run_launcher(args: MountArgs) -> Result<()> {
         }
     }
 
-    match args.wait_mode() {
+    match wait {
         WaitMode::StartOnly => Ok(()),
         WaitMode::Wait => {
             let (code2, msg2) = match read_handshake(&mut reader, None, &cancelled) {
@@ -639,51 +734,6 @@ fn run_launcher(args: MountArgs) -> Result<()> {
         }
         WaitMode::Foreground => Ok(()),
     }
-}
-
-fn validate_launcher(args: &MountArgs) -> Result<()> {
-    let pbk_store = args
-        .pbk_store
-        .as_ref()
-        .ok_or_else(|| Error::Cli("pbk_store is required".into()))?;
-    let mnt_path = args
-        .mnt_path
-        .as_ref()
-        .ok_or_else(|| Error::Cli("mnt_path is required".into()))?;
-    let diff_dir_path = args
-        .diff_dir
-        .as_ref()
-        .ok_or_else(|| Error::Cli("diff_dir is required".into()))?;
-
-    // Validate target early to avoid daemonizing only to fail immediately.
-    validate_empty(mnt_path)?;
-
-    let existing_binding = BindingRecord::load_for_mount(diff_dir_path)?;
-    fs::create_dir_all(diff_dir_path)?;
-    let diff_dir = DiffDir::new(diff_dir_path)?;
-    diff_dir.ensure_writable()?;
-
-    // Ensure we can compute daemon paths (validates pid-file override semantics).
-    let _ = args.daemon_defaults()?;
-
-    // If binding exists, validate that store matches and optional args align.
-    if let Some(binding) = existing_binding {
-        binding.validate_store_path(pbk_store)?;
-        binding.validate_binding_args(args.instance.as_deref(), args.backup_id.as_deref())?;
-        if diff_dir.lock_path().exists() && binding.is_owner_alive() {
-            return Err(Error::BindingInUse(binding.owner_pid).into());
-        }
-    } else {
-        // No binding: require instance + backup id.
-        if args.instance.is_none() {
-            return Err(Error::Cli("instance is required".into()).into());
-        }
-        if args.backup_id.is_none() {
-            return Err(Error::Cli("backup_id is required".into()).into());
-        }
-    }
-
-    Ok(())
 }
 
 fn read_handshake(
@@ -788,85 +838,35 @@ fn install_signal_handlers(write_fd: i32) -> std::io::Result<()> {
     Ok(())
 }
 
-fn run_mount_worker(
-    args: MountArgs,
-    handshake: Option<crate::cli::daemon::HandshakeWriter>,
-    background: bool,
-) -> Result<()> {
-    let defaults = args.daemon_defaults()?;
-    let diff_dir = args
-        .diff_dir
-        .as_ref()
-        .ok_or_else(|| Error::Cli("diff_dir is required".into()))?;
-    BindingRecord::load_for_mount(diff_dir)?;
-
-    if background {
-        // Background: file-by-default logging (unless journald is selected).
-        let sink = match args.log_sink.unwrap_or_default() {
-            LogSink::File => {
-                let path = args
-                    .log_file
-                    .clone()
-                    .unwrap_or_else(|| defaults.log_diff.clone());
-                crate::logging::LogSink::File(path)
-            }
-            LogSink::Journald => crate::logging::LogSink::Journald,
-        };
-        crate::logging::init_logging(crate::logging::LoggingConfig {
-            format: match args.log_format {
-                LogFormatArg::Text => crate::logging::LogFormat::Human,
-                LogFormatArg::Json => crate::logging::LogFormat::Json,
-            },
-            sink,
-            debug: args.debug,
-        })?;
-    }
-
-    // Create PID record in diff layer so it is visible through FUSE.
-    crate::cli::pid::prepare_pid_record(&defaults.pid_diff, diff_dir, process::id() as i32)?;
-
-    if let Some(hs) = handshake {
-        hs.started()
-            .map_err(|e| Error::Cli(format!("failed to write handshake: {e}")))?;
-    }
-
-    if background {
-        if let Some(delay_ms) = std::env::var("PBKFS_TEST_DAEMON_DELAY_MS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-        {
-            std::thread::sleep(Duration::from_millis(delay_ms));
-        }
-        if matches!(
-            std::env::var("PBKFS_TEST_DAEMON_CRASH_AFTER_STARTED").as_deref(),
-            Ok("1")
-        ) {
-            // Intentionally exit without writing the phase-2 status.
-            unsafe { libc::_exit(2) };
-        }
-    }
-
-    // Mount and hold.
-    let mut ctx = match mount(args.clone()) {
-        Ok(ctx) => ctx,
-        Err(err) => {
-            let _ = fs::remove_file(&defaults.pid_diff);
-            let _ = fs::remove_file(&defaults.stat_diff);
-            if let Some(hs) = handshake {
-                let _ = hs.mount_error(&format!("{err}"));
-            }
-            return Err(err);
-        }
+fn init_worker_logging(args: &MountArgs, log: Option<PathBuf>) -> Result<()> {
+    use crate::logging::{init_logging, LogFormat, LogSink as Sink, LoggingConfig};
+    let sink = match args.mode() {
+        MountMode::Console => Sink::Console,
+        MountMode::Background => match log {
+            Some(path) => Sink::File(path),
+            None => Sink::Journald,
+        },
     };
+    init_logging(LoggingConfig {
+        format: match args.log_format {
+            LogFormatArg::Text => LogFormat::Human,
+            LogFormatArg::Json => LogFormat::Json,
+        },
+        sink,
+        debug: args.debug,
+    })
+}
 
-    let res = hold_mount(&mut ctx, &defaults, handshake.as_ref());
-
-    // Cleanup PID/stat (best-effort).
-    let _ = fs::remove_file(&defaults.pid_diff);
-    let _ = fs::remove_file(&defaults.stat_diff);
-    let _ = fs::remove_file(ctx.diff_dir.path.join(LOCK_FILE));
-
-    res
+fn run_mount_worker(prepared: Prepared, handshake: Option<HandshakeWriter>) -> Result<()> {
+    let files = prepared.files.clone();
+    let mut ctx = start(prepared, true, handshake)?;
+    let result = hold_mount(&mut ctx, &files, handshake.as_ref());
+    let locked = ctx.diff_dir.lock()?;
+    if locked.remove_marker(ctx.session.mount_id)? {
+        let _ = fs::remove_file(&files.pid_diff);
+        let _ = fs::remove_file(&files.stat_diff);
+    }
+    result
 }
 
 fn hold_mount(
@@ -925,9 +925,13 @@ fn hold_mount(
         }
     });
 
-    // Ensure stat file exists (best-effort).
-    let _ = fs::create_dir_all(defaults.stat_diff.parent().unwrap_or(Path::new(".")));
-    let _ = fs::write(&defaults.stat_diff, b"{}");
+    fs::create_dir_all(
+        defaults
+            .stat_diff
+            .parent()
+            .context("missing stat directory")?,
+    )?;
+    fs::write(&defaults.stat_diff, b"{}")?;
 
     // At this point, the mount is ready and the worker can accept signals.
     if let Some(hs) = handshake {
@@ -952,15 +956,21 @@ fn hold_mount(
             Ok(Event::Signal(sig)) => match sig {
                 libc::SIGUSR1 | libc::SIGUSR2 => {
                     // Dump stats in JSON into the diff layer so it's visible through FUSE.
-                    let stats = serde_json::json!({
+                    let mut stats = serde_json::json!({
                         "pid": process::id(),
                         "overlay": ctx.overlay.metrics(),
                         "fuse": handle.stats_snapshot(),
                     });
-                    let _ = fs::write(
-                        &defaults.stat_diff,
-                        serde_json::to_vec_pretty(&stats).unwrap_or_default(),
-                    );
+                    if let Binding::PgBasebackup(b) = &ctx.binding {
+                        stats["source"] = serde_json::to_value(&b.source)?;
+                    }
+                    // A failed stat request must not tear down the running database.
+                    if let Err(err) =
+                        fs::write(&defaults.stat_diff, serde_json::to_vec_pretty(&stats)?)
+                    {
+                        warn!(%err, "failed to write stat response; counters not reset");
+                        continue;
+                    }
 
                     if sig == libc::SIGUSR2 {
                         // Reset counters after dumping.
