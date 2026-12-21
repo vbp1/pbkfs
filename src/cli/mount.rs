@@ -124,7 +124,7 @@ pub struct MountArgs {
     #[arg(long = "pg-external", value_name = "PATH")]
     pub pg_external: Vec<PathBuf>,
 
-    /// Keep compressed S3 archive prefixes in the diff (e.g. 256MiB or 2GiB total).
+    /// Budget for S3 seek indexes, temporary overflow and compressed data (e.g. 256MiB or 2GiB total).
     /// Repeat on remount to reuse them. Omit to disable without deleting saved data.
     #[cfg(feature = "s3")]
     #[arg(long, value_name="SIZE", value_parser=compressed_limit)]
@@ -201,6 +201,8 @@ pub struct MountContext {
     pub overlay: Overlay,
     pub session: MountSession,
     pub fuse_handle: Option<fuse::MountHandle>,
+    #[cfg(feature = "s3")]
+    seek_indexes: Vec<std::sync::Arc<crate::backup::pg_basebackup::seek::Index>>,
 }
 
 impl MountContext {
@@ -437,6 +439,10 @@ fn prepare(mut args: MountArgs, diff: PathBuf, previous: Option<Binding>) -> Res
             allowed,
             search,
             existing.map(|_| diff.as_path()),
+            #[cfg(feature = "s3")]
+            args.s3_compressed_cache.map(|n| (diff.as_path(), n)),
+            #[cfg(not(feature = "s3"))]
+            None,
         )?)?;
         let chain = source.chain();
         let binding = if let Some(b) = existing {
@@ -613,6 +619,11 @@ fn start(
         }
         Ok(())
     };
+    #[cfg(feature = "s3")]
+    let seek_indexes = match &selection {
+        Selection::PgBasebackup(_, source) => source.seek_indexes(),
+        _ => Vec::new(),
+    };
     let mounted = (|| -> Result<MountContext> {
         let (binding, overlay, store, chain) = match selection {
             Selection::PgProbackup(mut b) => {
@@ -683,6 +694,12 @@ fn start(
             fs::write(&dirty, format!("perf-unsafe mount {}", session.mount_id))?;
             warn!(path = %dirty.display(), "perf-unsafe mode enabled: fsyncs are deferred until unmount");
         }
+        #[cfg(feature = "s3")]
+        if !worker {
+            for index in &seek_indexes {
+                index.activate()?;
+            }
+        }
         let handle = fuse::spawn_with_limits(overlay.clone(), &target, limits)?;
         if was_dirty && !overlay.perf_unsafe() {
             warn!(path = %dirty.display(), "forcing mount despite existing perf-unsafe marker");
@@ -700,6 +717,8 @@ fn start(
             overlay,
             session: session.clone(),
             fuse_handle: Some(handle),
+            #[cfg(feature = "s3")]
+            seek_indexes,
         })
     })();
     if mounted.is_err() {
@@ -1009,6 +1028,11 @@ fn run_mount_worker(prepared: Prepared, handshake: Option<HandshakeWriter>) -> R
     let files = prepared.files.clone();
     let mut ctx = start(prepared, true, handshake)?;
     let result = hold_mount(&mut ctx, &files, handshake.as_ref());
+    #[cfg(feature = "s3")]
+    let result = result.and(match ctx.seek_indexes.first() {
+        Some(index) => index.queue.cancel().map_err(Into::into),
+        None => Ok(()),
+    });
     let locked = ctx.diff_dir.lock()?;
     if locked.remove_marker(ctx.session.mount_id)? {
         let _ = fs::remove_file(&files.pid_diff);
@@ -1080,6 +1104,12 @@ fn hold_mount(
             .context("missing stat directory")?,
     )?;
     fs::write(&defaults.stat_diff, b"{}")?;
+
+    // Publish optional cache files only after all mandatory worker writes.
+    #[cfg(feature = "s3")]
+    for index in &ctx.seek_indexes {
+        index.activate()?;
+    }
 
     // At this point, the mount is ready and the worker can accept signals.
     if let Some(hs) = handshake {

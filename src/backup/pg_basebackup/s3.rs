@@ -245,7 +245,7 @@ pub fn write_index(root: &Path, mut out: impl Write) -> Result<()> {
 struct Chunk {
     key: String,
     start: u64,
-    data: Vec<u8>,
+    data: Arc<Vec<u8>>,
 }
 struct Object {
     last: Arc<Mutex<Option<Chunk>>>,
@@ -297,6 +297,10 @@ impl Storage for Object {
                 verify(&data)?;
                 data
             };
+            let data = Arc::new(data);
+            if let Some(index) = self.prefix.as_ref().and_then(|p| p.index.as_ref()) {
+                index.offer(start, data.clone())?;
+            }
             *cached = Some(Chunk {
                 key: self.key.clone(),
                 start,
@@ -369,6 +373,11 @@ impl Archive {
             .map(|h| diff.join(&h.name))
             .chain(self.metadata.iter().map(|m| diff.join(&m.name)))
             .chain(self.prefixes.iter().map(|p| diff.join(&p.name)))
+            .chain(
+                self.prefixes
+                    .iter()
+                    .flat_map(|p| [diff.join(p.seek_name()), diff.join(p.range_name())]),
+            )
             .collect()
     }
 
@@ -446,8 +455,7 @@ impl Archive {
                 archive.metadata = Some(Metadata::load(&id, bound_diff)?);
             }
             let last = Arc::new(Mutex::new(None));
-            let mut prefixes = Vec::new();
-            let open = |name: &str| -> Result<Arc<dyn Storage>> {
+            let open = |archive: &mut Self, name: &str| -> Result<Arc<dyn Storage>> {
                 let remote = inventory
                     .objects
                     .remove(name)
@@ -456,8 +464,8 @@ impl Archive {
                     return Ok(Arc::new(remote));
                 }
                 let len = remote.size()?;
-                let prefix = Prefix::new(&id, name, len);
-                prefixes.push(prefix.clone());
+                let prefix = Prefix::cached(&id, name, len, format(name)?.1.unwrap(), cache);
+                archive.prefixes.push(prefix.clone());
                 Ok(Arc::new(Object {
                     last: last.clone(),
                     key: name.to_owned(),
@@ -468,7 +476,6 @@ impl Archive {
                 }))
             };
             archive.scan_tar(root, files, dirs, links, cache, (names, open))?;
-            archive.prefixes = prefixes;
             if let Some(h) = &mut archive.headers {
                 if let Some(pos) = h.cursor {
                     ensure!(pos == h.bytes.len(), "trailing tar cache data");
@@ -653,13 +660,15 @@ impl Archive {
             for value in [key.as_bytes(), remote.etag().as_bytes()] {
                 archive.digest.update(Sha256::digest(value));
             }
-            let prefix = codec.map(|_| {
+            let prefix = codec.map(|codec| {
                 let mut hash = archive.digest.clone();
                 hash.update(root.as_os_str().as_encoded_bytes());
-                let prefix = Prefix::new(&format!("{:x}", hash.finalize()), &key, len);
+                let prefix =
+                    Prefix::cached(&format!("{:x}", hash.finalize()), &key, len, codec, cache);
                 archive.prefixes.push(prefix.clone());
                 prefix
             });
+            let seek = prefix.as_ref().and_then(|p| p.index.clone());
             let obj = Arc::new(Object {
                 prefix,
                 last: last.clone(),
@@ -669,7 +678,7 @@ impl Archive {
                 hashes: Some(desc.hashes),
             });
             let data = match codec {
-                Some(codec) => Backing::Compressed(Stream::new(obj, codec, cache)),
+                Some(codec) => Backing::Compressed(Stream::new(obj, codec, cache).indexed(seek)),
                 None => Backing::Direct(obj),
             };
             backing.insert(key, (len, Arc::new(data)));

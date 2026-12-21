@@ -8,7 +8,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read};
 use std::sync::Arc;
 
-const PAGE: u64 = 256 * 1024;
+pub(super) const PAGE: u64 = 256 * 1024;
 const CAPACITY: usize = 64 * 1024 * 1024 / PAGE as usize;
 type Key = (usize, u64);
 
@@ -19,7 +19,9 @@ struct Cursor {
 }
 
 #[derive(Default)]
-struct State {
+pub(super) struct State {
+    #[cfg(feature = "s3")]
+    resumed: Option<(usize, super::seek::Resume)>,
     pages: HashMap<Key, Vec<u8>>,
     order: VecDeque<Key>,
     cursor: Option<Cursor>,
@@ -27,12 +29,17 @@ struct State {
 }
 
 #[derive(Default, Clone)]
-pub(super) struct Cache(Arc<Mutex<State>>);
+pub(super) struct Cache(
+    pub(super) Arc<Mutex<State>>,
+    #[cfg(feature = "s3")] pub(super) Option<Arc<super::seek::Queue>>,
+);
 
 pub(super) struct Stream {
     file: Arc<dyn Storage>,
     codec: Codec,
     cache: Cache,
+    #[cfg(feature = "s3")]
+    pub(super) seek: Option<Arc<super::seek::Index>>,
     id: usize,
 }
 
@@ -45,7 +52,7 @@ impl std::fmt::Debug for Stream {
     }
 }
 
-struct Reader(Arc<dyn Storage>, u64);
+pub(super) struct Reader(pub(super) Arc<dyn Storage>, pub(super) u64);
 impl Read for Reader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.0.read_at(buf, self.1)?;
@@ -62,8 +69,16 @@ impl Stream {
             file,
             codec,
             cache: cache.clone(),
+            #[cfg(feature = "s3")]
+            seek: None,
             id: state.streams,
         }
+    }
+
+    #[cfg(feature = "s3")]
+    pub fn indexed(mut self, idx: Option<Arc<super::seek::Index>>) -> Self {
+        self.seek = idx;
+        self
     }
 
     pub fn scan(&self, mut header: impl FnMut(&[u8])) -> Result<Vec<tar::Member>> {
@@ -92,6 +107,34 @@ impl Stream {
         let key = (self.id, index);
         if state.pages.contains_key(&key) {
             return Ok(&state.pages[&key]);
+        }
+        #[cfg(feature = "s3")]
+        if let Some(idx) = &self.seek {
+            let from = state
+                .cursor
+                .as_ref()
+                .filter(|c| c.id == self.id && c.next <= index)
+                .map_or(0, |c| c.next);
+            let previous = state
+                .resumed
+                .take()
+                .filter(|(id, _)| *id == self.id)
+                .map(|(_, r)| r);
+            let resume = match previous {
+                Some(r) if r.covers(index) => Some(r),
+                other => idx.lookup(index, from, &self.file, other)?,
+            };
+            if let Some(mut r) = resume {
+                let mut out = Vec::with_capacity(PAGE as usize);
+                r.read(index, &mut out)?;
+                state.resumed = Some((self.id, r));
+                if state.pages.len() == CAPACITY {
+                    let oldest = state.order.pop_front().unwrap();
+                    state.pages.remove(&oldest);
+                }
+                state.order.push_back(key);
+                return Ok(state.pages.entry(key).or_insert(out));
+            }
         }
         // Detach until success. Never reuse the stream after partial reads or errors.
         let mut cursor = match state.cursor.take() {

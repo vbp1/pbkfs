@@ -10,6 +10,8 @@ pub use archive::write_index;
 mod codecs;
 mod compressed;
 mod discovery;
+#[cfg(feature = "s3")]
+pub(crate) mod seek;
 pub(crate) use discovery::check_bound_scope;
 mod tar;
 pub(crate) use archive::ArchiveAttr;
@@ -59,7 +61,7 @@ impl Chain {
     }
 
     pub fn load_with_external(roots: &[PathBuf], allowed: &[PathBuf]) -> Result<Self> {
-        Self::load_selected(roots, allowed, None, None)
+        Self::load_selected(roots, allowed, None, None, None)
     }
 
     pub(crate) fn load_selected(
@@ -67,6 +69,7 @@ impl Chain {
         allowed: &[PathBuf],
         search: Option<&Path>,
         _bound_diff: Option<&Path>,
+        _seek: Option<(&Path, u64)>,
     ) -> Result<Self> {
         let search = search
             .map(|base| discovery::scope(base, roots))
@@ -102,6 +105,13 @@ impl Chain {
         };
         let mut layers = Vec::new();
         let cache = compressed::Cache::default();
+        #[cfg(feature = "s3")]
+        let cache = compressed::Cache(
+            cache.0,
+            _seek
+                .map(|(diff, n)| seek::Queue::new(diff, n, _bound_diff.is_some()))
+                .transpose()?,
+        );
         let mut catalog = None;
         let mut pending = roots.iter().rev().cloned().collect::<Vec<_>>();
         while let Some(path) = pending.pop() {

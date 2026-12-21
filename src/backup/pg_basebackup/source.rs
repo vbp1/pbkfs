@@ -129,6 +129,17 @@ impl Source {
     }
 
     #[cfg(feature = "s3")]
+    pub(crate) fn seek_indexes(&self) -> Vec<std::sync::Arc<super::seek::Index>> {
+        self.chain
+            .archives
+            .iter()
+            .flatten()
+            .flat_map(|a| &a.prefixes)
+            .filter_map(|p| p.index.clone())
+            .collect()
+    }
+
+    #[cfg(feature = "s3")]
     pub(crate) fn enable_prefixes(&self, diff: &Path, limit: u64, bound: bool) -> Result<()> {
         let streams = self
             .chain

@@ -504,7 +504,11 @@ fn case(lab: &mut Lab, format: Format, remote: bool, indexed: bool) -> Result<()
                     let entries = names(&lab.diff)?;
                     let prefixes = entries
                         .iter()
-                        .filter(|s| s.starts_with(".pbkfs-prefix-v1-"))
+                        .filter(|s| {
+                            [".pbkfs-prefix-v1-", ".pbkfs-seek-v1-", ".pbkfs-range-v1-"]
+                                .iter()
+                                .any(|tag| s.starts_with(tag))
+                        })
                         .collect::<Vec<_>>();
                     let metadata = entries
                         .iter()

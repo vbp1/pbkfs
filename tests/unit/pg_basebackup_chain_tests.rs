@@ -176,7 +176,7 @@ fn custom_wal_segment_crosses_log_id_independently_of_data_page() -> Result<()> 
 }
 
 fn discover(base: &Path, tip: &Path) -> Result<Chain> {
-    Chain::load_selected(&[tip.to_owned()], &[], Some(base), None)
+    Chain::load_selected(&[tip.to_owned()], &[], Some(base), None, None)
 }
 
 #[test]

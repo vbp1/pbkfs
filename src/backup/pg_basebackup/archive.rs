@@ -209,9 +209,12 @@ impl Archive {
             dirs,
             links,
             cache,
-            (names, |name: &str| -> Result<Arc<dyn Storage>> {
-                Ok(Arc::new(regular(&root.join(name))?))
-            }),
+            (
+                names,
+                |_: &mut Self, name: &str| -> Result<Arc<dyn Storage>> {
+                    Ok(Arc::new(regular(&root.join(name))?))
+                },
+            ),
         )?;
         Ok(archive)
     }
@@ -225,7 +228,7 @@ impl Archive {
         cache: &Cache,
         (mut names, mut open): (
             std::collections::BTreeSet<String>,
-            impl FnMut(&str) -> Result<Arc<dyn Storage>>,
+            impl FnMut(&mut Self, &str) -> Result<Arc<dyn Storage>>,
         ),
     ) -> Result<()> {
         let archive = self;
@@ -249,7 +252,7 @@ impl Archive {
                 "duplicate tar archive {stem}"
             );
             let path = root.join(&name);
-            let archive_file = open(&name)?;
+            let archive_file = open(archive, &name)?;
             let len = archive_file.size()?;
             let prefix = match stem {
                 "base" => PathBuf::new(),
@@ -287,7 +290,13 @@ impl Archive {
             archive.digest.update(Sha256::digest(name.as_bytes()));
             archive.digest.update(len.to_le_bytes());
             let archive_file = Arc::new(match codec {
-                Some(codec) => Backing::Compressed(Stream::new(archive_file, codec, cache)),
+                Some(codec) => {
+                    let stream = Stream::new(archive_file, codec, cache);
+                    #[cfg(feature = "s3")]
+                    let stream =
+                        stream.indexed(archive.prefixes.last().and_then(|p| p.index.clone()));
+                    Backing::Compressed(stream)
+                }
                 None => Backing::Direct(archive_file),
             });
             #[cfg(feature = "s3")]

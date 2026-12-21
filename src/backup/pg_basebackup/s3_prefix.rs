@@ -1,6 +1,9 @@
-//! Optional, mount-wide compressed prefix cache. Readers replay from offset
-//! zero; a sequential scan must never displace an earlier chunk.
+//! Optional mount-wide compressed cache. Keep prefixes for linear decoders
+//! and switch to recently used chunks on mounts with verified seek points.
+#[path = "s3_ranges.rs"]
+mod ranges;
 use super::*;
+use crate::backup::pg_basebackup::seek;
 use std::os::unix::fs::FileExt;
 use std::sync::OnceLock;
 
@@ -16,12 +19,14 @@ const STRIDE: u64 = HASH + CHUNK;
 pub(crate) struct Prefix {
     pub(super) name: String,
     size: u64,
+    pub(crate) index: Option<Arc<seek::Index>>,
     slot: OnceLock<Slot>,
 }
 
 #[derive(Debug)]
 struct Slot {
     path: PathBuf,
+    ranges: Option<Mutex<ranges::Ranges>>,
     budget: u64,
     pool: Arc<Mutex<Pool>>,
 }
@@ -93,8 +98,28 @@ impl Prefix {
         Arc::new(Self {
             name: format!("{NAME_PREFIX}{hash:x}"),
             size,
+            index: None,
             slot: OnceLock::new(),
         })
+    }
+
+    pub(super) fn cached(id: &str, key: &str, size: u64, codec: Codec, cache: &Cache) -> Arc<Self> {
+        let mut p = Self::new(id, key, size);
+        if let Some(queue) = &cache.1 {
+            let index = seek::Index::new(&p.name, size, codec, queue);
+            Arc::get_mut(&mut p).unwrap().index = Some(index);
+        }
+        p
+    }
+    pub(super) fn range_name(&self) -> String {
+        format!(
+            "{}{:x}",
+            ranges::PREFIX,
+            Sha256::digest(self.name.as_bytes())
+        )
+    }
+    pub(super) fn seek_name(&self) -> String {
+        format!("{}{:x}", seek::PREFIX, Sha256::digest(self.name.as_bytes()))
     }
 
     // Small streams take only what they need. Share the remaining space equally,
@@ -108,13 +133,25 @@ impl Prefix {
         streams.sort_by_key(|p| (p.size, &p.name));
         let paths: Vec<_> = streams.iter().map(|s| diff.join(&s.name)).collect();
         // Never silently exceed the declared limit or reclaim unrelated files.
-        let expected: HashSet<_> = paths.iter().collect();
+        let expected: HashSet<_> = paths
+            .iter()
+            .cloned()
+            .chain(
+                streams
+                    .iter()
+                    .flat_map(|p| [diff.join(p.seek_name()), diff.join(p.range_name())]),
+            )
+            .collect();
         for entry in fs::read_dir(diff)? {
             let entry = entry?;
-            if entry
-                .file_name()
-                .as_encoded_bytes()
-                .starts_with(NAME_PREFIX.as_bytes())
+            if [NAME_PREFIX, seek::PREFIX, ranges::PREFIX]
+                .iter()
+                .any(|prefix| {
+                    entry
+                        .file_name()
+                        .as_encoded_bytes()
+                        .starts_with(prefix.as_bytes())
+                })
             {
                 ensure!(
                     expected.contains(&entry.path()),
@@ -125,9 +162,27 @@ impl Prefix {
         }
         let pool = Arc::new(Mutex::new(Pool {
             active: true,
-            paths: paths.clone(),
+            paths: Vec::new(),
         }));
         let mut oversized = Vec::new();
+        for p in &streams {
+            if let Some(idx) = &p.index {
+                let path = diff.join(idx.name());
+                if !idx.restore(&path, bound)? {
+                    oversized.push(path);
+                }
+            }
+        }
+        if let Some(idx) = streams.iter().find_map(|p| p.index.as_ref()) {
+            remaining = idx.prefix_budget(
+                remaining.min(
+                    streams
+                        .iter()
+                        .map(|p| p.size.saturating_add(HASH * (1 + p.size.div_ceil(CHUNK))))
+                        .fold(0u64, u64::saturating_add),
+                ),
+            );
+        }
         for (i, (stream, path)) in streams.iter().zip(paths).enumerate() {
             let share = remaining / (streams.len() - i) as u64;
             let cost = stream
@@ -135,19 +190,38 @@ impl Prefix {
                 .saturating_add(HASH * (1 + stream.size.div_ceil(CHUNK)));
             let budget = share.min(cost);
             remaining -= budget;
+            let indexed = stream.index.as_ref().is_some_and(|idx| idx.has_points())
+                && budget >= HASH + ranges::WIDTH;
             if let Some(file) = open(&path)? {
                 ensure!(
                     bound,
                     "unexpected compressed cache in an unbound diff: {path:?}"
                 );
-                if file.metadata()?.len() > budget {
+                if indexed || file.metadata()?.len() > budget {
                     oversized.push(path.clone());
                 }
             }
+            let range_path = diff.join(stream.range_name());
+            let mut ranges = ranges::Ranges::default();
+            if let Some(f) = open(&range_path)? {
+                ensure!(
+                    bound,
+                    "unexpected compressed cache in an unbound diff: {range_path:?}"
+                );
+                let saved = ranges::Ranges::restore(&f, stream.size)?;
+                if !indexed || f.metadata()?.len() > budget {
+                    oversized.push(range_path.clone())
+                } else {
+                    ranges = saved;
+                }
+            }
+            let path = if indexed { range_path } else { path };
+            pool.lock().paths.push(path.clone());
             stream
                 .slot
                 .set(Slot {
                     path,
+                    ranges: indexed.then(|| Mutex::new(ranges)),
                     budget,
                     pool: pool.clone(),
                 })
@@ -175,12 +249,27 @@ impl Prefix {
         get: impl FnOnce(u64, usize) -> io::Result<Vec<u8>>,
         verify: impl FnOnce(&[u8]) -> io::Result<()>,
     ) -> io::Result<Vec<u8>> {
-        let Some(slot) = self.slot.get() else {
+        let Some(slot) = self
+            .slot
+            .get()
+            .filter(|_| self.index.as_ref().is_none_or(|idx| idx.activated()))
+        else {
             let data = get(start, len)?;
             verify(&data)?;
             return Ok(data);
         };
         let mut pool = slot.pool.lock();
+        if let Some(ranges) = slot.ranges.as_ref().filter(|_| pool.active) {
+            let mut ranges = ranges.lock();
+            if let Some(bytes) = ranges.read(&slot.path, start, len)? {
+                verify(&bytes)?;
+                return Ok(bytes);
+            }
+            let data = get(start, len)?;
+            verify(&data)?;
+            pool.write_result(ranges.store(&slot.path, slot.budget, start, &data))?;
+            return Ok(data);
+        }
         let pos = HASH + start / CHUNK * STRIDE;
         let take = slot.budget.saturating_sub(pos + HASH).min(len as u64) as usize;
         if !pool.active || take == 0 {

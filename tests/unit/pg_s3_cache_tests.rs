@@ -1,6 +1,27 @@
 use super::*;
 use tempfile::tempdir;
 
+#[test]
+fn ranges_evict_the_least_recently_read_chunk_and_check_bytes() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("cache");
+    let limit = HASH + 2 * ranges::WIDTH;
+    let mut slots = ranges::Ranges::default();
+    let full = vec![7; CHUNK as usize];
+    slots.store(&path, limit, 0, &full)?;
+    slots.store(&path, limit, CHUNK, &full)?;
+    assert_eq!(slots.read(&path, 0, full.len())?.unwrap(), full);
+    slots.store(&path, limit, 2 * CHUNK, &[9; 80])?;
+    assert_eq!(path.metadata()?.len(), limit);
+    let mut slots = ranges::Ranges::restore(&open(&path)?.unwrap(), 2 * CHUNK + 80)?;
+    assert!(slots.read(&path, CHUNK, full.len())?.is_none());
+    assert_eq!(slots.read(&path, 2 * CHUNK, 80)?.unwrap(), [9; 80]);
+    let f = File::options().write(true).open(&path)?;
+    FileExt::write_all_at(&f, &[0], HASH + 40)?;
+    assert!(slots.read(&path, 0, full.len()).is_err());
+    Ok(())
+}
+
 fn fill(p: &Prefix, start: u64, len: usize) -> io::Result<Vec<u8>> {
     p.chunk(start, len, |_, n| Ok(vec![42; n]), |_| Ok(()))
 }

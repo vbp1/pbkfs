@@ -23,6 +23,8 @@ pbkfs is a Rust FUSE filesystem that exposes a `pg_probackup` or PostgreSQL 17â€
 - Compression: `flate2`, `lz4_flex`, `zstd`.
 - Optional `s3` feature: `object_store` (AWS), Tokio and `futures-util` for
   object listing and range reads. `sha2` provides SHA-256 checksums.
+  The optional local seek index uses `miniz_oxide` block boundaries, `lz4_flex`
+  block dictionaries and `iluvatar` Zstandard checkpoints encoded by `bincode`.
 - Errors: `thiserror` (library), `anyhow` (boundaries/CLI).
 
 ## High-level components
@@ -99,6 +101,8 @@ control compatibility. Each delta file has its own version in its header.
 | Local S3 tar header cache | 1 | Versioned name. Rebuild, never upgrade. |
 | Local S3 validation records | 1 | Direct compressed layers only. Disposable. |
 | Local S3 compressed prefixes | 1 | Opt-in, per physical stream. Disposable. |
+| Local S3 seek records | 1 | Opt-in, bound to one compressed stream. Rebuild on codec state format changes. |
+| Local S3 compressed ranges | 1 | Opt-in, fixed-size slots; never convert a prefix in place. |
 | `.patch` | 2, 3 | The first `PATCH_LZ4` write upgrades that file to 3. |
 | `.full` | 1 | No change when a patch file upgrades. |
 
@@ -139,10 +143,13 @@ sequenceDiagram
     Worker->>Diff: Check for bound validation records
     Worker->>S3: Read missing recovery metadata
     Worker->>Worker: Validate chain, block maps and layer identities
-    Worker->>Diff: Check and publish binding v5 under lock
-    Worker->>Diff: Publish headers and validation records
     opt Explicit compressed cache limit
-        Worker->>Diff: Assign stream budgets and enable prefix reads
+        Worker->>Diff: Restore and budget local caches under the diff lock
+    end
+    Worker->>Diff: Check and publish binding v5 under lock
+    Worker->>Diff: Publish headers, validation records and worker files
+    opt Explicit compressed cache limit
+        Worker->>Diff: Enable local checkpoints and compressed data reads
     end
     Worker->>S3: Range GET with If-Match on demand
 ```
@@ -189,28 +196,72 @@ and incremental map construction consult these records. A miss reads the
 stream. Reject bad checksums or framing. Publish like header files, then
 drop these records before FUSE starts.
 
-`--s3-compressed-cache` enables persistent compressed prefixes after checking
-and binding the entire chain. Each `.pbkfs-prefix-v1-<digest>` identifies a
-physical archive by its layer inventory and key (for indexed reads, the URI,
-endpoint, index and object identity). Its header is SHA-256 of the filename.
-Each record stores SHA-256 over filename, little-endian u64 compressed offset
-and bytes, followed by up to 1 MiB of compressed bytes. The last record can
-be partial. Verify before use and fetch any missing suffix with If-Match.
-An indexed read also verifies the original SHA-256 over the assembled chunk.
-Local checksums detect corruption, not malicious replacement of a trusted diff.
+#### Local seek index and compressed data
 
-Allocate one byte budget across streams in increasing size order. Cap each
-share at the cost of storing that stream, including checksums. Reject
-unrelated v1 prefix files before trimming or publishing a binding. Remove files
-exceeding their new share under the diff lock. Extend only contiguous prefixes
-on demand. Sync each record; an interrupted write with invalid framing or
-checksum requires removing the affected cache while unmounted. On ENOSPC or
-EDQUOT writing a prefix, warn, disable the pool for this mount and release
-its files before logging. Warn for each failed removal without discarding
-verified reads. No other I/O failure permits fallback.
-Both caches use independent versioned filenames; old readers ignore them.
-Missing files require no migration or binding change. Neither cache is a
-source of truth for local writes.
+Only `--s3-compressed-cache` starts the [seek worker](src/backup/pg_basebackup/seek/queue.rs).
+The ordinary tar and recovery validation path is unchanged. For a fresh diff,
+feed the worker consecutive 1 MiB chunks starting at zero during the initial
+scan. For a bound diff, enable the feed only after validating the existing
+binding, restoring any indexes and allocating the budget. The worker has no
+storage client. Its restartable decoder and an independent ordinary decoder
+consume the same input. Compare decoded bytes before recording complete
+256 KiB pages. Include a page straddling a checkpoint in the preceding
+interval. Each resumed read verifies the requested page against its saved
+SHA-256 before inserting it in the decoded cache.
+
+Allow up to 48 queued input chunks and 16 MiB of staged records per mount.
+Keep preflight entirely in RAM. After writing the binding and required worker
+files (including PID, mount marker and initial statistics), an overflow writer can queue
+up to eight additional chunks and retain up to 64 MiB in anonymous files
+within the same disk budget. The limits exclude decoder workspaces and
+read-ahead. FUSE never waits for a checkpoint. Discontinuities, queue limits,
+excess decoder look-ahead or cancellation can leave only some intervals
+covered. Stop feeding on overflow; never fetch missing bytes to fill a gap.
+Cancel unfinished indexing at shutdown. Previously committed records remain
+usable. On ENOSPC or EDQUOT while indexing, stop indexing, warn and keep
+published records. Other worker errors propagate to the reader or shutdown.
+
+The stream identity includes layer inventory and key (for indexed S3 reads,
+URI, endpoint, index and object identity). The v1 prefix name incorporates
+that identity; seek and range names use SHA-256 of that name. With an explicit
+limit, reject unexpected chain files before trimming under the diff lock.
+Reserve existing and staged seek records first. Allocate up to three quarters
+of the remaining budget to compressed data, sharing it in increasing stream
+size order and capping each share at the cost of caching that stream. Leave
+room for new records and overflow. Count logical file lengths, including
+checksums. Remove files exceeding their new share. These caches use separate
+versioned names. Older v5 readers ignore the new files, so only a new reader
+can enforce the combined limit. No binding upgrade or change to deltas is
+needed. Rebuild missing files on demand; never upgrade them in place.
+
+- `.pbkfs-seek-v1-<digest>`: [append-only records](src/backup/pg_basebackup/seek/index.rs).
+  Four little-endian u64 fields (decoded position, compressed position,
+  packed snapshot size, page count), SHA-256 of filename, record position,
+  fields and body, then a Zstandard-compressed snapshot and one SHA-256 per
+  complete decoded page. Aim for 4 MiB intervals for gzip and LZ4 and 16 MiB
+  for Zstandard, increasing under pressure. Snapshots contain DEFLATE bit
+  state and history, LZ4 frame parameters and history, or serialized
+  `iluvatar` 0.7.0 state. Bump the filename version before changing the
+  serialization. Limit both the raw and packed snapshot to 32 MiB. Write
+  the first record to an anonymous file and publish by
+  linking it after sync. Publish subsequent intervals in memory only after
+  syncing the corresponding record. Reject truncated or corrupt records.
+- `.pbkfs-range-v1-<digest>`: stream with points and room for a full slot at
+  activation. SHA-256 of filename, then slots of little-endian u64 compressed
+  offset, SHA-256 of filename, slot number, offset and payload, and 1 MiB
+  payload capacity. The object size determines the final chunk length.
+  Reconstruct slots on remount. Evict by least recent access within a mount.
+- `.pbkfs-prefix-v1-<digest>`: otherwise extend a contiguous prefix on demand.
+  SHA-256 of filename followed by records of SHA-256 over filename, little-endian
+  u64 offset and bytes, and up to 1 MiB of payload. A partial record is valid
+  only at the end. Fetch a missing suffix with If-Match.
+
+Verify cached bytes before use and retain the original compressed chunk
+checksums when `pbkfs-index.json` exists. On ENOSPC or EDQUOT writing ranges
+or prefixes, disable that pool, release its files and warn. Local checksums
+detect corruption, not malicious replacement of a trusted diff. After an
+interrupted write, remove an invalid cache while unmounted. None of these
+files stores PostgreSQL changes.
 
 `src/storage` exposes positional reads and strict exact reads independently
 of FUSE. The optional S3 client creates a Tokio runtime **after** fork, pools
@@ -236,7 +287,8 @@ both tar terminators, exact decoded length and codec termination. Accept
 multiple gzip members (streamed WAL), one LZ4 frame or one Zstandard frame.
 A chain shares one forward decoder and a FIFO of 256 Ã— 256 KiB buffers keyed
 by archive ID and decoded page number. A miss behind the cursor or in another
-archive reopens a decoder at byte zero using positional reads. Only complete
+archive can use a verified S3 seek interval. Otherwise the decoder restarts
+at byte zero using positional reads. Only complete
 reads or clean EOF enter the cache. The decoded cache and local tar index
 live only for the mount. Persistent S3 header caches contain no decoder state.
 

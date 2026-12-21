@@ -1,8 +1,48 @@
 # Native backup qualification
 
+## Local seek indexes on S3, 2026-12-21
+
+PostgreSQL 18.6, loopback MinIO, direct FULL with fetched WAL, 700,000 rows
+(112 MiB relation). MinIO traced archive GETs separately during mount and
+when reading the relation's last 8 KiB. Each page was compared with the
+original relation after a checkpoint. The first mount used a 16 MiB limit
+and waited two seconds before reading. Four subsequent mounts reused the
+same diff: first and second reads with 16 MiB, option omitted with a dangling
+symlink in place of the seek file, and original seek file restored with the
+limit reduced to 1 MiB. The first read after remount used the seek index
+but had no cached ranges. The next remount reused the saved ranges.
+
+| Format | First scan GETs | Seek file (bytes) | Page GETs at 16 MiB | Warm ranges | Option omitted | Reduced to 1 MiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| gzip | 23 | 174513 | 1 | 0 | 20 | 1 |
+| LZ4 | 37 | 324313 | 1 | 0 | 32 | 1 |
+| Zstandard | 21 | 2226924 | 2 | 0 | 19 | 19 |
+
+All 15 pages matched. Each remount fetched the manifest and no archive bytes
+before the page read. The reduced limit retained the gzip and LZ4 seek files
+but removed the oversized Zstandard index. These are request counts for one
+layout, not measurements of mount latency or AWS performance.
+
+A separate first-mount test used a 21,558,938-byte Zstandard archive, a
+fresh diff per run and the same release executable. Time `mount --wait`
+through successful exit, excluding a one-second wait after readiness, a
+byte-checked read and unmount. Alternate a 16 MiB budget and no option.
+After one warmup pair, ten pairs gave medians of 201.0 ms without the option
+and 207.2 ms with it (+3.1%). Median paired overhead was 3.3%; 3 pairs
+exceeded 5% (maximum 11.8%). Each mount fetched 21 archive ranges, with
+no extra GETs for the worker. Index files varied in size; readiness does
+not imply full index coverage. These are loopback measurements, not SQL
+startup times or a latency guarantee.
+
+[Restart tests](../../tests/unit/pg_seek_tests.rs) disallow reads from byte
+zero, check continuous coverage after the first point and verify rejection
+of changed, truncated and misplaced records. [Queue tests](../../tests/unit/pg_seek_queue_tests.rs)
+check activation and overflow accounting. [Data cache tests](../../tests/unit/pg_s3_cache_tests.rs)
+check LRU eviction and payload corruption.
+
 ## Compressed S3 reads, 2026-12-21
 
-The S3 suite uses a 1 MiB chain limit with streamed WAL in each compressed
+The `f51dc69` S3 suite used a 1 MiB chain limit with streamed WAL in each compressed
 format, both with and without an index. With fetched WAL it omits the option
 and checks for the absence of prefix files. The direct gzip case corrupts
 one metadata cache, expects rejection without any writes, deletes that cache

@@ -115,7 +115,7 @@ fn mount_examples() -> String {
         "  Discover parents under an S3 prefix:
     pbkfs mount --wait --pg-basebackup s3://bucket/backups/I2 --backup-root s3://bucket/backups -D /mnt/pgdata -d /data/s3-diff
 
-  On remount, keep up to 2 GiB of compressed archive prefixes in this diff:
+  On remount, budget 2 GiB for seek indexes, spill and compressed data:
     pbkfs mount --wait --s3-compressed-cache 2GiB -D /mnt/pgdata -d /data/s3-diff
 
 S3 needs only LIST and GET. No upload is required. pbkfs-index.json is optional.

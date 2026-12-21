@@ -70,7 +70,34 @@ pub(super) fn validate(
         .chain(log.as_ref())
         .chain(caches)
     {
-        let location = worker_file(path)?;
+        #[cfg(feature = "s3")]
+        let inactive = args.s3_compressed_cache.is_none()
+            && caches.contains(path)
+            && path.file_name().is_some_and(|name| {
+                [
+                    b".pbkfs-seek-v1-".as_slice(),
+                    b".pbkfs-range-v1-",
+                    b".pbkfs-prefix-v1-",
+                ]
+                .iter()
+                .any(|tag| name.as_encoded_bytes().starts_with(tag))
+            });
+        #[cfg(not(feature = "s3"))]
+        let inactive = false;
+        // Never follow a disabled cache symlink. A worker destination still
+        // has to pass worker_file independently, including log aliases.
+        if inactive {
+            match fs::symlink_metadata(path) {
+                Ok(m) if m.is_symlink() => continue,
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+                _ => (),
+            }
+        }
+        let location = if inactive {
+            Location::resolve(path)?
+        } else {
+            worker_file(path)?
+        };
         protected.check_path(&location)?;
         for other in &checked {
             location.separate(other)?;
