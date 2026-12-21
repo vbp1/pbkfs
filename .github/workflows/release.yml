@@ -26,10 +26,10 @@ jobs:
         with:
           ref: ${{ env.RELEASE_TAG }}
 
-      - name: Set up Rust 1.85.1
+      - name: Set up Rust 1.100.1
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.85.1
+          toolchain: 1.100.1
 
       - name: Cache cargo build
         uses: actions/cache@v4
@@ -38,7 +38,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-linux-gnu-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-rust-1.100.1-cargo-linux-gnu-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Build release (static GNU)
         env:

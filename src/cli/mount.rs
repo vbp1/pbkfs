@@ -777,7 +777,7 @@ fn install_signal_handlers(write_fd: i32) -> std::io::Result<()> {
     for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGUSR1, libc::SIGUSR2] {
         unsafe {
             let mut action: libc::sigaction = std::mem::zeroed();
-            action.sa_sigaction = signal_handler as usize;
+            action.sa_sigaction = signal_handler as *const () as usize;
             action.sa_flags = 0;
             libc::sigemptyset(&mut action.sa_mask);
             if libc::sigaction(sig, &action, std::ptr::null_mut()) != 0 {

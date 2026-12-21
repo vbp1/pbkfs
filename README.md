@@ -8,7 +8,8 @@ pbkfs is a Rust FUSE filesystem that mounts pg_probackup backups as a PostgreSQL
 - Target platform: Linux with libfuse3-compatible tooling.
 
 ## Prerequisites
-- Rust 1.85.1 (pinned via `rust-toolchain.toml`).
+- Rust 1.100.1 for development and releases (pinned in `rust-toolchain.toml`).
+  The minimum supported Rust version is 1.85.1.
 - libfuse3 / FUSE userspace tools installed.
 - pg_probackup ≥ 2.5 with a populated `pbk_store`.
 - PostgreSQL 14–17 available for validation.

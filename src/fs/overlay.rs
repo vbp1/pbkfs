@@ -171,24 +171,21 @@ struct OverlayMetricsInner {
 
 impl OverlayMetricsInner {
     fn snapshot(&self) -> OverlayMetrics {
+        let delta_patch_count = self.delta_patch_count.load(Ordering::Relaxed);
+        let delta_patch_bytes = self.delta_patch_bytes.load(Ordering::Relaxed);
         OverlayMetrics {
             cache_hits: self.cache_hits.load(Ordering::Relaxed),
             cache_misses: self.cache_misses.load(Ordering::Relaxed),
             fallback_used: self.fallback_used.load(Ordering::Relaxed),
             blocks_copied: self.blocks_copied.load(Ordering::Relaxed),
             bytes_copied: self.bytes_copied.load(Ordering::Relaxed),
-            delta_patch_count: self.delta_patch_count.load(Ordering::Relaxed),
+            delta_patch_count,
             delta_full_count: self.delta_full_count.load(Ordering::Relaxed),
-            delta_patch_bytes: self.delta_patch_bytes.load(Ordering::Relaxed),
+            delta_patch_bytes,
             delta_patch_max_size: self.delta_patch_max_size.load(Ordering::Relaxed),
-            delta_patch_avg_size: {
-                let count = self.delta_patch_count.load(Ordering::Relaxed);
-                if count == 0 {
-                    0
-                } else {
-                    self.delta_patch_bytes.load(Ordering::Relaxed) / count
-                }
-            },
+            delta_patch_avg_size: delta_patch_bytes
+                .checked_div(delta_patch_count)
+                .unwrap_or(0),
             delta_bitmaps_loaded: self.delta_bitmaps_loaded.load(Ordering::Relaxed),
             delta_bitmaps_total_bytes: self.delta_bitmaps_total_bytes.load(Ordering::Relaxed),
             delta_punch_holes: self.delta_punch_holes.load(Ordering::Relaxed),
@@ -2999,9 +2996,7 @@ impl Overlay {
         }
 
         if !meta.is_file() {
-            return Err(
-                io::Error::new(io::ErrorKind::Other, "unsupported file type for copy-up").into(),
-            );
+            return Err(io::Error::other("unsupported file type for copy-up").into());
         }
 
         if top_layer.incremental {
@@ -3097,8 +3092,8 @@ impl Overlay {
             }
             CompressionAlgorithm::Lz4 => {
                 let bytes = fs::read(base_path)?;
-                let decompressed = lz4_flex::block::decompress_size_prepended(&bytes)
-                    .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+                let decompressed =
+                    lz4_flex::block::decompress_size_prepended(&bytes).map_err(io::Error::other)?;
                 if let Some(parent) = diff_path.parent() {
                     fs::create_dir_all(parent)?;
                 }
@@ -3134,7 +3129,7 @@ impl Overlay {
             CompressionAlgorithm::Lz4 => {
                 let bytes = fs::read(base_path)?;
                 lz4_flex::block::decompress_size_prepended(&bytes)
-                    .map_err(|e| io::Error::new(io::ErrorKind::Other, e).into())
+                    .map_err(|e| io::Error::other(e).into())
             }
             CompressionAlgorithm::Zstd => {
                 let reader = fs::File::open(base_path)?;
@@ -3220,11 +3215,7 @@ impl Overlay {
     ) -> Result<()> {
         let meta = fs::symlink_metadata(base_path)?;
         if !meta.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
-                "unsupported base type for incremental",
-            )
-            .into());
+            return Err(io::Error::other("unsupported base type for incremental").into());
         }
 
         if let Some(parent) = diff_path.parent() {
@@ -3371,10 +3362,11 @@ impl Overlay {
             }
             CompressionAlgorithm::Lz4 => {
                 lz4_flex::block::decompress(data, self.inner.block_size.get())
-                    .map_err(|e| io::Error::new(io::ErrorKind::Other, e).into())
+                    .map_err(|e| io::Error::other(e).into())
             }
-            CompressionAlgorithm::Zstd => zstd::stream::decode_all(data)
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, e).into()),
+            CompressionAlgorithm::Zstd => {
+                zstd::stream::decode_all(data).map_err(|e| io::Error::other(e).into())
+            }
         }
     }
 

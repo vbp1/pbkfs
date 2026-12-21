@@ -96,7 +96,7 @@ pub fn init_logging(config: LoggingConfig) -> Result<()> {
             let stdin = child
                 .stdin
                 .take()
-                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "missing stdin"))?;
+                .ok_or_else(|| std::io::Error::other("missing stdin"))?;
             drop(child);
             (BoxMakeWriter::new(std::sync::Mutex::new(stdin)), false)
         }

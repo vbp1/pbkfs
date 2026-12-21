@@ -137,7 +137,7 @@ fn concurrent_range_reads_are_consistent() -> pbkfs::Result<()> {
     let mut bytes = Vec::with_capacity(block_size * blocks);
     for i in 0..blocks {
         let fill = (i as u8).wrapping_add(1);
-        bytes.extend(std::iter::repeat(fill).take(block_size));
+        bytes.extend(std::iter::repeat_n(fill, block_size));
     }
     fs::write(base.path().join("data.bin"), &bytes)?;
 

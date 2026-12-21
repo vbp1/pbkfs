@@ -7,15 +7,25 @@ on:
       - main
 
 jobs:
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.85.1
+      - name: Check minimum supported Rust version
+        run: cargo +1.85.1 check --locked --all-targets --all-features
+
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Rust 1.85.1
+      - name: Set up Rust 1.100.1
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.85.1
+          toolchain: 1.100.1
           components: rustfmt, clippy
 
       - name: Ensure rustfmt and clippy components are installed
@@ -27,15 +37,15 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: ${{ runner.os }}-rust-1.85.1-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-rust-1.100.1-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-rust-1.85.1-cargo-registry-
+            ${{ runner.os }}-rust-1.100.1-cargo-registry-
 
       - name: Cache cargo target
         uses: actions/cache@v4
         with:
           path: target
-          key: ${{ runner.os }}-rust-1.85.1-cargo-target-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-rust-1.100.1-cargo-target-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Cargo fmt
         run: cargo fmt --all -- --check
@@ -49,6 +59,6 @@ jobs:
       - name: Cargo deny (advisories)
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
-          rust-version: 1.85.1
+          rust-version: 1.100.1
           command: check
           command-arguments: advisories
