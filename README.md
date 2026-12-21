@@ -91,6 +91,27 @@ pg_verifybackup /backups/FULL
 pg_verifybackup /backups/I1
 pg_verifybackup /backups/I2
 pbkfs mount --wait -D /mnt/pgdata -d /data/pbk_diff \
+  --pg-basebackup /backups/I2 --backup-root /backups
+```
+
+**Automatic selection.** Supply exactly one final backup below `--backup-root`.
+For an incremental backup, PBKFS searches that directory recursively, without
+following symlinks or descending into backup directories. Use a dedicated
+repository of verified, immutable layers. Each `backup_manifest` marks a layer.
+Discovery stops if a manifest cannot be read, its checksum fails or its lookup
+fields cannot be parsed. PBKFS matches the system identifier, parent timeline
+and start LSN, never directory names or dates.
+A missing or ambiguous parent stops the mount before any diff changes.
+
+The binding records the resolved chain, not the search root. On remount omit
+both flags. Repeating the command checks that the bound layers are below the
+root and end at the requested backup, without scanning for other parents.
+
+**Explicit selection.** For backups in different directories or duplicate
+copies of a parent, omit `--backup-root` and list the exact chain:
+
+```bash
+pbkfs mount --wait -D /mnt/pgdata -d /data/pbk_diff \
   --pg-basebackup /backups/FULL \
   --pg-basebackup /backups/I1 \
   --pg-basebackup /backups/I2
@@ -260,12 +281,16 @@ prefix and GetObject for its objects. Only use a trusted, immutable bucket.
    under those keys, not symlinks. Do not use custom links. For tar, upload
    all original archives and the manifest. Publish the JSON last, at the
    same level as `backup_manifest`, named `pbkfs-index.json`. Repeat for I1.
-3. Mount the complete ordered chain. Use ASCII letters, digits, `-._~` and
-   single separators in prefixes; omit the trailing slash.
+3. Supply the final layer and its search prefix, or list the complete chain
+   in order. Use ASCII letters, digits, `-._~` and single separators in
+   prefixes; omit the trailing slash. For automatic discovery, grant LIST
+   on the search prefix and GET on candidate manifests. The first mount of
+   an incremental lists the whole prefix and reads candidate manifests, not
+   unrelated archives or page data. Use a narrow prefix to limit this work.
 
 ```bash
-pbkfs mount --wait --pg-basebackup s3://my-backups/FULL \
-  --pg-basebackup s3://my-backups/I1 -D /mnt/pgdata -d /data/pbk_diff
+pbkfs mount --wait --pg-basebackup s3://my-backups/cluster/I1 \
+  --backup-root s3://my-backups/cluster -D /mnt/pgdata -d /data/pbk_diff
 # After unmounting, reuse with the same endpoint and credentials available:
 pbkfs mount --wait -D /mnt/pgdata -d /data/pbk_diff
 ```
@@ -322,7 +347,8 @@ validation and upgrade rules.
 - `mount`:
   - Both sources require `-D/--mnt-path` and `-d/--diff-dir`.
   - pg_probackup: `-B/--pbk-store`, plus `-I/--instance` and `-i/--backup-id` for a fresh diff.
-  - Native: repeat `--pg-basebackup PATH` in chain order; optional on reuse.
+  - Native: use `--pg-basebackup PATH --backup-root ROOT` for discovery or
+    repeat `--pg-basebackup PATH` in chain order. Omit both on reuse.
   - Mode: `--console` (foreground) vs default background; in background you can add `--wait` or `--timeout <sec>`.
   - Durability/perf: `--perf-unsafe` (skips fsync; leaves `.pbkfs-dirty` until unmount), `--no-wal` (pg_probackup only; WAL writes are virtual; diff dir becomes non-reusable).
   - Logging (background): `--log-file`, `--log-format text|json`, `--log-sink file|journald`, `--debug`.

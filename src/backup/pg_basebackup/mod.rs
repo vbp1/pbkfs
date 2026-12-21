@@ -9,6 +9,8 @@ pub use crate::storage::validate_s3_root;
 pub use archive::write_index;
 mod codecs;
 mod compressed;
+mod discovery;
+pub(crate) use discovery::check_bound_scope;
 mod tar;
 pub(crate) use archive::ArchiveAttr;
 use archive::{Archive, Input};
@@ -57,6 +59,17 @@ impl Chain {
     }
 
     pub fn load_with_external(roots: &[PathBuf], allowed: &[PathBuf]) -> Result<Self> {
+        Self::load_selected(roots, allowed, None)
+    }
+
+    pub(crate) fn load_selected(
+        roots: &[PathBuf],
+        allowed: &[PathBuf],
+        search: Option<&Path>,
+    ) -> Result<Self> {
+        let search = search
+            .map(|base| discovery::scope(base, roots))
+            .transpose()?;
         let remote = roots.iter().any(|path| is_remote(path));
         if remote {
             ensure!(allowed.is_empty(), "S3 does not accept --pg-external");
@@ -87,33 +100,65 @@ impl Chain {
             external: Vec::new(),
         };
         let mut layers = Vec::new();
-        let mut previous = None;
         let cache = compressed::Cache::default();
-        for (i, path) in roots.iter().enumerate() {
-            let root = canonical_root(path)
+        let mut catalog = None;
+        let mut pending = roots.iter().rev().cloned().collect::<Vec<_>>();
+        while let Some(path) = pending.pop() {
+            let root = canonical_root(&path)
                 .with_context(|| format!("invalid pg_basebackup root {}", path.display()))?;
             ensure!(
                 !chain.roots.contains(&root),
                 "duplicate backup root {}",
                 root.display()
             );
+            let (neighbor, last) = if search.is_some() {
+                (Neighbor::Child(layers.last()), layers.is_empty())
+            } else {
+                (Neighbor::Parent(layers.last()), pending.is_empty())
+            };
             let (inventory, layer, links, archive) = Inventory::load(
                 &root,
-                previous,
-                i + 1 == roots.len(),
+                neighbor,
+                last,
                 &targets,
                 &cache,
                 #[cfg(feature = "s3")]
                 &mut clients,
             )
             .with_context(|| format!("invalid pg_basebackup layer {}", root.display()))?;
-            previous = Some((layer.cluster, layer.wal));
+            if let (Some(base), Some(parent)) = (&search, layer.parent) {
+                let index = match &catalog {
+                    Some(index) => index,
+                    None => catalog.insert(
+                        discovery::Catalog::scan(
+                            base,
+                            #[cfg(feature = "s3")]
+                            &mut clients,
+                        )
+                        .with_context(|| format!("scan --backup-root {}", base.display()))?,
+                    ),
+                };
+                pending.push(
+                    index
+                        .find(layer.cluster.system_id, parent)
+                        .with_context(|| format!("resolve parent of {}", root.display()))?,
+                );
+            }
             chain.roots.push(root);
             chain.external.extend(links.external().cloned());
             chain.paths.push(links);
             chain.archives.push(archive);
             layers.push(layer);
             chain.inventories.push(inventory);
+        }
+        // Discovery walks backwards. Keep every per-layer array in FULL-first
+        // order for validation, binding, and page reconstruction.
+        if search.is_some() {
+            layers.reverse();
+            chain.roots.reverse();
+            chain.paths.reverse();
+            chain.archives.reverse();
+            chain.inventories.reverse();
         }
         chain.external.sort();
         for target in &targets {
@@ -191,8 +236,46 @@ fn open_input(path: &Path) -> io::Result<File> {
 struct Layer {
     cluster: Cluster,
     wal: WalRange,
+    parent: Option<postgres::Position>,
     identity: sha2::digest::Output<Sha256>,
     history: Option<postgres::History>,
+}
+
+// Explicit chains are read FULL first. Discovery starts at the requested
+// layer and checks each edge as soon as its parent has been read.
+enum Neighbor<'a> {
+    Parent(Option<&'a Layer>),
+    Child(Option<&'a Layer>),
+}
+
+impl Neighbor<'_> {
+    fn check(
+        self,
+        cluster: Cluster,
+        wal: WalRange,
+        parent: Option<postgres::Position>,
+    ) -> Result<()> {
+        let (cluster, wal, parent, previous) = match self {
+            Self::Parent(prev) => (cluster, wal, parent, prev.map(|p| (p.cluster, p.wal))),
+            Self::Child(Some(child)) => {
+                (child.cluster, child.wal, child.parent, Some((cluster, wal)))
+            }
+            Self::Child(None) => return Ok(()),
+        };
+        ensure!(parent == previous.map(|(_, range)| range.start),
+            "expected FULL then incremental backups in order: parent {parent:?}, previous {previous:?}");
+        if let Some((expected, range)) = previous {
+            ensure!(
+                cluster.compatible(expected),
+                "incompatible cluster: {cluster:?}, expected {expected:?}"
+            );
+            ensure!(
+                wal.follows(range),
+                "overlapping WAL ranges: parent {range:?}, child {wal:?}"
+            );
+        }
+        Ok(())
+    }
 }
 
 impl Layer {
@@ -263,7 +346,7 @@ impl std::fmt::Debug for Inventory {
 impl Inventory {
     fn load(
         root: &Path,
-        previous: Option<(Cluster, WalRange)>,
+        neighbor: Neighbor<'_>,
         last: bool,
         allowed: &HashSet<PathBuf>,
         cache: &compressed::Cache,
@@ -326,18 +409,7 @@ impl Inventory {
         )
         .context(MANIFEST)?;
         let parent = postgres::check_label(&label, wal).context(LABEL)?;
-        ensure!(parent == previous.map(|(_, range)| range.start),
-            "expected FULL then incremental backups in order: parent {parent:?}, previous {previous:?}");
-        if let Some((expected, range)) = previous {
-            ensure!(
-                cluster.compatible(expected),
-                "incompatible cluster: {cluster:?}, expected {expected:?}"
-            );
-            ensure!(
-                wal.follows(range),
-                "overlapping WAL ranges: parent {range:?}, child {wal:?}"
-            );
-        }
+        neighbor.check(cluster, wal, parent)?;
         if last {
             wal.check_segments(&files, cluster, open)?;
         }
@@ -378,6 +450,7 @@ impl Inventory {
         let layer = Layer {
             cluster,
             wal,
+            parent,
             identity: hash.finalize(),
             history,
         };

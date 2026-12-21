@@ -205,10 +205,32 @@ impl Cluster {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Hash)]
 pub(super) struct Position {
     timeline: u32,
     lsn: u64,
+}
+
+impl Position {
+    pub fn new(timeline: u32, start: &str) -> Result<Self> {
+        ensure!(timeline != 0, "invalid zero timeline");
+        Ok(Self {
+            timeline,
+            lsn: lsn(start)?,
+        })
+    }
+}
+
+impl std::fmt::Display for Position {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "timeline {}, LSN {:X}/{:X}",
+            self.timeline,
+            self.lsn >> 32,
+            self.lsn as u32
+        )
+    }
 }
 
 fn lsn(text: &str) -> Result<u64> {
@@ -335,10 +357,7 @@ impl WalRange {
             "WAL timeline {timeline}, expected {}",
             cluster.timeline
         );
-        let start = Position {
-            timeline,
-            lsn: lsn(start)?,
-        };
+        let start = Position::new(timeline, start)?;
         let end = lsn(end)?;
         ensure!(start.lsn < end, "invalid WAL range {start:?} to {end}");
         Ok(Self {

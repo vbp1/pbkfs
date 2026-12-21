@@ -324,9 +324,9 @@ def serve_s3(bucket):
         dest = f'lab/{BUCKET}'
         mc('ready', 'lab')
         mc('mb', dest)
-        mc('mirror', bucket, dest)
+        mc('mirror', bucket, f'{dest}/backups')
         yield
-        mc('mirror', dest, data / 'after')
+        mc('mirror', f'{dest}/backups', data / 'after')
         require(hashes(data / 'after') == hashes(bucket), 'S3 objects changed')
         require(server.poll() is None, f'minio exited: {server.returncode}')
     finally:
@@ -340,11 +340,14 @@ def serve_s3(bucket):
 
 
 def s3_uri(layer):
-    return f's3://{BUCKET}/{layer.name}'
+    return f's3://{BUCKET}/backups/{layer.name}'
 
 
-def mount_cmd(*layers):
+def mount_cmd(*layers, discover=False):
     chain = [arg for layer in layers for arg in ('--pg-basebackup', layer)]
+    if discover:
+        base = f's3://{BUCKET}/backups' if args.s3 else inputs
+        chain = ['--pg-basebackup', layers[-1], '--backup-root', base]
     return [pbkfs, 'mount', *chain, '-d', diff, '-D', mnt, '--wait']
 
 
@@ -377,11 +380,11 @@ def reap_rejected(existing):
             sleep(0.02)
 
 
-def s3_mount(*layers, reject=None, flags=()):
+def s3_mount(*layers, reject=None, flags=(), discover=False):
     binding = diff / '.pbkfs-binding.json'
     existing = children()  # minio belongs to serve_s3, not the failed launcher.
     before = binding.read_bytes() if reject or not layers else None
-    result = sp.run([*mount_cmd(*layers), *flags], env=s3_env, stdout=sp.PIPE, stderr=sp.STDOUT,
+    result = sp.run([*mount_cmd(*layers, discover=discover), *flags], env=s3_env, stdout=sp.PIPE, stderr=sp.STDOUT,
                     text=True, timeout=45 if reject else 180)
     output = redact(result.stdout)
     print(output, end='')
@@ -407,11 +410,11 @@ def s3_mount(*layers, reject=None, flags=()):
                 'S3 binding changed on remount')
 
 
-def mount(oid, *layers):
+def mount(oid, *layers, discover=False):
     if args.s3:
-        s3_mount(*(s3_uri(layer) for layer in layers))
+        s3_mount(*(s3_uri(layer) for layer in layers), discover=discover)
     else:
-        run(*mount_cmd(*layers))
+        run(*mount_cmd(*layers, discover=discover))
     require(mounts() == {mnt}, f'expected one mount, got {mounts()}')
     link = mnt / 'pg_tblspc' / oid
     require(not os.path.isabs(os.readlink(link)) and mnt in link.resolve(strict=True).parents,
@@ -459,7 +462,7 @@ def exercise(inc, plain_full, relation, major, stream):
     require((gold / 'pg_tblspc' / oid).samefile(target), f'wrong tablespace in {gold}')
     run('pg_verifybackup', gold)
     mode = (plain / 'restore.sh').stat().st_mode & 0o777 if args.plain else 0o700
-    mount(oid, full, inc)
+    mount(oid, full, inc, discover=stream)
     require((mnt / 'restore.sh').stat().st_mode & 0o777 == mode, 'restore.sh mode changed')
     if args.s3:
         # Nonsequential, unaligned reads across page boundaries before the full scan.

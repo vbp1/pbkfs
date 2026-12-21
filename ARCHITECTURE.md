@@ -194,9 +194,21 @@ does not prove they can read every file. See the
 
 ### Native PostgreSQL 17–19 source
 
-`src/backup/pg_basebackup/` is the native reader. Before creating worker files,
-`Chain::load` inventories each plain or tar directory and checks the manifest v2
-checksum, `PG_VERSION`, `backup_label`, `global/pg_control` CRC and geometry,
+`src/backup/pg_basebackup/` is the native reader. With `--backup-root` and a
+fresh diff, `discovery.rs` locates parents backwards from one requested layer.
+Only an incremental triggers the catalog scan. Catalog keys are the manifest
+system identifier, WAL timeline and start LSN. The child supplies the required
+parent position via `backup_label`. Local directory traversal and filtered S3
+LIST stop considering descendants once a layer manifest is found. A catalog
+entry is not proof of ancestry: each selected layer passes normal validation,
+including checks against the actual child, before following its own parent.
+Missing or multiple matches, repeated paths and invalid metadata abort the
+mount. Layer arrays are normalized to FULL-first order before history checks
+and binding. Reuse validates the recorded roots and identities without a
+repository scan. No new persistent fields or versions are needed.
+
+Before creating worker files, `Chain::load_selected` inventories each plain
+or tar directory and checks the manifest v2 checksum, `PG_VERSION`, `backup_label`, `global/pg_control` CRC and geometry,
 cluster identity, immediate parent start LSN and non-overlapping WAL ranges.
 `PG_VERSION` selects the x86-64 control layout, catalog version, CRC offset,
 WAL magic and flag mask in `postgres.rs`. PostgreSQL 19 adds SLRU geometry and

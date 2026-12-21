@@ -82,6 +82,14 @@ pub(crate) struct Clients {
 }
 impl Clients {
     pub(crate) fn inventory(&mut self, root: &Path) -> Result<Inventory> {
+        self.inventory_matching(root, |_| true)
+    }
+
+    pub(crate) fn inventory_matching(
+        &mut self,
+        root: &Path,
+        include: fn(&str) -> bool,
+    ) -> Result<Inventory> {
         let (bucket, prefix) = root_path(root)?
             .split_once('/')
             .context("missing S3 prefix")?;
@@ -102,7 +110,7 @@ impl Clients {
             })?;
             self.buckets.insert(bucket.to_owned(), Arc::new(client));
         }
-        self.buckets[bucket].inventory(prefix)
+        self.buckets[bucket].inventory(prefix, include)
     }
 }
 struct Client {
@@ -177,7 +185,7 @@ impl Client {
             endpoint,
         })
     }
-    fn inventory(self: &Arc<Self>, prefix: &str) -> Result<Inventory> {
+    fn inventory(self: &Arc<Self>, prefix: &str, include: fn(&str) -> bool) -> Result<Inventory> {
         let prefix = Key::parse(prefix)?;
         self.pool.rt.block_on(async {
             let mut list = self.store.list(Some(&prefix));
@@ -188,8 +196,11 @@ impl Client {
                     .location
                     .as_ref()
                     .strip_prefix(&base)
-                    .context("unexpected S3 prefix")?
-                    .to_owned();
+                    .context("unexpected S3 prefix")?;
+                if !include(key) {
+                    continue;
+                }
+                let key = key.to_owned();
                 let etag = meta.e_tag.context("S3 LIST missing ETag")?;
                 ensure!(
                     etag.len() > 2

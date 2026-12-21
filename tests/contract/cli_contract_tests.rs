@@ -416,6 +416,7 @@ fn mount_errors_for_unknown_store_layout() {
     // No backups/ directory and no backups.json file.
     let err = mount_guarded(MountArgs {
         pg_basebackup: vec![],
+        backup_root: None,
         pg_external: vec![],
         pbk_store: Some(store.path().to_path_buf()),
         mnt_path: Some(target.path().to_path_buf()),
@@ -455,6 +456,7 @@ fn mount_sets_and_enforces_no_wal_binding_flag() {
     let _env = EnvGuard::new("PG_PROBACKUP_BIN", Some("/nonexistent/pg_probackup"));
     let first = mount_guarded(MountArgs {
         pg_basebackup: vec![],
+        backup_root: None,
         pg_external: vec![],
         pbk_store: Some(store.path().to_path_buf()),
         mnt_path: Some(target.path().to_path_buf()),
@@ -488,6 +490,7 @@ fn mount_sets_and_enforces_no_wal_binding_flag() {
 
     let err = mount_guarded(MountArgs {
         pg_basebackup: vec![],
+        backup_root: None,
         pg_external: vec![],
         pbk_store: Some(store.path().to_path_buf()),
         mnt_path: Some(target.path().to_path_buf()),
@@ -566,6 +569,7 @@ JSON
 
         let ctx = pbkfs::cli::mount::mount(MountArgs {
             pg_basebackup: vec![],
+            backup_root: None,
             pg_external: vec![],
             pbk_store: Some(store.path().to_path_buf()),
             mnt_path: Some(target.path().to_path_buf()),
@@ -650,6 +654,7 @@ JSON
 
     let ctx = pbkfs::cli::mount::mount(MountArgs {
         pg_basebackup: vec![],
+        backup_root: None,
         pg_external: vec![],
         pbk_store: Some(store.path().to_path_buf()),
         mnt_path: Some(target.path().to_path_buf()),
@@ -809,6 +814,7 @@ fn mount_reuses_binding_with_diff_only_arguments() -> pbkfs::Result<()> {
 
         pbkfs::cli::mount::mount(MountArgs {
             pg_basebackup: vec![],
+            backup_root: None,
             pg_external: vec![],
             pbk_store: Some(store.path().to_path_buf()),
             mnt_path: Some(target.path().to_path_buf()),
@@ -874,6 +880,7 @@ fn mount_rejects_binding_mismatch_when_instance_differs() {
 
     let err = mount_guarded(MountArgs {
         pg_basebackup: vec![],
+        backup_root: None,
         pg_external: vec![],
         pbk_store: Some(store.path().to_path_buf()),
         mnt_path: Some(target.path().to_path_buf()),
@@ -921,6 +928,7 @@ fn mount_rejects_binding_mismatch_when_backup_differs() {
 
     let err = mount_guarded(MountArgs {
         pg_basebackup: vec![],
+        backup_root: None,
         pg_external: vec![],
         pbk_store: Some(store.path().to_path_buf()),
         mnt_path: Some(target.path().to_path_buf()),
@@ -971,6 +979,7 @@ fn mount_rejects_binding_mismatch_when_store_differs() {
 
     let err = mount_guarded(MountArgs {
         pg_basebackup: vec![],
+        backup_root: None,
         pg_external: vec![],
         pbk_store: Some(store_actual.path().to_path_buf()),
         mnt_path: Some(target.path().to_path_buf()),
@@ -1131,6 +1140,7 @@ fn mount_rejects_corrupt_chain_without_force() {
 
         pbkfs::cli::mount::mount(MountArgs {
             pg_basebackup: vec![],
+            backup_root: None,
             pg_external: vec![],
             pbk_store: Some(store.path().to_path_buf()),
             mnt_path: Some(target.path().to_path_buf()),
@@ -1174,6 +1184,7 @@ fn mount_allows_corrupt_chain_with_force() -> pbkfs::Result<()> {
 
         pbkfs::cli::mount::mount(MountArgs {
             pg_basebackup: vec![],
+            backup_root: None,
             pg_external: vec![],
             pbk_store: Some(store.path().to_path_buf()),
             mnt_path: Some(target.path().to_path_buf()),
@@ -1361,6 +1372,32 @@ fn native_validation_precedes_worker_files_and_stale_recovery() -> pbkfs::Result
             .output()
     };
     for mode in ["--console", "--wait"] {
+        for options in [
+            &["--backup-root", "/repo"][..],
+            &["--backup-root", "/repo", "-B", "/store"],
+            &[
+                "--backup-root",
+                "/repo",
+                "--pg-basebackup",
+                "a",
+                "--pg-basebackup",
+                "b",
+            ],
+            &[
+                "--backup-root",
+                "s3://bucket/repo",
+                "--pg-basebackup",
+                "/local",
+            ],
+        ] {
+            let out = invoke(mode, options)?;
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !out.status.success() && err.contains("--backup-root"),
+                "{err}"
+            );
+            assert!(!diff.exists() && !log.exists());
+        }
         for extra in [
             &["--no-wal"][..],
             &["-B", "/store"],

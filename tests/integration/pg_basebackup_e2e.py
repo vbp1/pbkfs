@@ -309,8 +309,10 @@ class Mount:
         self.diff = root / name
         self.diff.mkdir()
 
-    def start(self, sources=(), console=False):
+    def start(self, sources=(), console=False, backup_root=None):
         args = mount_cmd(self.target, self.diff, sources, console)
+        if backup_root is not None:
+            args.extend(["--backup-root", backup_root])
         if console:
             self.process = sp.Popen(args, start_new_session=True)
 
@@ -397,6 +399,16 @@ def invalid_mount(mount, label, sources, *extra, console=False):
 def failures(root, chain, foreign, hot):
     full, i1, i2 = chain
     check = Mount(root, "invalid")
+    search = root / "search"
+    search.mkdir()
+    tip = search / "tip"
+    shutil.copytree(i2, tip)
+    invalid_mount(check, "missing discovered parent", [tip], "--backup-root", search)
+    for name in ("one", "two"):
+        (search / name).mkdir()
+        shutil.copyfile(i1 / "backup_manifest", search / name / "backup_manifest")
+    invalid_mount(check, "ambiguous discovered parent", [tip], "--backup-root", search, console=True)
+    shutil.rmtree(search)
     invalid_mount(check, "no FULL", [i1, i2])
     invalid_mount(check, "missing parent", [full, i2], "--force", console=True)
     invalid_mount(check, "different cluster", [foreign, i1, i2], "--force")
@@ -557,12 +569,19 @@ def exercise(root, large, fusermount, promote):
     gold = root / "gold"
     run("pg_combinebackup", "-o", gold, *chain)
     run("pg_verifybackup", gold)
-    for name, sources, reference in [("single", chain[:1], chain[0]), ("bytes", chain, gold)]:
+    for name, sources, reference in [("single", chain[:1], chain[0]), ("bytes", chain, gold),
+                                     ("discover", chain[-1:], gold)]:
         probe = Mount(root, name)
-        probe.start(sources, console=True)
+        probe.start(sources, console=True, backup_root=inputs if name == "discover" else None)
         probe.stat()
         compare(reference, probe.target, probe.diff)
         probe.stop()
+        if name == "discover":
+            record = json.loads((probe.diff / ".pbkfs-binding.json").read_bytes())
+            require(record["source"]["roots"] == list(map(str, chain)), "wrong discovered chain")
+            invalid_mount(probe, "bound tip mismatch", chain[:1], "--backup-root", inputs)
+            probe.start(sources, backup_root=inputs)
+            probe.stop()
         if name == "bytes":
             binding = probe.diff / ".pbkfs-binding.json"
             saved = binding.read_bytes()

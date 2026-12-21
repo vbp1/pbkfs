@@ -12,13 +12,13 @@ use super::{crc32c::crc32c, CONTROL, LABEL, MANIFEST, VERSION};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Manifest {
+struct Manifest<F> {
     #[serde(rename = "PostgreSQL-Backup-Manifest-Version")]
     version: u32,
     #[serde(rename = "System-Identifier")]
     system_id: u64,
     #[serde(rename = "Files")]
-    files: Vec<Entry>,
+    files: F,
     #[serde(rename = "WAL-Ranges")]
     ranges: [Range; 1],
     #[serde(rename = "Manifest-Checksum")]
@@ -109,15 +109,7 @@ fn check_digest(name: &str, algorithm: &str, checksum: &str, data: Option<&[u8]>
     Ok(())
 }
 
-pub(super) fn validate(
-    raw: &[u8],
-    (files, links): (&HashMap<PathBuf, u64>, &super::Links),
-    cluster: Cluster,
-    version: &[u8],
-    control: &[u8],
-    label: &[u8],
-    history: Option<&(String, Vec<u8>)>,
-) -> Result<WalRange> {
+fn parse<F: serde::de::DeserializeOwned>(raw: &[u8]) -> Result<Manifest<F>> {
     // The only bytes not covered by the digest must be the checksum line.
     let text = std::str::from_utf8(raw)?;
     let (prefix, tail) = text
@@ -129,7 +121,7 @@ pub(super) fn validate(
         tail == format!("\"Manifest-Checksum\": \"{hash:x}\"}}"),
         "manifest SHA256 checksum mismatch"
     );
-    let manifest: Manifest = serde_json::from_str(text)?;
+    let manifest: Manifest<F> = serde_json::from_str(text)?;
     ensure!(
         manifest.version == 2,
         "expected manifest v2, got {}",
@@ -139,6 +131,29 @@ pub(super) fn validate(
         manifest.checksum == format!("{hash:x}"),
         "invalid Manifest-Checksum"
     );
+    Ok(manifest)
+}
+
+// Do not allocate a file inventory for every unrelated backup under the root.
+pub(super) fn key(raw: &[u8]) -> Result<(u64, super::postgres::Position)> {
+    let manifest = parse::<serde::de::IgnoredAny>(raw)?;
+    let [range] = manifest.ranges;
+    Ok((
+        manifest.system_id,
+        super::postgres::Position::new(range.timeline, &range.start)?,
+    ))
+}
+
+pub(super) fn validate(
+    raw: &[u8],
+    (files, links): (&HashMap<PathBuf, u64>, &super::Links),
+    cluster: Cluster,
+    version: &[u8],
+    control: &[u8],
+    label: &[u8],
+    history: Option<&(String, Vec<u8>)>,
+) -> Result<WalRange> {
+    let manifest = parse::<Vec<Entry>>(raw)?;
     ensure!(
         manifest.system_id == cluster.system_id,
         "System-Identifier {} does not match pg_control {}",

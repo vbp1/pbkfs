@@ -1,5 +1,22 @@
 # Native backup qualification
 
+## Automatic chain selection, 2026-12-21
+
+On offload, four real FUSE runs used PostgreSQL 18.6 and the same Rust 1.85.1
+debug binary with `s3` enabled. The plain `pg_basebackup_e2e.py` promotion
+case mounted FULL → I1 → I2 both explicitly and via I2 plus `--backup-root`.
+Both mounts matched `pg_combinebackup` (999 files, 325,848,262 bytes, excluding
+the generated manifest). The discovered binding contained the ordered chain.
+Repeating the command worked. A different tip, missing parent or ambiguous
+parent failed without changing the diff.
+
+The `pg_tar_e2e.py` cases covered local Zstandard, MinIO plain and MinIO
+Zstandard. They used explicit selection for fetched WAL and discovery for
+streamed WAL. Comparison with the reference, WAL recovery, SQL, writes,
+restart, remount and unchanged source content passed. Nested S3 manifest
+keys were tested separately in a unit test. AWS S3 and other PostgreSQL
+versions were not part of this discovery run.
+
 ## PostgreSQL 17–19, 2026-12-21
 
 Linux x86-64, Rust 1.85.1 release build, real FUSE on offload. Each run used

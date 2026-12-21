@@ -91,6 +91,11 @@ pub struct MountArgs {
     #[arg(long = "pg-basebackup", value_name = "PATH")]
     pub pg_basebackup: Vec<PathBuf>,
 
+    /// Find parents recursively below this directory or s3://bucket/prefix.
+    /// Supply exactly one --pg-basebackup (the final backup under this root).
+    #[arg(long, value_name = "PATH")]
+    pub backup_root: Option<PathBuf>,
+
     /// Allow an additional external pg_basebackup link target (file or directory).
     /// Repeat for each target. Standard pg_tblspc and pg_wal targets are automatic.
     #[arg(long = "pg-external", value_name = "PATH")]
@@ -333,6 +338,10 @@ fn prepare(mut args: MountArgs, diff: PathBuf, previous: Option<Binding>) -> Res
     let files = args.daemon_defaults()?;
     let host = std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown".into());
     let pid = process::id() as i32;
+    ensure!(
+        args.backup_root.is_none() || args.pg_basebackup.len() == 1,
+        "--backup-root requires exactly one --pg-basebackup (the final backup)"
+    );
     let native =
         !args.pg_basebackup.is_empty() || matches!(&previous, Some(Binding::PgBasebackup(_)));
     ensure!(
@@ -352,9 +361,19 @@ fn prepare(mut args: MountArgs, diff: PathBuf, previous: Option<Binding>) -> Res
             }
             None => None,
         };
-        let roots = match existing {
-            Some(b) if args.pg_basebackup.is_empty() => &b.source.roots,
-            _ => &args.pg_basebackup,
+        // A bound diff must never rediscover a different chain or issue S3
+        // requests outside its saved prefixes, even when repeating the command.
+        let (roots, search) = match (existing, args.backup_root.as_deref()) {
+            (Some(b), Some(base)) => {
+                crate::backup::pg_basebackup::check_bound_scope(
+                    base,
+                    &args.pg_basebackup,
+                    &b.source.roots,
+                )?;
+                (&b.source.roots, None)
+            }
+            (Some(b), None) if args.pg_basebackup.is_empty() => (&b.source.roots, None),
+            (_, search) => (&args.pg_basebackup, search),
         };
         let allowed = match existing {
             Some(b) if args.pg_external.is_empty() => &b.source.external,
@@ -368,7 +387,7 @@ fn prepare(mut args: MountArgs, diff: PathBuf, previous: Option<Binding>) -> Res
                     .any(|p| crate::backup::pg_basebackup::is_remote(p)),
             "--perf-unsafe is not supported for pg_basebackup_s3"
         );
-        let source = Source::new(Chain::load_with_external(roots, allowed)?)?;
+        let source = Source::new(Chain::load_selected(roots, allowed, search)?)?;
         let chain = source.chain();
         let binding = if let Some(b) = existing {
             b.validate_chain_with_external(chain.roots(), chain.identity(), chain.external())?;

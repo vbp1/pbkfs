@@ -175,6 +175,121 @@ fn custom_wal_segment_crosses_log_id_independently_of_data_page() -> Result<()> 
     Ok(())
 }
 
+fn discover(base: &Path, tip: &Path) -> Result<Chain> {
+    Chain::load_selected(&[tip.to_owned()], &[], Some(base))
+}
+
+#[test]
+fn discovery_uses_cluster_timeline_and_lsn_not_path_order() -> Result<()> {
+    let (tmp, mut roots) = fixture(4);
+    let base = tmp.path();
+    for (path, name) in roots.iter_mut().zip(["2026/z", "b", "2026/a", "last"]) {
+        let dest = base.join(name);
+        fs::create_dir_all(dest.parent().unwrap())?;
+        fs::rename(&*path, &dest)?;
+        *path = dest;
+    }
+    let manifest = fs::read_to_string(roots[1].join(MANIFEST))?;
+    let body = manifest.split_once("\"Manifest-Checksum\"").unwrap().0;
+    for (dir, other) in [
+        ("foreign", body.replace(&SYSTEM.to_string(), "42")),
+        ("sibling", body.replace("\"Timeline\":1", "\"Timeline\":2")),
+    ] {
+        fs::create_dir(base.join(dir))?;
+        sign(&base.join(dir), &other);
+    }
+    symlink(&roots[1], base.join("alias"))?;
+    for (i, tip) in roots.iter().enumerate() {
+        let manual = Chain::load(&roots[..=i])?;
+        let found = discover(base, tip)?;
+        assert_eq!(found.roots(), manual.roots());
+        assert_eq!(found.identity(), manual.identity());
+        check_bound_scope(base, std::slice::from_ref(tip), found.roots())?;
+    }
+    assert!(check_bound_scope(base, &roots[1..2], &roots).is_err());
+    assert!(check_bound_scope(&base.join("2026"), &roots[2..3], &roots[..3]).is_err());
+    assert!(discover(&base.join("2026"), &roots[1]).is_err());
+    Ok(())
+}
+
+#[test]
+fn discovery_does_not_guess_or_skip_broken_manifests() -> Result<()> {
+    let (tmp, roots) = fixture(3);
+    let base = tmp.path();
+    let tip = &roots[2];
+    let copy = base.join("copy");
+    fs::create_dir(&copy)?;
+    let duplicate = copy.join(MANIFEST);
+    let original = roots[1].join(MANIFEST);
+    fs::copy(&original, &duplicate)?;
+    let failure = || format!("{:#}", discover(base, tip).unwrap_err());
+    let error = failure();
+    assert!(
+        error.contains("ambiguous parent")
+            && error.contains("LSN 0/2000028")
+            && error.contains("copy"),
+        "{error}"
+    );
+    Chain::load(&roots)?;
+    fs::write(&duplicate, "invalid")?;
+    assert!(failure().contains("invalid backup_manifest"));
+    // No search is necessary for a FULL, even in a damaged repository.
+    discover(base, &roots[0])?;
+    fs::remove_file(&duplicate)?;
+    symlink(&original, &duplicate)?;
+    assert!(failure().contains("regular file"));
+    fs::remove_file(duplicate)?;
+    fs::remove_file(original)?;
+    assert!(failure().contains("missing parent"));
+    Ok(())
+}
+
+#[test]
+fn discovery_rejects_a_cycle_and_revalidates_the_selected_parent() -> Result<()> {
+    let (tmp, roots) = fixture(2);
+    let label = roots[1].join(LABEL);
+    let raw = fs::read_to_string(&label)?;
+    fs::write(&label, raw.replace("0/1000028", "0/2000028"))?;
+    refresh(&roots);
+    let failure = || format!("{:#}", discover(tmp.path(), &roots[1]).unwrap_err());
+    assert!(failure().contains("duplicate backup root"));
+    fs::write(label, raw)?;
+    refresh(&roots);
+    fs::write(roots[0].join(CONTROL), b"bad")?;
+    assert!(failure().contains(CONTROL));
+    Ok(())
+}
+
+#[cfg(feature = "s3")]
+#[test]
+fn discovery_ignores_nested_manifest_objects_but_not_sibling_layers() {
+    let keys = std::collections::BTreeMap::from([
+        ("cluster/full/backup_manifest".to_owned(), ()),
+        ("cluster/full/archive/saved/backup_manifest".to_owned(), ()),
+        ("cluster/full2/backup_manifest".to_owned(), ()),
+    ]);
+    assert!(!discovery::nested("cluster/full", &keys));
+    assert!(discovery::nested("cluster/full/archive/saved", &keys));
+    assert!(!discovery::nested("cluster/full2", &keys));
+}
+
+#[test]
+fn discovery_restricts_s3_to_the_requested_prefix_before_io() {
+    let base = Path::new("s3://bucket/store");
+    let roots = [base.join("x/full"), base.join("tip")];
+    check_bound_scope(base, &roots[1..], &roots).unwrap();
+    for name in [
+        "s3://bucket/store2/last",
+        "s3://other/store/last",
+        "s3://bucket/store/../last",
+        "/local",
+    ] {
+        let err = discover(base, Path::new(name)).unwrap_err();
+        assert!(!format!("{err:#}").contains("S3 support requires"));
+        assert!(discovery::scope(base, &[name.into()]).is_err());
+    }
+}
+
 #[test]
 fn canonical_roots_and_bound_metadata_in_input_order() {
     let (_tmp, mut roots) = fixture(3);
@@ -248,8 +363,16 @@ fn history_must_cover_every_ancestor_and_is_bound_to_the_diff() {
     let valid = "# branch history\n1\t0/2000000\tpromotion\n\n3 0/3000000\n";
     fs::write(&history, valid).unwrap();
     let before = Chain::load(&roots).unwrap();
+    assert_eq!(
+        discover(_tmp.path(), &roots[2]).unwrap().identity(),
+        before.identity()
+    );
     fs::write(&intermediate, "1 0/2000001\n").unwrap();
     rejected(&roots, "conflicting timeline history");
+    assert!(
+        format!("{:#}", discover(_tmp.path(), &roots[2]).unwrap_err())
+            .contains("conflicting timeline history")
+    );
     fs::write(
         &intermediate,
         "# branch history\n1\t0/2000000\tafter LSN 0/2000000\n",
