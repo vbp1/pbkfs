@@ -458,9 +458,10 @@ fn s3_cli_preserves_order_and_rejects_invalid_remounts_before_loading_layers() -
             "--pg-basebackup",
             "s3://bucket/inc",
         ])?;
-        let Command::Mount(mut args) = cli.command else {
+        let Command::Mount(args) = cli.command else {
             panic!()
         };
+        let mut args = *args;
         first.validate_chain(&args.pg_basebackup, &first.source.identity)?;
         args.diff_dir = Some(root.path().into());
         args.mnt_path = Some(target.path().into());

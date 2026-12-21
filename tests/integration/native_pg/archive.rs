@@ -302,6 +302,7 @@ fn exercise(
     relation: &Path,
     stream: bool,
     mode: u32,
+    cache: bool,
 ) -> Result<()> {
     let binding = lab.diff.join(BINDING);
     let mount = |remount: bool| -> Result<Worker> {
@@ -319,6 +320,9 @@ fn exercise(
         } else {
             lab.mount_cmd(roots, false)
         };
+        if cache {
+            cmd.args(["--s3-compressed-cache", "1MiB"]);
+        }
         let saved = remount.then(|| record(&binding)).transpose()?;
         let worker = lab.mount(&mut cmd)?;
         if let Some(server) = &lab.server {
@@ -494,7 +498,54 @@ fn case(lab: &mut Lab, format: Format, remote: bool, indexed: bool) -> Result<()
             minio::serve(
                 lab,
                 |lab| {
-                    exercise(lab, &roots, &gold, &relation, stream, mode)?;
+                    let compressed = format.codec().is_some();
+                    let cache = compressed && stream;
+                    exercise(lab, &roots, &gold, &relation, stream, mode, cache)?;
+                    let entries = names(&lab.diff)?;
+                    let prefixes = entries
+                        .iter()
+                        .filter(|s| s.starts_with(".pbkfs-prefix-v1-"))
+                        .collect::<Vec<_>>();
+                    let metadata = entries
+                        .iter()
+                        .filter(|s| s.starts_with(".pbkfs-meta-v1-"))
+                        .collect::<Vec<_>>();
+                    ensure!(
+                        metadata.len() == if compressed && !indexed { 2 } else { 0 },
+                        "wrong metadata cache count"
+                    );
+                    ensure!(
+                        cache != prefixes.is_empty(),
+                        "wrong compressed prefix cache count"
+                    );
+                    let mut used = 0;
+                    for p in &prefixes {
+                        used += fs::metadata(lab.diff.join(p))?.len();
+                    }
+                    ensure!(
+                        used <= 1 << 20,
+                        "compressed cache exceeds chain limit: {used}"
+                    );
+                    if cache && !indexed && format == Gzip {
+                        let path = lab.diff.join(metadata[0]);
+                        let mut bad = fs::read(&path)?;
+                        bad[0] ^= 1;
+                        fs::write(&path, bad)?;
+                        lab.reject(
+                            &mut lab.mount_cmd(&[], false),
+                            "invalid metadata cache checksum",
+                        )?;
+                        fs::remove_file(&path)?;
+                        let worker = lab.mount(&mut lab.mount_cmd(&[], false))?;
+                        let pg = lab.start(&lab.mnt, "")?;
+                        check_sample(lab, true)?;
+                        stop(pg, libc::SIGINT)?;
+                        lab.unmount(worker)?;
+                        ensure!(
+                            path.is_file() && prefixes.iter().all(|p| lab.diff.join(p).is_file()),
+                            "remount lost caches"
+                        );
+                    }
                     if !indexed && format == Plain && stream {
                         lab.server
                             .as_ref()
@@ -546,7 +597,7 @@ fn case(lab: &mut Lab, format: Format, remote: bool, indexed: bool) -> Result<()
                 },
             )?;
         } else {
-            exercise(lab, &local, &gold, &relation, stream, mode)?;
+            exercise(lab, &local, &gold, &relation, stream, mode, false)?;
         }
         lab.cleanup()?;
         before.check(&lab.inputs)?;

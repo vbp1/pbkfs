@@ -7,6 +7,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 
+#[path = "s3_metadata.rs"]
+mod metadata;
+pub(super) use metadata::Metadata;
+
+#[path = "s3_prefix.rs"]
+mod prefix;
+pub(in crate::backup::pg_basebackup) use prefix::Prefix;
+
 const CHUNK: u64 = 1024 * 1024;
 const MAX_INDEX: usize = 128 * 1024 * 1024;
 const NAME: &str = "pbkfs-index.json";
@@ -168,7 +176,7 @@ pub fn write_index(root: &Path, mut out: impl Write) -> Result<()> {
     for (rel, size) in files {
         let name = path_name(&rel)?;
         let (key, offset) = match open(&rel)? {
-            Input::Member(m) => (m.key.to_string(), m.offset),
+            Input::Member(m, _) => (m.key.to_string(), m.offset),
             Input::Plain(_) => (name.to_owned(), 0),
         };
         ordered.push((key, offset, rel, size));
@@ -243,7 +251,9 @@ struct Object {
     last: Arc<Mutex<Option<Chunk>>>,
     key: String,
     remote: Remote,
-    desc: Descriptor,
+    len: u64,
+    hashes: Option<Vec<String>>,
+    prefix: Option<Arc<Prefix>>,
 }
 impl std::fmt::Debug for Object {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -252,10 +262,10 @@ impl std::fmt::Debug for Object {
 }
 impl Storage for Object {
     fn size(&self) -> io::Result<u64> {
-        Ok(self.desc.len)
+        Ok(self.len)
     }
     fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
-        if offset >= self.desc.len || buf.is_empty() {
+        if offset >= self.len || buf.is_empty() {
             return Ok(0);
         }
         let start = offset / CHUNK * CHUNK;
@@ -264,14 +274,29 @@ impl Storage for Object {
             .as_ref()
             .is_none_or(|c| c.key != self.key || c.start != start)
         {
-            let len = (self.desc.len - start).min(CHUNK) as usize;
-            let data = self.remote.range(start, len).map_err(io::Error::other)?;
-            if data.len() != len || digest(&data) != self.desc.hashes[(start / CHUNK) as usize] {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("S3 SHA256 mismatch for {} at {start}", self.key),
-                ));
-            }
+            let len = (self.len - start).min(CHUNK) as usize;
+            let get = |pos, n| self.remote.range(pos, n).map_err(io::Error::other);
+            let verify = |data: &[u8]| {
+                if data.len() != len
+                    || self
+                        .hashes
+                        .as_ref()
+                        .is_some_and(|hashes| digest(data) != hashes[(start / CHUNK) as usize])
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("S3 SHA256 mismatch for {} at {start}", self.key),
+                    ));
+                }
+                Ok(())
+            };
+            let data = if let Some(prefix) = &self.prefix {
+                prefix.chunk(start, len, get, verify)?
+            } else {
+                let data = get(start, len)?;
+                verify(&data)?;
+                data
+            };
             *cached = Some(Chunk {
                 key: self.key.clone(),
                 start,
@@ -338,42 +363,53 @@ impl Headers {
 }
 
 impl Archive {
-    pub(in crate::backup::pg_basebackup) fn header_name(&self) -> Option<&str> {
-        self.headers.as_ref().map(|h| h.name.as_str())
+    pub(in crate::backup::pg_basebackup) fn cache_paths(&self, diff: &Path) -> Vec<PathBuf> {
+        self.headers
+            .iter()
+            .map(|h| diff.join(&h.name))
+            .chain(self.metadata.iter().map(|m| diff.join(&m.name)))
+            .chain(self.prefixes.iter().map(|p| diff.join(&p.name)))
+            .collect()
     }
 
     pub(in crate::backup::pg_basebackup) fn publish_headers(&mut self, diff: &Path) -> Result<()> {
-        let Some(h) = self.headers.take() else {
-            return Ok(());
-        };
-        if h.replaying() {
-            return Ok(());
+        if let Some(h) = self.headers.take().filter(|h| !h.replaying()) {
+            publish(diff, &h.name, &Sha256::digest(&h.bytes), &h.bytes)?;
         }
-        let dest = diff.join(&h.name);
-        let tmp = diff.join(format!(".pbkfs-tar-tmp-{}", uuid::Uuid::new_v4()));
-        let mut file = File::options()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        let result = (|| -> Result<()> {
-            file.write_all(&Sha256::digest(&h.bytes))?;
-            file.write_all(&h.bytes)?;
-            file.sync_all()?;
-            match fs::symlink_metadata(&dest) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-                Err(e) => return Err(e.into()),
-                Ok(_) => anyhow::bail!("unexpected existing tar cache {dest:?}"),
-            }
-            fs::rename(&tmp, dest)?;
-            Ok(())
-        })();
-        if result.is_err() {
-            fs::remove_file(tmp)?;
+        if let Some(cache) = self.metadata.take() {
+            cache.publish(diff)?;
         }
-        result
+        Ok(())
     }
+}
 
+fn publish(diff: &Path, name: &str, checksum: &[u8], bytes: &[u8]) -> Result<()> {
+    let dest = diff.join(name);
+    let tmp = diff.join(format!(".pbkfs-tar-tmp-{}", uuid::Uuid::new_v4()));
+    let mut file = File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    let result = (|| -> Result<()> {
+        file.write_all(checksum)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        match fs::symlink_metadata(&dest) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+            Ok(_) => anyhow::bail!("unexpected existing tar cache {dest:?}"),
+        }
+        fs::rename(&tmp, dest)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        fs::remove_file(tmp)?;
+    }
+    result
+}
+
+impl Archive {
     fn direct(
         root: &Path,
         files: &mut HashMap<PathBuf, u64>,
@@ -405,16 +441,34 @@ impl Archive {
         {
             let id = format!("{:x}", archive.digest.clone().finalize());
             archive.headers = Some(Headers::load(&id, bound_diff)?);
-            let names = inventory.objects.keys().cloned().collect();
+            let names = inventory.objects.keys().cloned().collect::<BTreeSet<_>>();
+            if names.iter().any(|n| matches!(format(n), Ok((_, Some(_))))) {
+                archive.metadata = Some(Metadata::load(&id, bound_diff)?);
+            }
+            let last = Arc::new(Mutex::new(None));
+            let mut prefixes = Vec::new();
             let open = |name: &str| -> Result<Arc<dyn Storage>> {
-                Ok(Arc::new(
-                    inventory
-                        .objects
-                        .remove(name)
-                        .context("missing S3 archive")?,
-                ))
+                let remote = inventory
+                    .objects
+                    .remove(name)
+                    .context("missing S3 archive")?;
+                if format(name)?.1.is_none() {
+                    return Ok(Arc::new(remote));
+                }
+                let len = remote.size()?;
+                let prefix = Prefix::new(&id, name, len);
+                prefixes.push(prefix.clone());
+                Ok(Arc::new(Object {
+                    last: last.clone(),
+                    key: name.to_owned(),
+                    len,
+                    remote,
+                    hashes: None,
+                    prefix: Some(prefix),
+                }))
             };
             archive.scan_tar(root, files, dirs, links, cache, (names, open))?;
+            archive.prefixes = prefixes;
             if let Some(h) = &mut archive.headers {
                 if let Some(pos) = h.cursor {
                     ensure!(pos == h.bytes.len(), "trailing tar cache data");
@@ -599,11 +653,20 @@ impl Archive {
             for value in [key.as_bytes(), remote.etag().as_bytes()] {
                 archive.digest.update(Sha256::digest(value));
             }
+            let prefix = codec.map(|_| {
+                let mut hash = archive.digest.clone();
+                hash.update(root.as_os_str().as_encoded_bytes());
+                let prefix = Prefix::new(&format!("{:x}", hash.finalize()), &key, len);
+                archive.prefixes.push(prefix.clone());
+                prefix
+            });
             let obj = Arc::new(Object {
+                prefix,
                 last: last.clone(),
                 key: key.clone(),
                 remote,
-                desc,
+                len,
+                hashes: Some(desc.hashes),
             });
             let data = match codec {
                 Some(codec) => Backing::Compressed(Stream::new(obj, codec, cache)),

@@ -97,6 +97,8 @@ control compatibility. Each delta file has its own version in its header.
 | S3 pg_basebackup binding | 5 | Write 5 on first mount only; no transition to or from local storage. |
 | Optional S3 layer index | 1 | Build locally; publish last at a new prefix. |
 | Local S3 tar header cache | 1 | Versioned name. Rebuild, never upgrade. |
+| Local S3 validation records | 1 | Direct compressed layers only. Disposable. |
+| Local S3 compressed prefixes | 1 | Opt-in, per physical stream. Disposable. |
 | `.patch` | 2, 3 | The first `PATCH_LZ4` write upgrades that file to 3. |
 | `.full` | 1 | No change when a patch file upgrades. |
 
@@ -133,10 +135,15 @@ sequenceDiagram
     else Plain without index
         Worker->>Worker: Project object keys and standard directories
     end
-    Worker->>S3: Read manifest and required recovery metadata
+    Worker->>S3: Read manifest
+    Worker->>Diff: Check for bound validation records
+    Worker->>S3: Read missing recovery metadata
     Worker->>Worker: Validate chain, block maps and layer identities
     Worker->>Diff: Check and publish binding v5 under lock
-    Worker->>Diff: Publish any new local header caches
+    Worker->>Diff: Publish headers and validation records
+    opt Explicit compressed cache limit
+        Worker->>Diff: Assign stream budgets and enable prefix reads
+    end
     Worker->>S3: Range GET with If-Match on demand
 ```
 
@@ -173,11 +180,43 @@ rebuild missing caches. Other cache versions have distinct names and are not
 read or overwritten. Cleanup removes caches along with the diff. These files
 are not required for correctness or compatibility.
 
+Direct compressed layers also store `.pbkfs-meta-v1-<inventory digest>`.
+The first 32 bytes are SHA-256 over the filename and body. Each body record
+contains a 32-byte SHA-256 key (archive key, decoded offset and requested
+length as little-endian u64s), a little-endian u32 length and the exact
+validation bytes. Bound the body to 16 MiB per layer. Only chain validation
+and incremental map construction consult these records. A miss reads the
+stream. Reject bad checksums or framing. Publish like header files, then
+drop these records before FUSE starts.
+
+`--s3-compressed-cache` enables persistent compressed prefixes after checking
+and binding the entire chain. Each `.pbkfs-prefix-v1-<digest>` identifies a
+physical archive by its layer inventory and key (for indexed reads, the URI,
+endpoint, index and object identity). Its header is SHA-256 of the filename.
+Each record stores SHA-256 over filename, little-endian u64 compressed offset
+and bytes, followed by up to 1 MiB of compressed bytes. The last record can
+be partial. Verify before use and fetch any missing suffix with If-Match.
+An indexed read also verifies the original SHA-256 over the assembled chunk.
+Local checksums detect corruption, not malicious replacement of a trusted diff.
+
+Allocate one byte budget across streams in increasing size order. Cap each
+share at the cost of storing that stream, including checksums. Reject
+unrelated v1 prefix files before trimming or publishing a binding. Remove files
+exceeding their new share under the diff lock. Extend only contiguous prefixes
+on demand. Sync each record; an interrupted write with invalid framing or
+checksum requires removing the affected cache while unmounted. On ENOSPC or
+EDQUOT writing a prefix, warn, disable the pool for this mount and release
+its files before logging. Warn for each failed removal without discarding
+verified reads. No other I/O failure permits fallback.
+Both caches use independent versioned filenames; old readers ignore them.
+Missing files require no migration or binding change. Neither cache is a
+source of truth for local writes.
+
 `src/storage` exposes positional reads and strict exact reads independently
 of FUSE. The optional S3 client creates a Tokio runtime **after** fork, pools
 HTTP/1 connections per bucket, limits concurrent GETs to eight and disables
 retries. Require a quoted LIST ETag, If-Match, 206, matching ETag, range,
-object size and body length. Each indexed layer retains one checked physical chunk
+object size and body length. Each indexed or directly compressed layer retains one physical chunk (up to 1 MiB)
 independently of the shared decoded cache. Format adapters own metadata,
 logical file reconstruction and checksum policy, not the transport.
 

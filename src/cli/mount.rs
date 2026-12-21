@@ -79,6 +79,26 @@ pub struct DaemonDefaults {
     pub log_diff: PathBuf,
 }
 
+#[cfg(feature = "s3")]
+fn compressed_limit(raw: &str) -> std::result::Result<u64, String> {
+    let invalid =
+        || format!("expected a positive whole number with MiB or GiB, e.g. 256MiB, got {raw:?}");
+    let (digits, unit) = raw
+        .strip_suffix("MiB")
+        .map(|s| (s, 1 << 20))
+        .or_else(|| raw.strip_suffix("GiB").map(|s| (s, 1 << 30)))
+        .ok_or_else(invalid)?;
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    digits
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(unit))
+        .filter(|&n| n > 0 && n <= i64::MAX as u64)
+        .ok_or_else(invalid)
+}
+
 #[derive(Debug, Clone, Args, Default)]
 pub struct MountArgs {
     /// Path to pg_probackup backup store (pbk_store)
@@ -103,6 +123,12 @@ pub struct MountArgs {
     /// Repeat for each target. Existing pg_tblspc and pg_wal targets are automatic.
     #[arg(long = "pg-external", value_name = "PATH")]
     pub pg_external: Vec<PathBuf>,
+
+    /// Keep compressed S3 archive prefixes in the diff (e.g. 256MiB or 2GiB total).
+    /// Repeat on remount to reuse them. Omit to disable without deleting saved data.
+    #[cfg(feature = "s3")]
+    #[arg(long, value_name="SIZE", value_parser=compressed_limit)]
+    pub s3_compressed_cache: Option<u64>,
 
     /// Path to empty mount target directory (pbk_target)
     #[arg(short = 'D', long = "mnt-path")]
@@ -351,6 +377,11 @@ fn prepare(mut args: MountArgs, diff: PathBuf, previous: Option<Binding>) -> Res
         args.pg_external.is_empty() || native,
         "--pg-external requires --pg-basebackup or a bound pg_basebackup diff; it cannot be used with pg_probackup"
     );
+    #[cfg(feature = "s3")]
+    ensure!(
+        args.s3_compressed_cache.is_none() || native,
+        "--s3-compressed-cache requires pg_basebackup on S3"
+    );
     let selection = if native {
         ensure!(
             args.pbk_store.is_none() && args.instance.is_none() && args.backup_id.is_none(),
@@ -383,6 +414,17 @@ fn prepare(mut args: MountArgs, diff: PathBuf, previous: Option<Binding>) -> Res
             _ => &args.pg_external,
         };
         NativeBinding::validate_mount_args(existing, roots, allowed, args.force)?;
+        #[cfg(feature = "s3")]
+        if let Some(limit) = args.s3_compressed_cache {
+            ensure!(
+                limit > 0
+                    && !roots.is_empty()
+                    && roots
+                        .iter()
+                        .all(|p| crate::backup::pg_basebackup::is_remote(p)),
+                "--s3-compressed-cache requires pg_basebackup on S3 and a positive size"
+            );
+        }
         ensure!(
             !args.perf_unsafe
                 || !roots
@@ -457,7 +499,7 @@ fn prepare(mut args: MountArgs, diff: PathBuf, previous: Option<Binding>) -> Res
     };
     let caches = match &selection {
         #[cfg(feature = "s3")]
-        Selection::PgBasebackup(_, source) => source.header_paths(&diff),
+        Selection::PgBasebackup(_, source) => source.cache_paths(&diff),
         _ => Vec::new(),
     };
     let log = paths::validate(&args, &target, &diff, &inputs, &files, &caches)?;
@@ -596,13 +638,31 @@ fn start(
                     previous.is_some() || !diff_dir.path.join("data").try_exists()?,
                     "unbound diff contains data; use a fresh diff for pg_basebackup"
                 );
+                #[cfg(feature = "s3")]
+                {
+                    // Check all cache names, even if prefixes are disabled this time.
+                    // Never make stale files eligible by publishing a new binding.
+                    if previous.is_none() {
+                        for path in source.cache_paths(&diff_dir.path) {
+                            ensure!(
+                                !path.try_exists()?,
+                                "unexpected cache in an unbound diff: {path:?}"
+                            );
+                        }
+                    }
+                    // Under the lock, shrink before the binding's atomic replacement
+                    // needs free space. Prefix writes begin only after FUSE starts.
+                    if let Some(limit) = args.s3_compressed_cache {
+                        source.enable_prefixes(&diff_dir.path, limit, previous.is_some())?;
+                    }
+                }
                 b.header.refresh_for_reuse(&target, pid, host);
                 let binding = Binding::PgBasebackup(b);
                 locked.write_binding(&binding)?;
                 #[cfg(feature = "s3")]
                 let source = {
                     let mut source = source;
-                    source.publish_headers(&diff_dir.path)?;
+                    source.publish_caches(&diff_dir.path)?;
                     source
                 };
                 start_worker()?;

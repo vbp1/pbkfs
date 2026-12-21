@@ -381,10 +381,60 @@ fn mount_help_describes_source_selection_and_reuse() {
     }
 }
 
+#[cfg(feature = "s3")]
+#[test]
+fn s3_cache_limit_is_explicit_checked_and_remote_only() {
+    for raw in [
+        "0MiB",
+        "-1MiB",
+        "1GB",
+        "1.5GiB",
+        "4",
+        "18446744073709551615GiB",
+    ] {
+        assert!(
+            pbkfs::cli::clap_command()
+                .try_get_matches_from(["pbkfs", "mount", "--s3-compressed-cache", raw])
+                .is_err(),
+            "{raw}"
+        );
+    }
+    for (raw, expected) in [("1MiB", 1u64 << 20), ("2GiB", 2u64 << 30)] {
+        let dir = tempdir().unwrap();
+        let diff = dir.path().join("diff");
+        let m = pbkfs::cli::clap_command()
+            .try_get_matches_from(["pbkfs", "mount", "--s3-compressed-cache", raw])
+            .unwrap();
+        assert_eq!(
+            m.subcommand_matches("mount")
+                .unwrap()
+                .get_one::<u64>("s3_compressed_cache"),
+            Some(&expected)
+        );
+        let e = mount_guarded(MountArgs {
+            mnt_path: Some(dir.path().into()),
+            diff_dir: Some(diff.clone()),
+            s3_compressed_cache: Some(expected),
+            pg_basebackup: vec!["/local".into()],
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(
+            e.to_string().contains("requires pg_basebackup on S3"),
+            "{e}"
+        );
+        assert!(!diff.exists());
+    }
+}
+
 #[test]
 fn help_matches_s3_build() {
     let top = cli_help(&[]);
     let mount = cli_help(&["mount"]);
+    assert_eq!(
+        mount.contains("--s3-compressed-cache <SIZE>"),
+        cfg!(feature = "s3")
+    );
     assert!(top.contains("pg_probackup") && top.contains("pg_basebackup"));
     if cfg!(feature = "s3") {
         assert!(top.contains("pg-index"));
@@ -500,6 +550,8 @@ fn mount_errors_for_unknown_store_layout() {
         pg_basebackup: vec![],
         backup_root: None,
         pg_external: vec![],
+        #[cfg(feature = "s3")]
+        s3_compressed_cache: None,
         pbk_store: Some(store.path().to_path_buf()),
         mnt_path: Some(target.path().to_path_buf()),
         diff_dir: Some(diff.path().to_path_buf()),
@@ -540,6 +592,8 @@ fn mount_sets_and_enforces_no_wal_binding_flag() {
         pg_basebackup: vec![],
         backup_root: None,
         pg_external: vec![],
+        #[cfg(feature = "s3")]
+        s3_compressed_cache: None,
         pbk_store: Some(store.path().to_path_buf()),
         mnt_path: Some(target.path().to_path_buf()),
         diff_dir: Some(diff.path().to_path_buf()),
@@ -574,6 +628,8 @@ fn mount_sets_and_enforces_no_wal_binding_flag() {
         pg_basebackup: vec![],
         backup_root: None,
         pg_external: vec![],
+        #[cfg(feature = "s3")]
+        s3_compressed_cache: None,
         pbk_store: Some(store.path().to_path_buf()),
         mnt_path: Some(target.path().to_path_buf()),
         diff_dir: Some(diff.path().to_path_buf()),
@@ -653,6 +709,8 @@ JSON
             pg_basebackup: vec![],
             backup_root: None,
             pg_external: vec![],
+            #[cfg(feature = "s3")]
+            s3_compressed_cache: None,
             pbk_store: Some(store.path().to_path_buf()),
             mnt_path: Some(target.path().to_path_buf()),
             diff_dir: Some(diff.path().to_path_buf()),
@@ -738,6 +796,8 @@ JSON
         pg_basebackup: vec![],
         backup_root: None,
         pg_external: vec![],
+        #[cfg(feature = "s3")]
+        s3_compressed_cache: None,
         pbk_store: Some(store.path().to_path_buf()),
         mnt_path: Some(target.path().to_path_buf()),
         diff_dir: Some(diff.path().to_path_buf()),
@@ -898,6 +958,8 @@ fn mount_reuses_binding_with_diff_only_arguments() -> pbkfs::Result<()> {
             pg_basebackup: vec![],
             backup_root: None,
             pg_external: vec![],
+            #[cfg(feature = "s3")]
+            s3_compressed_cache: None,
             pbk_store: Some(store.path().to_path_buf()),
             mnt_path: Some(target.path().to_path_buf()),
             diff_dir: Some(diff.path().to_path_buf()),
@@ -964,6 +1026,8 @@ fn mount_rejects_binding_mismatch_when_instance_differs() {
         pg_basebackup: vec![],
         backup_root: None,
         pg_external: vec![],
+        #[cfg(feature = "s3")]
+        s3_compressed_cache: None,
         pbk_store: Some(store.path().to_path_buf()),
         mnt_path: Some(target.path().to_path_buf()),
         diff_dir: Some(diff.path().to_path_buf()),
@@ -1012,6 +1076,8 @@ fn mount_rejects_binding_mismatch_when_backup_differs() {
         pg_basebackup: vec![],
         backup_root: None,
         pg_external: vec![],
+        #[cfg(feature = "s3")]
+        s3_compressed_cache: None,
         pbk_store: Some(store.path().to_path_buf()),
         mnt_path: Some(target.path().to_path_buf()),
         diff_dir: Some(diff.path().to_path_buf()),
@@ -1063,6 +1129,8 @@ fn mount_rejects_binding_mismatch_when_store_differs() {
         pg_basebackup: vec![],
         backup_root: None,
         pg_external: vec![],
+        #[cfg(feature = "s3")]
+        s3_compressed_cache: None,
         pbk_store: Some(store_actual.path().to_path_buf()),
         mnt_path: Some(target.path().to_path_buf()),
         diff_dir: Some(diff.path().to_path_buf()),
@@ -1224,6 +1292,8 @@ fn mount_rejects_corrupt_chain_without_force() {
             pg_basebackup: vec![],
             backup_root: None,
             pg_external: vec![],
+            #[cfg(feature = "s3")]
+            s3_compressed_cache: None,
             pbk_store: Some(store.path().to_path_buf()),
             mnt_path: Some(target.path().to_path_buf()),
             diff_dir: Some(diff.path().to_path_buf()),
@@ -1268,6 +1338,8 @@ fn mount_allows_corrupt_chain_with_force() -> pbkfs::Result<()> {
             pg_basebackup: vec![],
             backup_root: None,
             pg_external: vec![],
+            #[cfg(feature = "s3")]
+            s3_compressed_cache: None,
             pbk_store: Some(store.path().to_path_buf()),
             mnt_path: Some(target.path().to_path_buf()),
             diff_dir: Some(diff.path().to_path_buf()),

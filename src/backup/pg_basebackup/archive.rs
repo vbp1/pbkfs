@@ -14,6 +14,8 @@ use std::sync::Arc;
 mod s3;
 #[cfg(feature = "s3")]
 pub use s3::write_index;
+#[cfg(feature = "s3")]
+pub(super) use s3::Prefix;
 
 const MAP: &str = "tablespace_map";
 
@@ -56,21 +58,21 @@ pub(super) struct Member {
 
 pub(super) enum Input<'a> {
     Plain(File),
-    Member(&'a Member),
+    Member(&'a Member, &'a Archive),
 }
 
 impl Input<'_> {
     pub fn len(&self) -> io::Result<u64> {
         match self {
             Self::Plain(file) => Ok(file.metadata()?.len()),
-            Self::Member(member) => Ok(member.size),
+            Self::Member(member, ..) => Ok(member.size),
         }
     }
 
     pub fn read_exact_at(&self, data: &mut [u8], offset: u64) -> io::Result<()> {
         match self {
             Self::Plain(file) => file.read_exact_at(data, offset),
-            Self::Member(member) => {
+            Self::Member(member, _archive) => {
                 if offset > member.size || data.len() as u64 > member.size - offset {
                     return Err(io::ErrorKind::UnexpectedEof.into());
                 }
@@ -85,7 +87,14 @@ impl Input<'_> {
                 match &*member.archive {
                     Backing::Direct(file) => file.read_exact_at(data, member.offset + offset),
                     Backing::Compressed(stream) => {
-                        stream.read_exact_at(data, member.offset + offset)
+                        let pos = member.offset + offset;
+                        #[cfg(feature = "s3")]
+                        if let Some(cache) = &_archive.metadata {
+                            return cache.read(&member.key, pos, data, |buf| {
+                                stream.read_exact_at(buf, pos)
+                            });
+                        }
+                        stream.read_exact_at(data, pos)
                     }
                 }
             }
@@ -110,6 +119,10 @@ pub(super) struct Archive {
     digest: Sha256,
     #[cfg(feature = "s3")]
     headers: Option<s3::Headers>,
+    #[cfg(feature = "s3")]
+    metadata: Option<s3::Metadata>,
+    #[cfg(feature = "s3")]
+    pub(super) prefixes: Vec<Arc<Prefix>>,
 }
 
 fn regular(path: &Path) -> Result<File> {
@@ -391,7 +404,7 @@ impl Archive {
     pub fn open(&self, rel: &Path) -> io::Result<Input<'_>> {
         self.members
             .get(rel)
-            .map(Input::Member)
+            .map(|m| Input::Member(m, self))
             .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
     }
 

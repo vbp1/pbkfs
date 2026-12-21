@@ -1,5 +1,38 @@
 # Native backup qualification
 
+## Compressed S3 reads, 2026-12-21
+
+The S3 suite uses a 1 MiB chain limit with streamed WAL in each compressed
+format, both with and without an index. With fetched WAL it omits the option
+and checks for the absence of prefix files. The direct gzip case corrupts
+one metadata cache, expects rejection without any writes, deletes that cache
+and verifies reconstruction and the previous SQL update. The [unit tests](../../tests/unit/pg_s3_cache_tests.rs)
+cover exact metadata ranges, checksums, sharing the budget, partial chunks,
+shrinking, unexpected files, quota errors and failed cache removal.
+
+A separate PostgreSQL 18.6 / loopback MinIO run used a direct gzip FULL
+with fetched WAL. The table held 700,000 rows (112 MiB), larger than the
+64 MiB decoded cache. MinIO traced GETs during each mount and the subsequent
+read of the last 8 KiB. Each read matched the separately unpacked table.
+The archive was 23,938,076 bytes. Counts below exclude LIST and the one
+manifest GET per mount.
+
+| Mount | Compressed cache limit | Archive GETs to mount | Archive GETs to read | Prefix file bytes after unmount |
+| --- | --- | ---: | ---: | ---: |
+| First scan | 64 MiB | 23 | 0 | 0 |
+| Remount, populate prefix | 64 MiB | 0 | 20 | 20,972,192 |
+| Reuse prefix | 64 MiB | 0 | 0 | 20,972,192 |
+| Shrink | 1 MiB | 0 | 20 | 1,048,576 |
+| Disabled | omitted | 0 | 20 | 1,048,576 |
+
+The first scan left the requested page in RAM. The next mount reused
+validation metadata but had to fill the disk cache on demand. Disabling
+it did not remove existing files. Adding an unrelated v1 prefix then
+caused two consecutive mount failures with unchanged diff file hashes.
+On a separate 8 MiB tmpfs, a real ENOSPC during prefix writes produced a
+warning, released all prefixes and returned the correct page. These are
+single runs on MinIO, not AWS latency or throughput estimates.
+
 ## Read-only S3 regression suite, 2026-12-21
 
 The [S3 suite](../../tests/integration/native_pg/archive.rs) runs each

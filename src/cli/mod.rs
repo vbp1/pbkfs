@@ -14,7 +14,7 @@ pub mod unmount;
 
 #[derive(Debug, Clone)]
 pub enum Command {
-    Mount(mount::MountArgs),
+    Mount(Box<mount::MountArgs>),
     #[cfg(feature = "s3")]
     PgIndex(std::path::PathBuf),
     Unmount(unmount::UnmountArgs),
@@ -38,7 +38,7 @@ impl Default for CliArgs {
 
 pub fn dispatch(args: CliArgs) -> Result<()> {
     match args.command {
-        Command::Mount(m) => mount::execute(m),
+        Command::Mount(m) => mount::execute(*m),
         #[cfg(feature = "s3")]
         Command::PgIndex(root) => {
             crate::backup::pg_basebackup::write_index(&root, std::io::stdout().lock())
@@ -76,7 +76,7 @@ enum Subcommands {
     /// Verify each backup first. Keep the sources immutable for the life of the diff.
     /// Use --wait to wait for the background mount or --console to stay in the foreground.
     #[command(after_long_help = mount_examples())]
-    Mount(mount::MountArgs),
+    Mount(Box<mount::MountArgs>),
     #[cfg(feature = "s3")]
     /// Write an optional S3 index for one verified local pg_basebackup layer to stdout.
     ///
@@ -114,6 +114,9 @@ fn mount_examples() -> String {
     let storage = if cfg!(feature = "s3") {
         "  Discover parents under an S3 prefix:
     pbkfs mount --wait --pg-basebackup s3://bucket/backups/I2 --backup-root s3://bucket/backups -D /mnt/pgdata -d /data/s3-diff
+
+  On remount, keep up to 2 GiB of compressed archive prefixes in this diff:
+    pbkfs mount --wait --s3-compressed-cache 2GiB -D /mnt/pgdata -d /data/s3-diff
 
 S3 needs only LIST and GET. No upload is required. pbkfs-index.json is optional.
 Without it, no per-range SHA-256 check is available. Compressed tar requires a full initial scan.

@@ -129,17 +129,29 @@ impl Source {
     }
 
     #[cfg(feature = "s3")]
-    pub(crate) fn header_paths(&self, diff: &Path) -> Vec<PathBuf> {
+    pub(crate) fn enable_prefixes(&self, diff: &Path, limit: u64, bound: bool) -> Result<()> {
+        let streams = self
+            .chain
+            .archives
+            .iter()
+            .flatten()
+            .flat_map(|a| a.prefixes.iter().map(|p| p.as_ref()))
+            .collect();
+        super::archive::Prefix::enable(streams, diff, limit, bound)
+    }
+
+    #[cfg(feature = "s3")]
+    pub(crate) fn cache_paths(&self, diff: &Path) -> Vec<PathBuf> {
         self.chain
             .archives
             .iter()
             .flatten()
-            .filter_map(|archive| archive.header_name().map(|name| diff.join(name)))
+            .flat_map(|archive| archive.cache_paths(diff))
             .collect()
     }
 
     #[cfg(feature = "s3")]
-    pub(crate) fn publish_headers(&mut self, diff: &Path) -> Result<()> {
+    pub(crate) fn publish_caches(&mut self, diff: &Path) -> Result<()> {
         for archive in self.chain.archives.iter_mut().flatten() {
             archive.publish_headers(diff)?;
         }

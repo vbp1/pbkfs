@@ -336,11 +336,38 @@ No mixed local/remote chains, `--pg-external`, `--force` or `--perf-unsafe`.
 | --- | --- | --- |
 | Plain | List keys and read metadata | Recheck inventory and metadata |
 | Tar | Read 512-byte headers via Range GET | Reuse cached headers |
-| Gzip, LZ4, Zstandard | Stream each archive to EOF | Reuse cached headers |
+| Gzip, LZ4, Zstandard | Stream each archive to EOF | Reuse headers and cached validation reads |
 
 Every mount checks inventory, recovery metadata and incremental maps.
-Uncompressed tar scans skip file contents. Compressed metadata and data
-reads may still replay the stream even when all headers are cached.
+Uncompressed tar scans skip file contents. For compressed archives, PBKFS
+reads up to 1 MiB per GET and saves up to 16 MiB per direct layer of decoded
+validation records in `.pbkfs-meta-v1-*`. Remounts still list the objects
+and read the manifest. Uncached reads may replay the stream from the start.
+
+**Optional disk cache for compressed S3 archives.** To reuse the beginning
+of each stream across reads and mounts, specify a positive whole number in
+`MiB` or `GiB`. For example, after unmounting the chain above:
+
+```bash
+pbkfs mount --wait --s3-compressed-cache 2GiB -D /mnt/pgdata -d /data/pbk_diff
+```
+
+The option also works on the initial mount. Repeat it to use the cache on
+remount. Omitting it leaves existing files alone and disables this cache.
+The limit covers the combined lengths of `.pbkfs-prefix-v1-*` files in this
+diff, including checksums. Allow extra space for filesystem allocation,
+headers, validation records and PostgreSQL writes. Small archives need only
+their own size plus checksums; the others share the remaining space equally.
+A smaller limit discards oversized prefixes and refills them on demand.
+If another chain's prefix files are present, the mount with a limit fails
+without deleting them. Inspect the diff or use a fresh one.
+
+PBKFS populates the cache from compressed chunks read after binding the
+chain, not during the initial validation scan. It never evicts the start of
+a stream to store its tail. This saves network traffic, not decompression
+work. If a prefix write runs out of disk space or quota, PBKFS warns,
+removes the chain's prefix files and reads directly from S3 until unmount.
+Other I/O and integrity errors still fail the operation.
 
 For plain backups, store the actual contents of `pg_tblspc/<oid>` and `pg_wal`
 under those keys, not symlinks. Custom links are unsupported. Object keys
@@ -351,9 +378,11 @@ under its OID is invisible in direct plain mode.** Use tar or an indexed
 plain backup for such tablespaces, custom empty directories or file modes.
 For large random reads prefer plain or uncompressed tar.
 
-Local `.pbkfs-tar-v1-*` files in the diff contain tar headers, not database
-pages. If a cache is damaged, unmount first and remove only the affected cache
-file. The next mount rebuilds it. Do not remove the binding or local changes.
+Protect the diff like the backup: prefix files can contain database pages.
+The `.pbkfs-tar-v1-*` files hold only tar headers. If any of these caches
+is damaged, unmount and remove only the affected cache files from the diff.
+PBKFS rebuilds them as needed. Do not remove the binding or local changes.
+`cleanup` removes the entire diff, including PostgreSQL writes.
 
 **Integrity.** PBKFS validates the manifest, checks critical metadata, pins
 object sizes and ETags and checks conditional Range GET responses. ETags are
