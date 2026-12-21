@@ -1,6 +1,6 @@
 //! PostgreSQL uses Castagnoli CRC32C, not the IEEE CRC of gzip.
 
-pub(super) fn crc32c(data: &[u8]) -> u32 {
+pub(crate) fn crc32c(data: &[u8]) -> u32 {
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("sse4.2") {
         // SAFETY: the CPU supports the instructions used by this function.

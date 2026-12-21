@@ -5,6 +5,7 @@
 
 pub mod chain;
 pub mod metadata;
+pub mod pg_basebackup;
 
 pub use chain::{BackupChain, ChainIntegrity};
 pub use metadata::{

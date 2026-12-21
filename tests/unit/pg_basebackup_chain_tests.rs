@@ -1,0 +1,372 @@
+use super::*;
+use serde_json::json;
+use std::io::Write;
+use std::os::unix::fs::symlink;
+use tempfile::TempDir;
+
+const SYSTEM: u64 = 0xfedcba9876543210;
+const WAL_SIZE: u64 = 1 << 24;
+
+fn put32(buf: &mut [u8], offset: usize, value: u32) {
+    buf[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn control(root: &Path, change: impl FnOnce(&mut [u8])) {
+    let mut bytes = [0; 8192];
+    bytes[..8].copy_from_slice(&SYSTEM.to_le_bytes());
+    for (offset, value) in [
+        (8, 1800),
+        (12, 202506291),
+        (48, 1),
+        (204, 8),
+        (216, 8192),
+        (220, 131072),
+        (224, 8192),
+        (228, WAL_SIZE as u32),
+        (232, 64),
+        (236, 32),
+        (240, 1996),
+        (244, 2048),
+        (248, 1),
+        (252, 1),
+        (256, 1),
+    ] {
+        put32(&mut bytes, offset, value);
+    }
+    bytes[208..216].copy_from_slice(&1234567.0f64.to_le_bytes());
+    change(&mut bytes);
+    let crc = crc32c::crc32c(&bytes[..292]);
+    put32(&mut bytes, 292, crc);
+    fs::write(root.join(CONTROL), bytes).unwrap();
+}
+
+fn wal(root: &Path, number: u32) -> PathBuf {
+    let path = root.join(format!("pg_wal/0000000100000000{number:08X}"));
+    let mut header = [0; 40];
+    put32(&mut header, 0, 0x0002d118);
+    put32(&mut header, 4, 1);
+    header[8..16].copy_from_slice(&(u64::from(number) * WAL_SIZE).to_le_bytes());
+    header[24..32].copy_from_slice(&SYSTEM.to_le_bytes());
+    put32(&mut header, 32, WAL_SIZE as u32);
+    put32(&mut header, 36, 8192);
+    let mut file = File::create(&path).unwrap();
+    file.write_all(&header).unwrap();
+    file.set_len(WAL_SIZE).unwrap();
+    path
+}
+
+fn sign(root: &Path, body: &str) {
+    let hash = Sha256::digest(body.as_bytes());
+    fs::write(
+        root.join(MANIFEST),
+        format!("{body}\"Manifest-Checksum\": \"{hash:x}\"}}\n"),
+    )
+    .unwrap();
+}
+
+fn manifest(root: &Path, number: u32, edit: impl FnOnce(&mut Vec<serde_json::Value>)) {
+    let mut files = Vec::new();
+    for item in WalkDir::new(root).sort_by_file_name() {
+        let item = item.unwrap();
+        let rel = item.path().strip_prefix(root).unwrap();
+        if !item.file_type().is_file() || rel == Path::new(MANIFEST) || rel.starts_with("pg_wal") {
+            continue;
+        }
+        let name = rel.to_str().unwrap();
+        let mut entry = json!({"Path": name, "Size": item.metadata().unwrap().len(),
+            "Last-Modified": "2026-01-01 12:00:00 GMT"});
+        if matches!(name, LABEL | CONTROL | VERSION) {
+            let bytes = fs::read(item.path()).unwrap();
+            if name == VERSION {
+                entry["Checksum-Algorithm"] = json!("SHA256");
+                entry["Checksum"] = json!(format!("{:x}", Sha256::digest(bytes)));
+            } else {
+                entry["Checksum-Algorithm"] = json!("CRC32C");
+                entry["Checksum"] = json!(crc32c::crc32c(&bytes)
+                    .to_le_bytes()
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<Vec<_>>()
+                    .join(""));
+            }
+        }
+        files.push(entry);
+    }
+    edit(&mut files);
+    let ranges = json!([{"Timeline": 1, "Start-LSN": format!("0/{number:X}000028"),
+        "End-LSN": format!("0/{:X}000000", number + 1)}]);
+    sign(root, &format!("{{ \"PostgreSQL-Backup-Manifest-Version\": 2,\n\"System-Identifier\": {SYSTEM},\n\"Files\": {},\n\"WAL-Ranges\": {ranges},\n", json!(files)));
+}
+
+pub(super) fn refresh(roots: &[PathBuf]) {
+    for (i, root) in roots.iter().enumerate() {
+        manifest(root, i as u32 + 1, |_| {});
+    }
+}
+
+pub(super) fn fixture(count: u32) -> (TempDir, Vec<PathBuf>) {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut roots = Vec::new();
+    for n in 1..=count {
+        let root = tmp.path().join(format!("layer-{n}"));
+        for dir in ["base/5", "global", "pg_wal/archive_status", "pg_tblspc"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        control(&root, |_| {});
+        wal(&root, n);
+        fs::write(root.join(VERSION), "18\n").unwrap();
+        let mut label = format!(
+            "START WAL LOCATION: 0/{n:X}000028 (file 0000000100000000{n:08X})\n\
+            CHECKPOINT LOCATION: 0/{n:X}000080\nBACKUP METHOD: streamed\nBACKUP FROM: primary\n\
+            START TIME: 2026-01-01 12:00:00 UTC\nLABEL: layer {n}\nSTART TIMELINE: 1\n"
+        );
+        if n > 1 {
+            label.push_str(&format!(
+                "INCREMENTAL FROM LSN: 0/{:X}000028\nINCREMENTAL FROM TLI: 1\n",
+                n - 1
+            ));
+        }
+        fs::write(root.join(LABEL), label).unwrap();
+        roots.push(root);
+    }
+    refresh(&roots);
+    (tmp, roots)
+}
+
+fn rejected(roots: &[PathBuf], reason: &str) {
+    let err = Chain::load(roots).unwrap_err();
+    assert!(
+        format!("{err:#}").contains(reason),
+        "expected {reason:?}, got {err:#}"
+    );
+}
+
+#[test]
+fn canonical_roots_and_bound_metadata_in_input_order() {
+    let (_tmp, mut roots) = fixture(3);
+    let expected = Chain::load(&roots).unwrap();
+    roots[0] = roots[0].join("global/..");
+    let chain = Chain::load(&roots).unwrap();
+    assert_eq!(chain.roots(), expected.roots());
+    assert_eq!(chain.identity(), expected.identity());
+    assert_eq!(chain.identity().len(), 3);
+    assert!(chain.identity().iter().all(|s| s.len() == 64));
+    let label = roots[1].join(LABEL);
+    let original = fs::read_to_string(&label).unwrap();
+    fs::write(&label, original.replace("layer", "other")).unwrap();
+    rejected(&roots, "CRC32C checksum mismatch for backup_label");
+    refresh(&roots);
+    let changed = Chain::load(&roots).unwrap();
+    assert_ne!(changed.identity()[1], expected.identity()[1]);
+    assert_eq!(changed.identity()[2], expected.identity()[2]);
+    // The internal CRC is itself included in the manifest's CRC32C.
+    // Bind the actual control bytes independently of that checksum.
+    control(&roots[0], |d| d[257] = 1);
+    assert_ne!(
+        Chain::load(&roots).unwrap().identity()[0],
+        expected.identity()[0]
+    );
+    let mut bytes = fs::read(roots[0].join(CONTROL)).unwrap();
+    bytes[4096] ^= 1;
+    fs::write(roots[0].join(CONTROL), bytes).unwrap();
+    rejected(&roots, "CRC32C checksum mismatch for global/pg_control");
+}
+
+#[test]
+fn full_first_and_exact_parent_start_on_one_timeline() {
+    let (_tmp, roots) = fixture(3);
+    rejected(&[], "FULL");
+    rejected(&roots[1..], "parent");
+    rejected(&[roots[0].clone(), roots[2].clone()], "parent");
+    rejected(&[roots[0].clone(), roots[0].clone()], "duplicate");
+    let label = roots[1].join(LABEL);
+    let raw = fs::read_to_string(&label).unwrap();
+    for (from, to) in [
+        ("0/1000028", "0/2000000"),
+        ("0/1000028", "0/1000028junk"),
+        ("0/2000028", "0/2000029"),
+        ("START TIMELINE: 1", "START TIMELINE: 2"),
+        ("INCREMENTAL FROM TLI: 1", "INCREMENTAL FROM TLI: 2"),
+        ("INCREMENTAL FROM TLI: 1\n", ""),
+        ("LABEL: layer 2", "LABEL: layer 2\nSTART TIMELINE: 1"),
+    ] {
+        fs::write(&label, raw.replace(from, to)).unwrap();
+        refresh(&roots);
+        assert!(Chain::load(&roots).is_err(), "accepted {from} -> {to}");
+    }
+}
+
+#[test]
+fn verify_control_crc_geometry_and_cluster_before_accepting_an_increment() {
+    let (_tmp, roots) = fixture(2);
+    let root = &roots[1];
+    let path = root.join(CONTROL);
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[290] ^= 1;
+    fs::write(path, bytes).unwrap();
+    refresh(&roots);
+    rejected(&roots, "pg_control CRC32C");
+    for (offset, value, reason) in [
+        (0, 1, "System-Identifier"),
+        (8, 1700, "pg_control_version"),
+        (12, 0, "catalog_version_no"),
+        (48, 2, "timeline"),
+        (204, 4, "maxAlign"),
+        (216, 4096, "blcksz"),
+        (220, 1, "relseg_size"),
+        (228, 1, "xlog_seg_size"),
+        (252, 0, "incompatible cluster"),
+        (252, 2, "data_checksum_version"),
+    ] {
+        control(root, |d| put32(d, offset, value));
+        refresh(&roots);
+        rejected(&roots, reason);
+    }
+    fs::write(root.join(VERSION), "17\n").unwrap();
+    rejected(&roots, "PG_VERSION");
+}
+
+#[test]
+fn reject_modified_manifest_duplicate_and_unsafe_names_and_untracked_files() {
+    let (_tmp, roots) = fixture(1);
+    let root = &roots[0];
+    let file = root.join(MANIFEST);
+    let text = fs::read_to_string(&file).unwrap();
+    fs::write(&file, text.replace("GMT", "UTC")).unwrap();
+    rejected(&roots, "SHA256");
+    manifest(root, 1, |files| files.push(files[0].clone()));
+    rejected(&roots, "duplicate");
+    for name in ["../PG_VERSION", "./PG_VERSION", "/PG_VERSION", "base//5/1"] {
+        manifest(root, 1, |files| files[0]["Path"] = json!(name));
+        rejected(&roots, "invalid manifest path");
+    }
+    manifest(root, 1, |files| files[0]["Size"] = json!(1));
+    rejected(&roots, "size mismatch");
+    manifest(root, 1, |files| {
+        for file in files {
+            let fields = file.as_object_mut().unwrap();
+            fields.remove("Checksum");
+            fields.remove("Checksum-Algorithm");
+        }
+    });
+    Chain::load(&roots).unwrap();
+    manifest(root, 1, |files| files[0]["Checksum"] = json!(null));
+    rejected(&roots, "missing manifest checksum");
+    refresh(&roots);
+    let extra = root.join("postgresql.conf");
+    fs::write(&extra, "").unwrap();
+    rejected(&roots, "not listed");
+    refresh(&roots);
+    fs::remove_file(extra).unwrap();
+    rejected(&roots, "missing manifest file");
+}
+
+#[test]
+fn reject_links_special_files_and_tablespaces_even_in_an_old_layer() {
+    let (tmp, roots) = fixture(2);
+    let link = tmp.path().join("link");
+    symlink(&roots[0], &link).unwrap();
+    rejected(&[link], "symlinks");
+    let path = roots[0].join("extra");
+    symlink("missing", &path).unwrap();
+    rejected(&roots, "link or special");
+    fs::remove_file(&path).unwrap();
+    fs::hard_link(roots[0].join(VERSION), &path).unwrap();
+    rejected(&roots, "hard link");
+    fs::remove_file(&path).unwrap();
+    let socket = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    rejected(&roots, "link or special");
+    drop(socket);
+    fs::remove_file(path).unwrap();
+    fs::create_dir(roots[0].join("pg_tblspc/123")).unwrap();
+    rejected(&roots, "tablespaces");
+}
+
+#[test]
+fn final_wal_must_cover_half_open_range_with_the_right_headers() {
+    let (_tmp, roots) = fixture(2);
+    let root = &roots[1];
+    fs::remove_file(wal(&roots[0], 1)).unwrap();
+    Chain::load(&roots).unwrap(); // end exactly on a segment boundary
+    let text = fs::read_to_string(root.join(MANIFEST)).unwrap();
+    let (prefix, _) = text.split_once("\"Manifest-Checksum\"").unwrap();
+    sign(root, &prefix.replace("0/3000000", "0/3000001"));
+    wal(&roots[0], 3);
+    rejected(&roots, "missing required WAL");
+    let file = wal(root, 3);
+    Chain::load(&roots).unwrap();
+    File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_len(40)
+        .unwrap();
+    rejected(&roots, "invalid WAL size");
+    File::create(&file).unwrap().set_len(WAL_SIZE).unwrap();
+    rejected(&roots, "WAL header");
+}
+
+#[test]
+fn castagnoli_check_value_and_little_endian_manifest_order() {
+    assert_eq!(crc32c::crc32c(b"123456789"), 0xe3069283);
+    let (_tmp, roots) = fixture(1);
+    let root = &roots[0];
+    manifest(root, 1, |files| {
+        let entry = files.iter_mut().find(|f| f["Path"] == CONTROL).unwrap();
+        let crc = crc32c::crc32c(&fs::read(root.join(CONTROL)).unwrap());
+        entry["Checksum"] = json!(format!("{crc:08x}"));
+    });
+    rejected(&roots, "CRC32C checksum mismatch");
+}
+
+#[test]
+fn signed_manifest_still_requires_v2_and_one_consistent_range() {
+    let (_tmp, roots) = fixture(1);
+    let root = &roots[0];
+    let text = fs::read_to_string(root.join(MANIFEST)).unwrap();
+    let (prefix, _) = text.split_once("\"Manifest-Checksum\"").unwrap();
+    for (from, to) in [
+        ("Manifest-Version\": 2", "Manifest-Version\": 1"),
+        ("\"Timeline\":1", "\"Timeline\":0"),
+        ("0/2000000", "0/1000028"),
+        ("0/1000028", "0/1000028extra"),
+        (
+            "\"WAL-Ranges\": [",
+            "\"WAL-Ranges\": [{\"Timeline\":1,\"Start-LSN\":\"0/1\",\"End-LSN\":\"0/2\"},",
+        ),
+    ] {
+        assert!(prefix.contains(from));
+        sign(root, &prefix.replace(from, to));
+        rejected(&roots, MANIFEST);
+    }
+}
+
+#[test]
+fn exact_parent_start_is_not_enough_if_wal_overlaps() {
+    let (_tmp, roots) = fixture(2);
+    let raw = fs::read_to_string(roots[0].join(MANIFEST)).unwrap();
+    let (body, _) = raw.rsplit_once("\"Manifest-Checksum\"").unwrap();
+    sign(&roots[0], &body.replace("0/2000000", "0/2000028"));
+    Chain::load(&roots).unwrap();
+    sign(&roots[0], &body.replace("0/2000000", "0/2000029"));
+    rejected(&roots, "overlap");
+}
+
+#[test]
+fn recovery_settings_are_bound_after_client_side_changes() {
+    let (_tmp, roots) = fixture(2);
+    let config = roots[0].join("postgresql.auto.conf");
+    fs::write(&config, "").unwrap();
+    refresh(&roots);
+    fs::write(&config, "primary_conninfo = 'host=a'\n").unwrap();
+    fs::write(roots[0].join("standby.signal"), "").unwrap();
+    let before = Chain::load(&roots).unwrap();
+    fs::write(&config, "primary_conninfo = 'host=b'\n").unwrap();
+    let after = Chain::load(&roots).unwrap();
+    assert_ne!(before.identity()[0], after.identity()[0]);
+    fs::remove_file(roots[0].join("standby.signal")).unwrap();
+    assert_ne!(
+        Chain::load(&roots).unwrap().identity()[0],
+        after.identity()[0]
+    );
+}
