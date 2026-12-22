@@ -2,11 +2,56 @@
 use super::*;
 use std::{
     io::{BufRead, BufReader},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
+    os::fd::AsRawFd,
     thread,
 };
 
 const GOOD:&str="HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-3/5\r\nContent-Length: 2\r\nETag: \"abc\"\r\nLast-Modified: Sun, 06 Nov 1994 08:49:37 GMT\r\n\r\nxy";
+
+struct Connection {
+    reader: BufReader<TcpStream>,
+    served: bool,
+}
+
+// A new GET can race the previous connection's return to the HTTP/1 pool.
+// A new socket may stay idle if the pooled connection wins.
+fn next_connection<'a>(
+    listener: &TcpListener,
+    connections: &'a mut Vec<Connection>,
+) -> &'a mut Connection {
+    const TIMEOUT: Duration = Duration::from_secs(3);
+    loop {
+        let mut fds: Vec<_> = connections
+            .iter()
+            .map(|r| r.reader.get_ref().as_raw_fd())
+            .chain([listener.as_raw_fd()])
+            .map(|fd| libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            })
+            .collect();
+        // SAFETY: fds is writable and all descriptors stay open during poll.
+        let ready =
+            unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, TIMEOUT.as_millis() as _) };
+        assert!(ready >= 0, "poll: {}", io::Error::last_os_error());
+        assert_ne!(ready, 0, "timed out waiting for an S3 request");
+        let i = fds.iter().position(|fd| fd.revents != 0).unwrap();
+        if i == connections.len() {
+            let (socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(TIMEOUT)).unwrap();
+            connections.push(Connection {
+                reader: BufReader::new(socket),
+                served: false,
+            });
+        } else if connections[i].reader.fill_buf().unwrap().is_empty() {
+            connections.swap_remove(i);
+        } else {
+            return &mut connections[i];
+        }
+    }
+}
 
 fn exchange(response: String, requests: usize) -> Result<Vec<u8>> {
     exchange_attempts(response, requests, 0, false)
@@ -47,13 +92,13 @@ fn exchange_attempts(
         etag: "\"abc\"".into(),
     };
     let server = thread::spawn(move || {
-        // Accept once, even when the caller performs multiple reads.
-        let (socket, _) = listener.accept().unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
-        let mut reader = BufReader::new(socket);
+        let mut connections = Vec::new();
+        let mut reused = false;
         for i in 0..requests + usize::from(retry) {
+            let connection = next_connection(&listener, &mut connections);
+            reused |= connection.served;
+            connection.served = true;
+            let reader = &mut connection.reader;
             let mut headers = String::new();
             while !headers.ends_with("\r\n\r\n") {
                 assert_ne!(reader.read_line(&mut headers).unwrap(), 0);
@@ -70,6 +115,12 @@ fn exchange_attempts(
             } else {
                 reader.get_mut().write_all(response.as_bytes()).unwrap();
             }
+        }
+        if requests > 1 {
+            assert!(
+                reused,
+                "no HTTP connection was reused across {requests} GETs"
+            );
         }
     });
     let result = (0..requests).try_fold(Vec::new(), |mut out, _| -> Result<_> {
@@ -90,8 +141,9 @@ fn retry_preserves_conditional_range() {
     assert!(exchange_attempts(GOOD.replace("xy", "x"), 1, 1, true).is_err());
 }
 #[test]
-fn reuse_one_connection() {
-    assert_eq!(exchange(GOOD.into(), 2).unwrap(), b"xyxy");
+fn reuse_connections_across_reads() {
+    const READS: usize = 8;
+    assert_eq!(exchange(GOOD.into(), READS).unwrap(), b"xy".repeat(READS));
 }
 #[test]
 fn reject_invalid_responses() {
