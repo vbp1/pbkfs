@@ -11,6 +11,10 @@ use std::io::Write;
 mod metadata;
 pub(super) use metadata::Metadata;
 
+#[cfg(test)]
+#[path = "../../../tests/unit/pg_s3_plain_maps_tests.rs"]
+mod plain_maps_tests;
+
 #[path = "s3_prefix.rs"]
 mod prefix;
 pub(in crate::backup::pg_basebackup) use prefix::Prefix;
@@ -552,6 +556,11 @@ impl Archive {
             }
             for (key, obj) in inventory.objects {
                 archive.insert_object(&key, obj, files, links)?;
+            }
+            // Use projected names, including external tablespaces, just like Source.
+            if archive.members.keys().any(|path| source::is_map(path)) {
+                let id = format!("{:x}", archive.digest.clone().finalize());
+                archive.metadata = Some(Metadata::load(&id, bound_diff)?);
             }
         }
         Ok(archive)

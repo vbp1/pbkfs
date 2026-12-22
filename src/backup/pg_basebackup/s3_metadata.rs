@@ -90,8 +90,7 @@ impl Metadata {
             .chain_update((buf.len() as u64).to_le_bytes())
             .finalize()
             .into();
-        let mut records = self.records.lock();
-        if let Some(data) = records.entries.get(&id) {
+        if let Some(data) = self.records.lock().entries.get(&id) {
             if data.len() != buf.len() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -101,8 +100,14 @@ impl Metadata {
             buf.copy_from_slice(data);
             return Ok(());
         }
+        // Independent plain objects may be fetching their maps concurrently.
+        // Never hold the records lock over a network read.
         read(buf)?;
-        if !self.loaded && buf.len() + RECORD <= LIMIT - records.size {
+        let mut records = self.records.lock();
+        if !self.loaded
+            && buf.len() + RECORD <= LIMIT - records.size
+            && !records.entries.contains_key(&id)
+        {
             records.size += RECORD + buf.len();
             records.entries.insert(id, buf.to_vec());
         }

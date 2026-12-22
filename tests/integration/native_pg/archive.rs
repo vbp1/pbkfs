@@ -514,8 +514,13 @@ fn case(lab: &mut Lab, format: Format, remote: bool, indexed: bool) -> Result<()
                         .iter()
                         .filter(|s| s.starts_with(".pbkfs-meta-v1-"))
                         .collect::<Vec<_>>();
+                    let expected_metadata = match (indexed, format) {
+                        (true, _) | (false, Tar) => 0,
+                        (false, Plain) => 1, // Only the incremental layer has maps.
+                        _ => 2,
+                    };
                     ensure!(
-                        metadata.len() == if compressed && !indexed { 2 } else { 0 },
+                        metadata.len() == expected_metadata,
                         "wrong metadata cache count"
                     );
                     ensure!(
@@ -530,7 +535,7 @@ fn case(lab: &mut Lab, format: Format, remote: bool, indexed: bool) -> Result<()
                         used <= 1 << 20,
                         "compressed cache exceeds chain limit: {used}"
                     );
-                    if cache && !indexed && format == Gzip {
+                    if stream && !indexed && matches!(format, Plain | Gzip) {
                         let path = lab.diff.join(metadata[0]);
                         let mut bad = fs::read(&path)?;
                         bad[0] ^= 1;

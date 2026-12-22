@@ -1,5 +1,58 @@
 # Native backup qualification
 
+## Direct plain S3 incremental maps, 2026-12-22
+
+Compared `a36ee43` with parallel reads and cached headers, using the same
+PostgreSQL 18.6 plain FULL and one increment, MinIO on loopback, FUSE, Rust
+1.100.1, static release builds with `s3` and mimalloc. Both layers passed
+`pg_verifybackup` before upload. No `pbkfs-index.json` or compressed cache.
+Each layer had 3,973 objects; 2,666 incremental objects included 53 nonempty
+maps. This workload stresses object count, not the size of the database.
+
+A separate MinIO trace covered mount through unmount **without** starting
+PostgreSQL. Both versions listed the same inventory (eight LIST requests)
+and issued the same 11 non-map GETs on every mount. The old version read
+2,613 empty headers once and 53 nonempty headers twice on both mounts.
+The new version fetched every header exactly once on first mount and none
+on remount. Total GETs: 2,730 to 2,677 on first mount and 2,730 to 11 on
+remount. The added metadata file occupied 561,540 bytes in this fixture.
+
+A separate compatibility check reused a v5 diff created by the baseline.
+A file written through FUSE survived five more mounts (baseline, optimized
+cache fill, optimized cache hit, baseline, optimized). Only `owner_pid` and
+`last_used_at` changed in the binding; each matched its actual process and
+mount window. The old binary ignored the cache and left its SHA-256 intact.
+
+The following are medians of three trials per configuration, alternating
+binaries. First mount used a fresh diff; repeat reused it after a clean stop.
+The client and server page caches were not flushed. The 4 ms setting used
+`netem` on the isolated loopback interface (2 ms each way). Times in seconds
+are cumulative from starting PBKFS. Mount readiness was polled via
+`/proc/mounts` with a 10 ms sleep. SQL includes startup and WAL replay;
+COPY includes the preceding SQL. GETs count PBKFS range requests **through
+shutdown**, including further SQL checks, excluding LIST. Values show
+baseline to optimized.
+
+| Added RTT | Mount | Mount ready (s) | First SQL (s) | COPY (s) | GETs |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 0 ms | First | 2.201 → 0.687 | 6.720 → 5.071 | 6.841 → 5.191 | 2,973 → 2,920 |
+| 0 ms | Repeat | 2.173 → 0.428 | 3.019 → 1.284 | 3.142 → 1.405 | 2,927 → 204 |
+| 4 ms | First | 13.620 → 2.142 | 18.607 → 7.220 | 18.773 → 7.389 | 2,973 → 2,920 |
+| 4 ms | Repeat | 13.636 → 0.543 | 14.873 → 1.761 | 15.038 → 1.929 | 2,923 → 204 |
+
+All 24 runs matched the original row, changed and unchanged relation samples,
+and the ordered 100,000-row COPY byte for byte. All 12 initial starts replayed
+to `0/14000000`. A first mount still needs one GET per incremental object:
+concurrency mainly reduces waiting, not transferred bytes. Uncached headers
+still need GETs if a layer exceeds the metadata budget. These results are not
+measurements on AWS or a rerun of the 1 TB workload.
+
+After rebasing onto `e2fcfbf`, a fresh FULL and increment reproduced the
+mount-only MinIO counts against that revision: 2,730 to 2,677 GETs on
+first mount and 2,730 to 11 on remount, with eight LISTs in each case.
+The five-mount compatibility check also passed. The latency table above
+is from the original comparison against `a36ee43`.
+
 ## Local seek indexes on S3, 2026-12-21
 
 PostgreSQL 18.6, loopback MinIO, direct FULL with fetched WAL, 700,000 rows

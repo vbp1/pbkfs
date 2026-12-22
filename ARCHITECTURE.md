@@ -235,14 +235,26 @@ rebuild missing caches. Other cache versions have distinct names and are not
 read or overwritten. Cleanup removes caches along with the diff. These files
 are not required for correctness or compatibility.
 
-Direct compressed layers also store `.pbkfs-meta-v1-<inventory digest>`.
-The first 32 bytes are SHA-256 over the filename and body. Each body record
-contains a 32-byte SHA-256 key (archive key, decoded offset and requested
-length as little-endian u64s), a little-endian u32 length and the exact
-validation bytes. Bound the body to 16 MiB per layer. Only chain validation
-and incremental map construction consult these records. A miss reads the
-stream. Reject bad checksums or framing. Publish like header files, then
-drop these records before FUSE starts.
+Direct compressed layers and direct plain layers with incremental relations
+use `.pbkfs-meta-v1-<inventory digest>`. The first 32 bytes are SHA-256 over
+the filename and body. Each record contains a 32-byte SHA-256 key (object key,
+logical offset and requested length as little-endian u64s), a little-endian
+u32 length and the exact validation bytes. Bound the body to 16 MiB per layer.
+Only chain validation and incremental map construction consult these records.
+A miss reads the original object. Reject bad checksums or framing. Publish
+like header files, then drop these records before FUSE starts. Older plain
+diffs have no such file and need no conversion.
+
+For direct plain incremental objects, the manifest-checked length is
+`12 + count * (page_size + 4) + padding`, with `0 <= padding < page_size`.
+This determines the exact header range before reading the stored count,
+including the 12-byte empty map. Read each uncached header in one conditional
+GET and run the same checks on cached and fresh bytes, including magic, count,
+length, truncation limit, block order and padding. Independent objects share
+the transport limit (eight concurrent reads). No cache lock spans a GET.
+Finish every map in a layer before processing the next one; a failed read
+or invalid map aborts startup before publication. Relation data always goes
+through the regular read path.
 
 #### Local seek index and compressed data
 

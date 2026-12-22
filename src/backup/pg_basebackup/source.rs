@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, ensure, Context, Result};
 
 use super::{ArchiveAttr, Chain, LABEL};
+#[cfg(feature = "s3")]
+pub(super) use incremental::is_map;
 use incremental::{container, logical_path, Relation};
 
 enum Entry {
@@ -47,6 +49,46 @@ impl std::fmt::Debug for Source {
     }
 }
 
+#[cfg(feature = "s3")]
+fn load_plain_maps(archive: &super::Archive, entries: &mut HashMap<PathBuf, Entry>) -> Result<()> {
+    use crate::storage::s3::CONNECTIONS;
+    use parking_lot::Mutex;
+    use std::thread;
+
+    // Distinct relations in a layer are independent. Finish (or fail) this
+    // entire layer before inheriting any of its maps in the next one.
+    let jobs = Mutex::new(entries.iter_mut().filter_map(|(rel, entry)| match entry {
+        Entry::Incremental(relation) => Some((rel, relation)),
+        _ => None,
+    }));
+    let error = Mutex::new(None);
+    thread::scope(|scope| -> Result<()> {
+        for _ in 0..CONNECTIONS {
+            thread::Builder::new().spawn_scoped(scope, || loop {
+                if error.lock().is_some() {
+                    break;
+                }
+                let Some((rel, relation)) = jobs.lock().next() else {
+                    break;
+                };
+                let path = container(rel);
+                let load = archive
+                    .open(&path)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|input| relation.append_plain_map(input));
+                if let Err(e) =
+                    load.with_context(|| format!("invalid incremental {}", path.display()))
+                {
+                    error.lock().get_or_insert(e);
+                    break;
+                }
+            })?;
+        }
+        Ok(())
+    })?;
+    error.into_inner().map_or(Ok(()), Err)
+}
+
 impl Source {
     pub fn new(mut chain: Chain) -> Result<Self> {
         // Validate even superseded incremental files. Moving each ancestry
@@ -59,6 +101,12 @@ impl Source {
             .enumerate()
         {
             let root = &chain.roots[i];
+            #[cfg(feature = "s3")]
+            let plain = chain.archives[i].as_ref().filter(|a| a.plain_maps());
+            #[cfg(feature = "s3")]
+            let defer_maps = plain.is_some();
+            #[cfg(not(feature = "s3"))]
+            let defer_maps = false;
             let mut next = HashMap::with_capacity(layer.files.len());
             for (physical, size) in layer.files {
                 let (rel, entry) = if let Some(rel) = logical_path(&physical, size, layer.geometry)?
@@ -71,7 +119,9 @@ impl Source {
                             root.join(physical).display()
                         ),
                     };
-                    relation.append(&physical, chain.open(i, &physical)?, size)?;
+                    if !defer_maps {
+                        relation.append(&physical, chain.open(i, &physical)?, size)?;
+                    }
                     (rel, Entry::Incremental(relation))
                 } else if physical == Path::new(LABEL) {
                     // pg_combinebackup's write_backup_label preserves all other bytes.
@@ -93,6 +143,10 @@ impl Source {
                     root.join(&rel).display()
                 );
                 next.insert(rel, entry);
+            }
+            #[cfg(feature = "s3")]
+            if let Some(archive) = plain {
+                load_plain_maps(archive, &mut next)?;
             }
             files = next;
             if i + 1 == chain.roots.len() {

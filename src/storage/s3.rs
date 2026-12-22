@@ -25,7 +25,7 @@ use tokio::{
     sync::Semaphore,
 };
 mod metrics;
-const CONNECTIONS: usize = 8;
+pub(crate) const CONNECTIONS: usize = 8;
 #[derive(Clone, Copy)]
 pub(crate) enum Category {
     Metadata,
