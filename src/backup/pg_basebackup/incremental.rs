@@ -29,6 +29,37 @@ fn relation_name(name: &str) -> bool {
 
 /// Only global and database directories can contain incremental files.
 /// In particular an INCREMENTAL.config at the root is just a regular file.
+fn relation_directory(parent: &Path) -> bool {
+    let global = parent == Path::new("global");
+    let space = parent.starts_with(SPACES);
+    let tablespace_db = space
+        && parent.components().count() == 4
+        && parent
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|v| v.as_encoded_bytes().starts_with(b"PG_"))
+        && parent
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(number);
+    global
+        || tablespace_db
+        || (parent.parent() == Some(Path::new("base"))
+            && parent
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(number))
+}
+
+#[cfg(feature = "s3")]
+pub(in crate::backup::pg_basebackup) fn is_map(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_prefix(PREFIX))
+        .is_some_and(relation_name)
+        && path.parent().is_some_and(relation_directory)
+}
+
 pub(super) fn logical_path(
     physical: &Path,
     size: u64,
@@ -40,23 +71,7 @@ pub(super) fn logical_path(
     if !(global || space || (parent.starts_with("base") && parent != Path::new("base"))) {
         return Ok(None);
     }
-    let tablespace_db = space
-        && parent.components().count() == 4
-        && parent
-            .parent()
-            .and_then(Path::file_name)
-            .is_some_and(|v| v.as_encoded_bytes().starts_with(b"PG_"))
-        && parent
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(number);
-    let eligible = global
-        || tablespace_db
-        || (parent.parent() == Some(Path::new("base"))
-            && parent
-                .file_name()
-                .and_then(|s| s.to_str())
-                .is_some_and(number));
+    let eligible = relation_directory(parent);
     let filename = physical
         .file_name()
         .and_then(|s| s.to_str())
@@ -92,10 +107,54 @@ struct Increment {
     blocks: Vec<u32>,
 }
 
+fn header_len(count: u64, page: u64) -> u64 {
+    if count == 0 {
+        12
+    } else {
+        (12 + 4 * count).next_multiple_of(page)
+    }
+}
+
+#[cfg(feature = "s3")]
+fn plain_header_len(size: u64, geometry: Geometry) -> Result<usize> {
+    // size = 12 + count * (page + 4) + padding, where padding < page.
+    // This gives the exact range, not a substitute for checking the stored count.
+    let count = size.checked_sub(12).context("short incremental file")? / (geometry.page + 4);
+    ensure!(
+        count <= u64::from(geometry.segment_blocks),
+        "incremental file too large"
+    );
+    let header = header_len(count, geometry.page);
+    ensure!(
+        header + count * geometry.page == size,
+        "invalid incremental length {size}"
+    );
+    Ok(header as usize)
+}
+
 impl Increment {
     fn load(file: Input<'_>, size: u64, geometry: Geometry) -> Result<Self> {
         let mut fixed = [0; 12];
         file.read_exact_at(&mut fixed, 0)?;
+        let actual = file.len()?;
+        ensure!(
+            actual == size,
+            "invalid incremental length {actual}, manifest {size}"
+        );
+        let mut bytes = Vec::new();
+        Self::parse(&fixed, size, geometry, |length| {
+            bytes.resize(length, 0);
+            file.read_exact_at(&mut bytes, 12)?;
+            Ok(&bytes)
+        })
+    }
+
+    fn parse<'a>(
+        fixed: &[u8],
+        size: u64,
+        geometry: Geometry,
+        body: impl FnOnce(usize) -> Result<&'a [u8]>,
+    ) -> Result<Self> {
         let magic = u32::from_le_bytes(fixed[..4].try_into().unwrap());
         let count = u32::from_le_bytes(fixed[4..8].try_into().unwrap());
         let limit = u32::from_le_bytes(fixed[8..].try_into().unwrap());
@@ -105,20 +164,13 @@ impl Increment {
             "incremental count {count} or limit {limit} exceeds {}",
             geometry.segment_blocks
         );
-        // GetIncrementalHeaderSize: empty maps are exactly 12 bytes.
-        let header = if count == 0 {
-            12
-        } else {
-            (12 + 4 * u64::from(count)).next_multiple_of(geometry.page)
-        };
+        let header = header_len(count.into(), geometry.page);
         let expected = header + u64::from(count) * geometry.page;
-        let actual = file.len()?;
         ensure!(
-            size == expected && actual == expected,
-            "invalid incremental length {actual}, manifest {size}, expected {expected}"
+            size == expected,
+            "invalid incremental length {size}, expected {expected}"
         );
-        let mut bytes = vec![0; header as usize - 12];
-        file.read_exact_at(&mut bytes, 12)?;
+        let bytes = body(header as usize - 12)?;
         let (map, padding) = bytes.split_at(count as usize * 4);
         ensure!(
             padding.iter().all(|b| *b == 0),
@@ -170,6 +222,21 @@ impl Relation {
     pub fn append(&mut self, path: &Path, file: Input<'_>, size: u64) -> Result<()> {
         let increment = Increment::load(file, size, self.geometry)
             .with_context(|| format!("invalid incremental {}", path.display()))?;
+        self.increments.push(increment);
+        Ok(())
+    }
+
+    #[cfg(feature = "s3")]
+    pub(super) fn append_plain_map(&mut self, input: Input<'_>) -> Result<()> {
+        // Inventory::load has already checked this object size against the manifest.
+        let size = input.len()?;
+        let mut data = vec![0; plain_header_len(size, self.geometry)?];
+        input.read_plain_map(&mut data)?;
+        let (fixed, bytes) = data.split_at(12);
+        let increment = Increment::parse(fixed, size, self.geometry, |len| {
+            ensure!(bytes.len() == len, "incremental header size mismatch");
+            Ok(bytes)
+        })?;
         self.increments.push(increment);
         Ok(())
     }

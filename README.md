@@ -482,15 +482,21 @@ No mixed local/remote chains, `--pg-external`, `--force` or `--perf-unsafe`.
 
 | Source without a PBKFS index | Initial mount | Remount |
 | --- | --- | --- |
-| Plain | List keys and read metadata | Recheck inventory and metadata |
+| Plain | List keys, read metadata and fetch incremental maps in parallel | Recheck inventory and metadata, reuse saved maps |
 | Tar | Read 512-byte headers via Range GET | Reuse cached headers |
 | Gzip, LZ4, Zstandard | Stream each archive to EOF | Reuse headers and cached validation reads |
 
 Every mount checks inventory, recovery metadata and incremental maps.
-Uncompressed tar scans skip file contents. For compressed archives, PBKFS
-reads up to 1 MiB per GET and saves up to 16 MiB per direct layer of decoded
-validation records in `.pbkfs-meta-v1-*`. Remounts still list the objects
-and read the manifest. Uncached reads may replay the stream from the start.
+For direct plain backups, PBKFS reads each missing map in one range GET,
+with up to eight requests in flight per chain. Uncompressed tar scans skip
+file contents. For compressed archives, PBKFS reads up to 1 MiB per GET.
+Uncached reads may replay the stream from the start.
+
+PBKFS automatically saves plain incremental headers or decoded validation
+records from compressed archives in `pbk_diff/.pbkfs-meta-v1-*` (up to
+16 MiB of records per layer). No cache option or S3 write access is needed.
+Remounts still list the objects and read the manifest. Maps that did not
+fit are fetched again. The cache never serves relation pages.
 
 **Optional local seek index and compressed data cache.** To speed up random
 reads of gzip, LZ4 and Zstandard streams, specify a positive whole number in

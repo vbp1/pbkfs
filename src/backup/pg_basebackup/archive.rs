@@ -101,6 +101,21 @@ impl Input<'_> {
         }
     }
 
+    // Only the validation path can consult plain map records. Page reads
+    // always use read_exact_at, even before the cache has been published.
+    #[cfg(feature = "s3")]
+    pub(super) fn read_plain_map(&self, data: &mut [u8]) -> Result<()> {
+        let Self::Member(member, archive) = self else {
+            anyhow::bail!("expected a plain S3 object")
+        };
+        let cache = archive
+            .metadata
+            .as_ref()
+            .context("missing plain map cache")?;
+        cache.read(&member.key, 0, data, |buf| self.read_exact_at(buf, 0))?;
+        Ok(())
+    }
+
     pub fn read_all(&self, size: u64) -> Result<Vec<u8>> {
         ensure!(self.len()? == size, "source size changed");
         let mut data = Vec::new();
@@ -408,6 +423,13 @@ impl Archive {
                 Some(len),
             ),
         }
+    }
+
+    // Direct tar layers have a header transcript. Indexed layers already
+    // carry their own prefixes; only direct plain maps need independent GETs.
+    #[cfg(feature = "s3")]
+    pub(super) fn plain_maps(&self) -> bool {
+        self.headers.is_none() && self.metadata.is_some()
     }
 
     pub fn open(&self, rel: &Path) -> io::Result<Input<'_>> {
