@@ -577,7 +577,7 @@ For block-level reads, the overlay walks layers from newest → oldest:
   - When `backup_content.control` declares a `page_header_map` slice, pbkfs reads only that slice. It validates zlib framing, CRC32C, block order, offsets, and the end-of-stream sentinel. Each requested page must match its on-disk header. The supported layout is the 24-byte little-endian `BackupPageHeader2` record.
   - For a validated map with consecutive block numbers starting at zero, the index stores only 32-bit header positions and the final stream boundary. The block number is the array position; adjacent offsets determine payload length. Sparse maps and legacy streams keep explicit block numbers, payload lengths and 64-bit offsets.
   - Without map metadata, pbkfs indexes the page stream directly. A declared but missing or invalid map is a read error, not a reason to use plain bytes or an older layer.
-  - Per-page compression is handled via the layer’s compression algorithm.
+  - Full-size page records are plain. For compressed records, each reader thread reuses its zlib or Zstandard decoder and resets the stream for each page. Mapped reads decode directly into the batch, including the scratch pages used for partial edges. Every decoded record must fill exactly one block.
 - For unmapped FULL files with a page-stream format mismatch, pbkfs falls back to a plain block read.
 
 ### Logical length rules

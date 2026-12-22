@@ -22,7 +22,7 @@ use block_index::BlockIndex;
 use header_map::HeaderMap;
 use locks::{LockLease, LockTable};
 use std::{
-    borrow::Cow,
+    cell::RefCell,
     collections::{HashMap, HashSet},
     ffi::OsString,
     fs, io,
@@ -1553,8 +1553,9 @@ impl Overlay {
         } else {
             &buf
         };
-        self.decode_indexed_page(rel, target, compression, payload)
-            .map(|page| Some(page.into_owned()))
+        let mut page = vec![0; self.block_size()];
+        self.decode_page_into(rel, target.block, compression, payload, &mut page)?;
+        Ok(Some(page))
     }
 
     fn mapped_payload<'a>(target: &BlockIndexEntry, buf: &'a [u8]) -> Result<&'a [u8]> {
@@ -1567,16 +1568,56 @@ impl Overlay {
         Ok(&buf[std::mem::size_of::<BackupPageHeader>()..])
     }
 
-    fn decode_indexed_page<'a>(
+    /// Full-size records are plain even in a compressed pg_probackup layer.
+    fn decode_page_into(
         &self,
         rel: &Path,
-        target: &BlockIndexEntry,
+        block: u32,
         compression: Option<CompressionAlgorithm>,
-        payload: &'a [u8],
-    ) -> Result<Cow<'a, [u8]>> {
-        let page = self.decompress_page_if_needed(compression, target.compressed_size, payload)?;
-        self.check_page_len(rel, target.block, page.len())?;
-        Ok(page)
+        payload: &[u8],
+        page: &mut [u8],
+    ) -> Result<()> {
+        debug_assert_eq!(page.len(), self.block_size());
+        let Some(algo) = compression.filter(|_| payload.len() != page.len()) else {
+            self.check_page_len(rel, block, payload.len())?;
+            page.copy_from_slice(payload);
+            return Ok(());
+        };
+
+        // Each record is an independent stream. Keep only decoder state per worker,
+        // never the caller's page or a borrow across I/O or tracing callbacks.
+        thread_local! {
+            static ZLIB: RefCell<flate2::Decompress> = RefCell::new(flate2::Decompress::new(true));
+            static ZSTD: RefCell<zstd::bulk::Decompressor<'static>> = RefCell::default();
+        }
+        let start = Instant::now();
+        let len = match algo {
+            CompressionAlgorithm::Zlib => ZLIB.with_borrow_mut(|decoder| -> Result<usize> {
+                decoder.reset(true);
+                let status = decoder.decompress(payload, page, flate2::FlushDecompress::Finish)?;
+                anyhow::ensure!(
+                    status == flate2::Status::StreamEnd
+                        && decoder.total_in() == payload.len() as u64,
+                    "invalid zlib stream for block {block} in {}",
+                    rel.display()
+                );
+                Ok(decoder.total_out() as usize)
+            })?,
+            CompressionAlgorithm::Zstd => {
+                ZSTD.with_borrow_mut(|decoder| decoder.decompress_to_buffer(payload, page))?
+            }
+            CompressionAlgorithm::Lz4 => {
+                lz4_flex::block::decompress_into(payload, page).map_err(io::Error::other)?
+            }
+        };
+        debug!(
+            ?algo,
+            compressed_size = payload.len(),
+            block_size = self.block_size(),
+            elapsed_us = start.elapsed().as_micros() as u64,
+            "decompress_page"
+        );
+        self.check_page_len(rel, block, len)
     }
 
     fn check_page_len(&self, rel: &Path, block: u32, actual: usize) -> Result<()> {
@@ -3266,6 +3307,8 @@ impl Overlay {
             .write(true)
             .open(diff_path)?;
 
+        let mut page = vec![0; self.block_size()];
+        let mut buf = Vec::new();
         let mut seen = HashSet::new();
         loop {
             let mut hdr = [0u8; std::mem::size_of::<BackupPageHeader>()];
@@ -3293,20 +3336,9 @@ impl Overlay {
                 .into());
             }
 
-            let mut buf = vec![0u8; compressed_size as usize];
+            buf.resize(compressed_size as usize, 0);
             reader.read_exact(&mut buf)?;
-
-            let page = self.decompress_page_if_needed(layer.compression, compressed_size, &buf)?;
-
-            if page.len() != self.inner.block_size.get() {
-                return Err(Error::InvalidIncrementalPageSize {
-                    path: rel.display().to_string(),
-                    block,
-                    expected: self.inner.block_size.get(),
-                    actual: page.len(),
-                }
-                .into());
-            }
+            self.decode_page_into(rel, block, layer.compression, &buf, &mut page)?;
 
             out.write_all_at(&page, block as u64 * self.inner.block_size.get() as u64)?;
             seen.insert(block);
@@ -3329,47 +3361,6 @@ impl Overlay {
     fn open_incremental_reader(&self, path: &Path) -> Result<Box<dyn Read>> {
         let file = fs::File::open(path)?;
         Ok(Box::new(BufReader::new(file)))
-    }
-
-    fn decompress_page_if_needed<'a>(
-        &self,
-        compression: Option<CompressionAlgorithm>,
-        compressed_size: i32,
-        buf: &'a [u8],
-    ) -> Result<Cow<'a, [u8]>> {
-        if compressed_size as usize != self.inner.block_size.get() {
-            if let Some(algo) = compression {
-                let start = Instant::now();
-                let out = self.decompress_page(algo, buf)?;
-                debug!(
-                    algo = ?algo,
-                    compressed_size,
-                    block_size = self.inner.block_size.get(),
-                    elapsed_us = start.elapsed().as_micros() as u64,
-                    "decompress_page"
-                );
-                return Ok(Cow::Owned(out));
-            }
-        }
-        Ok(Cow::Borrowed(buf))
-    }
-
-    fn decompress_page(&self, algo: CompressionAlgorithm, data: &[u8]) -> Result<Vec<u8>> {
-        match algo {
-            CompressionAlgorithm::Zlib => {
-                let mut decoder = flate2::read::ZlibDecoder::new(data);
-                let mut out = Vec::new();
-                decoder.read_to_end(&mut out)?;
-                Ok(out)
-            }
-            CompressionAlgorithm::Lz4 => {
-                lz4_flex::block::decompress(data, self.inner.block_size.get())
-                    .map_err(|e| io::Error::other(e).into())
-            }
-            CompressionAlgorithm::Zstd => {
-                zstd::stream::decode_all(data).map_err(|e| io::Error::other(e).into())
-            }
-        }
     }
 
     /// Build or fetch from cache the pg_probackup block index for a given
@@ -3639,6 +3630,8 @@ impl Overlay {
             .truncate(true)
             .open(dst)?;
 
+        let mut page = vec![0; self.block_size()];
+        let mut buf = Vec::new();
         let mut max_block: Option<u32> = None;
         let mut header_buf = [0u8; std::mem::size_of::<BackupPageHeader>()];
 
@@ -3687,20 +3680,9 @@ impl Overlay {
                 .into());
             }
 
-            let mut buf = vec![0u8; compressed_size as usize];
+            buf.resize(compressed_size as usize, 0);
             reader.read_exact(&mut buf)?;
-
-            let page = self.decompress_page_if_needed(compression, compressed_size, &buf)?;
-
-            if page.len() != self.inner.block_size.get() {
-                return Err(Error::InvalidIncrementalPageSize {
-                    path: rel.display().to_string(),
-                    block,
-                    expected: self.inner.block_size.get(),
-                    actual: page.len(),
-                }
-                .into());
-            }
+            self.decode_page_into(rel, block, compression, &buf, &mut page)?;
 
             out.write_all_at(&page, block as u64 * self.inner.block_size.get() as u64)?;
             max_block = Some(max_block.map_or(block, |b| b.max(block)));

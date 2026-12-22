@@ -245,25 +245,10 @@ impl Overlay {
             let record =
                 &buf[pos - size_of::<BackupPageHeader>()..pos + entry.compressed_size as usize];
             let payload = Self::mapped_payload(&entry, record)?;
-            let block_size = self.inner.block_size.get();
-            let block_offset = self.block_offset(entry.block as u64);
-            let src = offset.saturating_sub(block_offset) as usize;
-            let dst = block_offset.saturating_sub(offset) as usize;
-            let len = (block_size - src).min(out.len() - dst);
-            let dest = &mut out[dst..dst + len];
-            if compression == Some(CompressionAlgorithm::Lz4)
-                && len == block_size
-                && payload.len() != block_size
-            {
-                let start = std::time::Instant::now();
-                let n = lz4_flex::block::decompress_into(payload, dest)
-                    .map_err(std::io::Error::other)?;
-                tracing::debug!(algo = ?CompressionAlgorithm::Lz4, compressed_size = entry.compressed_size, block_size, elapsed_us = start.elapsed().as_micros() as u64, "decompress_page");
-                self.check_page_len(rel, entry.block, n)?;
-            } else {
-                let page = self.decode_indexed_page(rel, &entry, compression, payload)?;
-                dest.copy_from_slice(&page[src..src + len]);
-            }
+            // read_mapped_range supplies whole pages even for partial edges.
+            let dst = (self.block_offset(entry.block as u64) - offset) as usize;
+            let page = &mut out[dst..dst + PAGE_SIZE];
+            self.decode_page_into(rel, entry.block, compression, payload, page)?;
         }
         Ok(())
     }
