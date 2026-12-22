@@ -33,6 +33,8 @@ publishes two static Linux x86-64 binaries, both with mimalloc:
 - `pbkfs-<tag>-linux-x86_64` for local backups.
 - `pbkfs-<tag>-linux-x86_64-s3` for local backups and S3.
 
+Both static binaries require `getrandom(2)` (Linux 3.17 or later) so UUID
+generation works even when no file descriptors are available.
 Both files are listed in `checksums.txt`. The S3 build still requires an
 explicit disk budget to enable local seek indexes.
 

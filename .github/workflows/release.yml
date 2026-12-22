@@ -43,10 +43,13 @@ jobs:
       - name: Build and verify both static GNU binaries
         shell: bash
         env:
-          RUSTFLAGS: -C target-feature=+crt-static
+          # Static glibc cannot resolve getrandom via dlsym. UUIDs must work without a free fd.
+          RUSTFLAGS: '-C target-feature=+crt-static --cfg getrandom_backend="linux_getrandom"'
         run: |
           set -euo pipefail
           target=x86_64-unknown-linux-gnu
+          cargo test --locked --release --target "$target" --no-default-features --features mimalloc \
+            --lib native_stage_failure_emfile_does_not_block_reopen
           base="pbkfs-${RELEASE_TAG}-linux-x86_64"
           mkdir release
           for variant in local s3; do
